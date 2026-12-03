@@ -6,7 +6,9 @@ import math
 import pickle
 import random
 import re
+import subprocess
 import sys
+import threading
 import time
 from fractions import Fraction
 
@@ -1051,8 +1053,8 @@ def _covers(a, b):
 def _compiled(rel, ms, degree):
     """((base, parents), monomials): the derivatives of the observables and the input states, evaluated together, and
     the exponent vectors of the monomials phi in them."""
-    base = ioproj.Base(rel, _base(rel, ms))
-    mons = _monomials(len(base.funcs), degree)
+    base = ioproj.Base(rel, ms)
+    mons = _monomials(base.nb, degree)
     return (base, _parents(mons)), mons
 
 
@@ -1099,22 +1101,22 @@ def _ring_coeffs(rel, syms, lam):
     for v in lam.values():
         den = spy.lcm(den, spy.fraction(spy.cancel(v))[1])
     names = {s_: spy.Symbol(str(s_)) for s_ in syms}
-    return {j: J.R.from_expr(spy.cancel(v * den).xreplace(names)) for j, v in lam.items() if v != 0}
+    return {j: J.from_expr(spy.cancel(v * den).xreplace(names)) for j, v in lam.items() if v != 0}
 
 
 def _identity(rel, syms, lam, phis):
     """Whether sum_j lam[j] phis[j] is zero, over the common denominator of the phis and of the coefficients."""
     J = ioproj.jets_of(rel)
     co = _ring_coeffs(rel, syms, lam)
-    return ioproj.combine(J, list(co.values()), [phis[j] for j in co])[0] == 0
+    return ioproj.combine(J, list(co.values()), [phis[j] for j in co])[0].is_zero()
 
 
-def _phis(rel, ms, degree, extra=()):
+def _phis(rel, ms, degree, extra=(), stop=None):
     """The monomials phi in the base functions as ioproj.Quo, then each state of `extra` times those of one degree
-    less."""
+    less; ioproj.JetTooLargeError where the clock of the search passes `stop` while they are formed."""
     J = ioproj.jets_of(rel)
     base = _base(rel, ms)
-    phis = ioproj.products(J, base, _monomials(len(base), degree))
+    phis = ioproj.products(J, base, _monomials(len(base), degree), stop)
     low = phis[: math.comb(len(base) + degree - 1, degree - 1)]
     return phis + [ioproj.Quo(q.numer * J.X[e], q.exps) for e in extra for q in low]
 
@@ -1158,7 +1160,7 @@ def state_relation(series, syms, coord, rng, stop, cap=None):
             continue
         jets = _compiled(rel, ms, degree)
         nmon = len(jets[1])
-        nlow = math.comb(len(_base(rel, ms)) + degree - 1, degree - 1)
+        nlow = math.comb(ioproj.Base(rel, ms).nb + degree - 1, degree - 1)
         ext = (xi, nlow)
         piv, free, basis = _kernel_at(
             rel, jets, [rng.randrange(1, p0) for _ in idx], p0, pos, rng, nmon + nlow + 7, ext
@@ -1184,13 +1186,16 @@ def state_relation(series, syms, coord, rng, stop, cap=None):
         lam = {free[col]: spy.Integer(1)}
         lam.update(zip(piv, exprs))
         J = ioproj.jets_of(rel)
-        phis = _phis(rel, ms, degree, [i])
+        try:
+            phis = _phis(rel, ms, degree, [i], stop)
+        except ioproj.JetTooLargeError:
+            continue
         # the denominator sum_k mu_k psi_k of x_i is not zero, over the common denominators
         mu = _ring_coeffs(rel, syms, {j: v for j, v in lam.items() if j >= nmon})
         den, T = ioproj.combine(
-            J, list(mu.values()), [ioproj.Quo(phis[j].numer.exquo(J.X[i]), phis[j].exps) for j in mu]
+            J, list(mu.values()), [ioproj.Quo(J.exquo(phis[j].numer, J.X[i]), phis[j].exps) for j in mu]
         )
-        if den == 0 or not _identity(rel, syms, lam, phis):
+        if den.is_zero() or not _identity(rel, syms, lam, phis):
             continue
         # and not zero at the start of the trajectory, with the factors of the denominator
         start = {
@@ -1198,7 +1203,7 @@ def state_relation(series, syms, coord, rng, stop, cap=None):
             for x, v in zip(rel.X, seg["x0"])
             if x is not None
         }
-        if any(spy.cancel(P.as_expr().xreplace(start)) == 0 for P in [den] + [J.fac[k] for k in T]):
+        if any(spy.cancel(J.as_expr(P).xreplace(start)) == 0 for P in [den] + [J.fac[k] for k in T]):
             continue
         return {
             "reads": set().union(*[v.free_symbols for v in lam.values()]),
@@ -1255,7 +1260,11 @@ def io_functions(series, syms, rng, stop, log, cap=_RELATION, floor=0, found=Non
         exprs = _rebuild(inter, [syms[k] for k in idx])
         if exprs is None:
             continue
-        phis = _phis(rel, ms, degree)
+        try:
+            phis = _phis(rel, ms, degree, stop=stop)
+        except ioproj.JetTooLargeError:
+            log.append(f"relations at orders {ms}, degree {degree}: products past the cap")
+            continue
         # one relation per free column: 1 there, the interpolated entries on the pivots
         it = iter(exprs)
         lams = ({fc: spy.Integer(1), **{pc: next(it) for pc in piv}} for fc in free)
@@ -1350,12 +1359,71 @@ def projection_functions(series, syms, rng, stop, log, found=None):
             yield new
 
 
+def free_inputs(rel):
+    """The known states that are jets of a known input without assumed form: a chain of known states, each the
+    derivative of the one before, that ends in a jet cut."""
+    out = []
+    for j in rel.known:
+        k, seen = j, set()
+        while k not in rel.cut and k not in seen:
+            seen.add(k)
+            nxt = [i for i in rel.known if rel.f[k] == rel.X[i]]
+            if not nxt:
+                break
+            k = nxt[0]
+        if k in rel.cut:
+            out.append(j)
+    return out
+
+
+def saturated(rel):
+    """`rel` with auxiliary observables (elim.saturation()): the coefficients in the jets of the known inputs without
+    assumed form of Lie derivatives of the observables. These lie in the field of the observables and the inputs for a
+    generic course of the inputs; taken only where every start of a state is a separate coordinate."""
+    from . import elim
+
+    free = free_inputs(rel)
+    seg = rel.part["segs"][0]
+    starts = [seg["x0"][j][0] for j in range(rel.ns) if rel.X[j] is not None and j not in rel.known]
+    if not free or not all(isinstance(x, spy.Symbol) for x in starts) or len(set(starts)) != len(starts):
+        return rel
+    # a start must be a coordinate that no right-hand side and no observable reads
+    pars = [str(p) for p in rel.series.params]
+    eqs = [seg["F"][j] for j in range(rel.ns) if rel.f[j] is not None] + list(seg["G"])
+    read = {pars[i - rel.ns] for N, D in eqs for P in (N, D) for m in P for i, e in enumerate(m) if e and i >= rel.ns}
+    if read & {str(x) for x in starts}:
+        return rel
+    R = elim._Ring(rel, 1)
+    aux = elim.saturation(rel, R, all_primes()[0], random.Random(0), split=free)
+    if not aux:
+        return rel
+    inv = {v: g for g, v in R.map.items()}
+    gens = rel.R.gens
+
+    def back(P):
+        out = rel.R.zero
+        for m, c in P.to_dict().items():
+            t = rel.R(int(c))
+            for v, k in enumerate(m):
+                if k:
+                    t = t * gens[inv[v]] ** int(k)
+            out = out + t
+        return out
+
+    new = rel.__class__.__new__(rel.__class__)
+    new.__dict__ = {k: v for k, v in rel.__dict__.items() if not k.startswith("_")}
+    one = R.ctx.from_dict({(0,) * len(R.names): 1})
+    new.y = list(rel.y) + [back(N) if D == one else back(N) / back(D) for _, _, N, D in aux]
+    new.observed = list(rel.observed)
+    return new
+
+
 def _elim_child():
     """elim.eliminate_relations() on the pickled input of stdin, the relations pickled to stdout as dictionaries."""
     from . import elim
 
     series, syms, seed, terms = pickle.loads(sys.stdin.buffer.read())
-    rel = _relations(series, syms)
+    rel = saturated(_relations(series, syms))
     try:
         got = elim.eliminate_relations(rel, random.Random(seed), terms)
     except ValueError as exc:
@@ -1407,7 +1475,8 @@ def elimination_functions(series, syms, rng, stop, log, found=None):
     if got is None or "why" in got:
         log.append(f"elimination: {got['why']}" if got else "elimination: the process failed")
         return
-    R = elim._Ring(rel, got["order"])
+    srel = saturated(rel)
+    R = elim._Ring(srel, got["order"])
     _elimination_states(rel, R, got.get("states") or {})
     p0 = all_primes()[0]
     gens = [spy.Symbol(n) for n in R.params]
@@ -1417,13 +1486,13 @@ def elimination_functions(series, syms, rng, stop, log, found=None):
 
     for obs, d in got["relations"].items():
         P = R.ctx.from_dict(d)
-        built = elim.relation_projection(rel, R, P)
+        built = elim.relation_projection(srel, R, P)
         where = f"elimination of observable {obs}"
         if built is None:
             log.append(f"{where}: the relation reads a known state outside the base functions")
             continue
         pr, support, coefs = built
-        rk = ioproj.series_rank(rel, pr, support, syms, rng, p0)
+        rk = ioproj.series_rank(srel, pr, support, syms, rng, p0)
         if rk != len(support) - 1:
             log.append(f"{where}: rank {rk} of {len(support)} terms along the trajectory")
             continue
@@ -1593,47 +1662,72 @@ def exact_fiber(series, orders, grp, syms, inputs=(), known=(), pre=()):
     the field of the output coefficients, so that the fiber at a generic point is the orbit (docs/method/global.rst,
     "The exact count"). The search runs in a separate process and ends at the caps of work.CAPS: search_entries,
     the entries of the matrices over GF(p) it reduces, and elimination_terms."""
-    t0 = time.monotonic()
-    out = {"exact": False, "why": None, "generators": [], "seconds": 0.0}
-    if len(grp) > _GROUP:
-        out["why"] = f"the group of the exact maps has more than {_GROUP} elements"
-        return out
-    jet = re.compile("|".join(re.escape(u) + r"(_d\d+)?" for u in inputs)) if inputs else None
-    drawn = [str(x) for x in getattr(series, "drawn_starts", ())]
-    if series.known or any(jet is None or not jet.fullmatch(x) for x in drawn):
-        out["why"] = "the model holds constants that are no coordinates, taken at drawn values"
-        return out
-    seed = session.current().rng("exact fiber", tuple(series.coords)).getrandbits(64)
-    from ..sym import msolve
+    return ExactSearch(series, orders, grp, syms, inputs, known, pre).result()
 
-    payload = pickle.dumps(
-        (
-            series,
-            list(orders),
-            grp,
-            list(syms),
-            list(inputs),
-            seed,
-            list(known),
-            list(pre),
-            msolve._MSOLVE_THREADS,
-            work.MSOLVE_MEMORY,
-            dict(work.CAPS),
+
+# the exact_fiber() of the package; discrete.analyze() races it with the count over Q only where it is this one
+EXACT_FIBER = exact_fiber
+
+
+class ExactSearch:
+    """The search of exact_fiber() in a separate process, started at once; result() waits for it."""
+
+    def __init__(self, series, orders, grp, syms, inputs=(), known=(), pre=()):
+        self.t0 = time.monotonic()
+        self.out = {"exact": False, "why": None, "generators": [], "seconds": 0.0}
+        self.proc = self.thread = None
+        self.got = None
+        if len(grp) > _GROUP:
+            self.out["why"] = f"the group of the exact maps has more than {_GROUP} elements"
+            return
+        jet = re.compile("|".join(re.escape(u) + r"(_d\d+)?" for u in inputs)) if inputs else None
+        drawn = [str(x) for x in getattr(series, "drawn_starts", ())]
+        if series.known or any(jet is None or not jet.fullmatch(x) for x in drawn):
+            self.out["why"] = "the model holds constants that are no coordinates, taken at drawn values"
+            return
+        seed = session.current().rng("exact fiber", tuple(series.coords)).getrandbits(64)
+        from ..sym import msolve
+
+        payload = pickle.dumps(
+            (
+                series,
+                list(orders),
+                grp,
+                list(syms),
+                list(inputs),
+                seed,
+                list(known),
+                list(pre),
+                msolve._MSOLVE_THREADS,
+                work.MSOLVE_MEMORY,
+                dict(work.CAPS),
+            )
         )
-    )
-    try:
-        r = work.run(
-            [sys.executable, "-c", "from symident.detection.fieldproof import _child; _child()"], input=payload
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", "from symident.detection.fieldproof import _child; _child()"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        got = pickle.loads(r.stdout) if r.returncode == 0 and r.stdout else None
-    except (pickle.UnpicklingError, EOFError):
-        got = None
-    if got is None:
-        out["why"] = "the search failed"
-        out["seconds"] = round(time.monotonic() - t0, 2)
-        return out
-    got["seconds"] = round(time.monotonic() - t0, 2)
-    return got
+        self.thread = threading.Thread(target=self._talk, args=(payload,), daemon=True)
+        self.thread.start()
+
+    def _talk(self, payload):
+        try:
+            stdout, _ = self.proc.communicate(payload)
+            self.got = pickle.loads(stdout) if self.proc.returncode == 0 and stdout else None
+        except (pickle.UnpicklingError, EOFError, OSError, ValueError):
+            self.got = None
+
+    def result(self):
+        if self.thread is not None:
+            self.thread.join()
+            if self.got is not None:
+                self.out = self.got
+            elif self.out["why"] is None:
+                self.out["why"] = "the search failed"
+        self.out["seconds"] = round(time.monotonic() - self.t0, 2)
+        return self.out
 
 
 def _child():
@@ -1699,13 +1793,18 @@ def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
     out["relations"], out["io_functions"] = log, []
     found = set()
 
+    rel = _relations(series, syms)
+    early = rel.ok and saturated(rel) is not rel
+
     def relations(end):
         # the small dense configurations, the projections, the relations by elimination, the large dense
-        # configurations
+        # configurations; the elimination before the projections where saturated relations keep it small
+        first = [elimination_functions(series, syms, rng, end, log, found)] if early else []
         return itertools.chain(
             io_functions(series, syms, rng, min(end, work.ticks() + _DENSE * cap), log, cap=_FIRST, found=found),
+            *first,
             projection_functions(series, syms, rng, end, log, found),
-            elimination_functions(series, syms, rng, end, log, found),
+            *([] if early else [elimination_functions(series, syms, rng, end, log, found)]),
             io_functions(series, syms, rng, end, log, floor=_FIRST, found=found),
         )
 

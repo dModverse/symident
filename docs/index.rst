@@ -14,11 +14,13 @@ symident
    models and expressions, detection, reduction, global analysis, PEtab, inputs, switches,
    settings.
 :doc:`method`
-   the mathematics: local analysis, proofs, reduction, global analysis, conditions and inputs.
+   the mathematics: local analysis, certificates, reduction, global analysis, conditions and inputs.
 :doc:`api`
    every exported function, class and switch.
 :doc:`changelog`
    changes per version.
+:ref:`genindex`
+   the terms and symbols of the guide and the method, each linked to the place that defines it.
 
 .. toctree::
    :maxdepth: 2
@@ -30,3 +32,4 @@ symident
    method
    api
    changelog
+   genindex

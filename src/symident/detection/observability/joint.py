@@ -14,6 +14,9 @@ from .context import ints, ok, strs
 from .rest import RestingStates
 from .start import DiagonalStart
 
+# the diagonal start depends on the models only: passes and pivot sets of one model share it
+_diag_memo: dict = {}
+
 # the series order of the curve samples is doubled at most this often where a kernel at eps = 1 needs more coefficients
 _CURVE_RAISES = 2
 
@@ -188,8 +191,22 @@ class JointSystem(RestingStates):
             for n in self.solve_param_names
             if run.slot(n) is not None and n not in self.l_names and n not in self.fwd_banned
         ]
+        conds = list(dict.fromkeys([*reps, self.fwd_cond]))
+        key = (
+            tuple(tuple(self.models[ci]) for ci in conds),
+            tuple(reps),
+            self.fwd_cond,
+            tuple(tuple(self.held_of(ci)) for ci in conds),
+            tuple(sorted(cand)),
+            tuple(sorted(self.held_names)),
+        )
         try:
-            ds = DiagonalStart(self.models, reps, self.fwd_cond, self.held_of, cand, keep=self.held_names)
+            ds = _diag_memo.get(key)
+            if ds is None:
+                ds = DiagonalStart(self.models, reps, self.fwd_cond, self.held_of, cand, keep=self.held_names)
+                if len(_diag_memo) >= 32:
+                    _diag_memo.clear()
+                _diag_memo[key] = ds
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
@@ -471,7 +488,10 @@ class JointSystem(RestingStates):
                 np.asarray(loc["S"], dtype=np.int64), int(self.nz_local), int(loc["N"]), p, list(st_l), int(cores)
             )
             r_ps += int(sp["r1"])
-            QS.append(np.asarray(sp["Q"], dtype=np.int64).reshape(-1, len(sh_l) * int(loc["N"])))
+            width = len(sh_l) * int(loc["N"])
+            q = np.asarray(sp["Q"], dtype=np.int64)
+            # without shared columns the projection has no entries, and reshape(-1, 0) has no row count
+            QS.append(q.reshape(-1, width) if width else np.zeros((0, 0), dtype=np.int64))
             prec.extend(ints(sp["prec"]))
         return r_p, Q, r_ps, QS, prec, series
 

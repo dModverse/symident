@@ -610,7 +610,7 @@ def _retotal(net, trafos, starts):
 
 
 def read_petab(path):
-    """A :class:`Model` from a PEtab problem.
+    r"""A :class:`Model` from a PEtab problem.
 
     Parameters
     ----------
@@ -654,7 +654,7 @@ def read_petab(path):
 
     A volume that a rate rule changes is a state, one that an assignment rule in time and
     parameters gives enters with the time derivative of the volume, and a concentration in either is
-    diluted by :math:`-[x] V'/V`. A volume that an event or a period resets keeps the amount
+    diluted by :math:`-[x] \dot V / V`. A volume that an event or a period resets keeps the amount
     of every species in it that the reset does not set. The noise model does not enter, nor
     does a log transformation of an observable. A placeholder of an observable takes the
     override from the measurement table; one observable measured with several overrides in an

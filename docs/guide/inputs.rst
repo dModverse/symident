@@ -12,12 +12,12 @@ non-identifiable direction may change the input along with the parameters; the i
 does not count in ``rank`` and ``dim``, the rank and the number of coordinates.
 
 An input of known form, such as dosing steps, a physical law or the spline a fit will use,
-belongs in the model, with its coefficients as parameters, and the result then holds for that
-form only. The two questions are related: a direction that is non-identifiable with an unknown
-input is non-identifiable under every flexible enough parametrization of the input. The
-converse fails, since identifiability under a parametrization may rest on taking the form as
-exact. A recorded input of unmodeled form goes into ``known_inputs``, and the result then holds
-for a generic recorded course.
+belongs in the model, with the coefficients of that form as parameters, and the result then holds
+for that form only. The two questions are related: a direction that is non-identifiable with an
+unknown input is non-identifiable under every flexible enough parametrization of the input. The
+converse fails, since identifiability under a parametrization may rest on taking the form as exact.
+A recorded input of unmodeled form goes into ``known_inputs``, and the result then holds for a
+generic recorded course.
 
 As an example we consider a readout ``x`` that follows an unmeasured stimulus ``u`` with gain
 ``k`` on the time scale ``tau``:
@@ -75,6 +75,8 @@ The following rules apply to unknown inputs:
 - With switches each condition needs a separate input (:ref:`switching`).
 - An event or ``trafo`` entry for the input and ``engine="symbolic"`` are refused.
 
+.. index:: lift
+
 ``info["unknown_inputs"]`` lists per input the jets (:ref:`inputs`), the Lie order up to
 which they are exact, and whether the analysis went past it.
 ``reconst_control(input_jet_order=)`` sets the number of jets, which grows with the model; too
@@ -86,6 +88,6 @@ Known inputs
 ------------
 
 A *known input* is a function of time that is recorded but has no assumed form. It is listed in
-``known_inputs``; its values and time derivatives at the start are known symbols, as many as
-the Lie order needs, and ``info["known_inputs"]`` reports them. The result holds for a generic
-recorded course of the input.
+``known_inputs``; the values and time derivatives of the input at the start are known symbols, as
+many as the Lie order needs, and ``info["known_inputs"]`` reports them. The result holds for a
+generic recorded course of the input.

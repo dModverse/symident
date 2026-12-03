@@ -6,8 +6,8 @@ or ``res.reduce()``, describes the model in the invariants of the directions of 
 result, i.e., the combinations of the coordinates that are constant along them, which become
 new parameters ``q_1, q_2, ...``. The invariants are coordinates on the quotient of the
 parameter space by the orbits, a *chart*. A scaling (``Symmetry.kind``, :doc:`detection`) is
-removed by fixing one of its coordinates to one, a translation by its linear invariants with a
-coordinate fixed to zero on a face of the positive orthant, and a curved direction by its
+removed by fixing one coordinate it moves to one, a translation by the linear invariants with a
+coordinate fixed to zero on a face of the positive orthant, and a curved direction by the
 invariants. For the result of the running example in :doc:`detection`:
 
 .. code-block:: python
@@ -36,10 +36,12 @@ invariants. For the result of the running example in :doc:`detection`:
      {X₂}  kl = 0
      summary(detailed=True) explains each section.
 
+.. index:: block, section
+
 ``q_1`` is the outflow rate of ``x1``, and ``q_2`` and ``q_3`` are the basal and the
 stimulated flux into ``x2`` in units of the signal; ``k2`` stays. Each line under
 ``Sections`` is one *block* of jointly reduced directions. Along a direction, the coordinates
-move on a curve of equal prediction, its *orbit*; a *section* picks one point per orbit, here by
+move on a curve of equal prediction, the *orbit*; a *section* picks one point per orbit, here by
 fixing ``s = 1`` and ``kl = 0``, and the trafo is this section in the coordinates of the chart.
 ``red.summary(detailed=True)`` says why each section meets every orbit once. A chart is
 returned only where it is valid on the declared domain, by default the positive orthant. ``kl = 0`` lies on the boundary of the parameter
@@ -103,10 +105,10 @@ Options
    runs the detection again on the reduced model (``red.checks["loop"]``).
 ``branch``
    with a discrete symmetry of a detection with ``mode="global"`` (:doc:`global`), the side of
-   its fixed set, such as ``"k01 > k12"``, whose chart becomes the trafo: free values in the positive
-   orthant map one to one onto that side, e.g. ``k01 = delta + k12`` with ``delta > 0``, chained with
-   the section of the continuous symmetries. Without it every branch is listed in
-   ``red.alternatives`` and the trafo is the section alone.
+   the fixed set of the symmetry, such as ``"k01 > k12"``, whose chart becomes the trafo: free
+   values in the positive orthant map one to one onto that side, e.g. ``k01 = delta + k12`` with
+   ``delta > 0``, chained with the section of the continuous symmetries. Without it every branch is
+   listed in ``red.alternatives`` and the trafo is the section alone.
 
 The result
 ----------
@@ -121,18 +123,19 @@ A :class:`~symident.Reduction` holds the transformation and what is known about 
    hold.
 ``blocks``
    one entry per block of jointly reduced directions, with ``status`` (``reduced``,
-   ``fixed``, ``invariant_only``, ``unresolved``), ``level``, the section and its
-   certificates: ``reach`` (every set of equal invariants is one orbit), ``injective`` (every
-   orbit meets the section at most once), ``coverage`` (``total`` when every orbit meets it) and
-   ``unproven`` (the claims not proven).
+   ``fixed``, ``invariant_only``, ``unresolved``), ``level``, the section and the
+   certificates of the section: ``reach`` (every set of equal invariants is one orbit),
+   ``injective`` (every orbit meets the section at most once), ``coverage`` (``total`` when every
+   orbit meets it) and ``unproven`` (the claims not proven).
 ``checks``
    the check of the transformation over Q (``pins``, ``invariants``) and, with
    ``check=True``, the detection on the reduced model (``loop``), whose ``ok`` is None where it
    could not run.
 ``discrete``
    the discrete symmetries of the detection, the fundamental domain and, under ``branches``, per
-   side of the fixed set its name, the ``trafo``, the coordinate it ``solved``, the new parameter,
-   the ``boundary``, ``injective``, ``reach`` and ``unproven``; ``branch`` is the chosen one.
+   side of the fixed set the name of the side, the ``trafo``, the coordinate it ``solved``, the new
+   parameter, the ``boundary``, ``injective``, ``reach`` and ``unproven``; ``branch`` is the chosen
+   one.
 ``alternatives``, ``limits``, ``assumptions``
    the charts of the other valid choices of the fixed coordinates, what stopped part of the
    search, and the assumptions of the detection with the domain of the reduction.

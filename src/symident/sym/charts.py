@@ -161,7 +161,7 @@ def sign_chart(f, gs, positive):
     def one(k, rhs):
         if any(t in rhs for t in ("max(", "min(", "pmax(", "pmin(", "ifelse(", "Heaviside(")):
             raise InapplicableError(
-                "%s: max, min and steps are not analytic; analyze each regime on its own, e.g. through `conditions`" % k
+                "%s: max, min and steps are not analytic; analyze each regime separately, e.g. through `conditions`" % k
             )
         e = parse(rhs).xreplace(to_pos)
         if e.atoms(spy.Abs, spy.sign):

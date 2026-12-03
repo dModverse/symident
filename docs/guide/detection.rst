@@ -47,10 +47,10 @@ of the coordinate ``θ`` along the direction; coordinates that do not change are
 directions are grouped by the geometry of their orbits, ``Symmetry.kind``:
 
 - a *scaling* has components ``ξ(θ) = w θ`` with integer weights ``w``, so it multiplies the
-  coordinates by powers of one factor; its orbits are lines in logarithmic coordinates, and its
+  coordinates by powers of one factor; the orbits are lines in logarithmic coordinates, and the
   invariants are monomials;
-- a *translation* has constant components, so it shifts the coordinates; its orbits are lines in
-  linear coordinates, which end on the boundary of the positive orthant, and its invariants are
+- a *translation* has constant components, so it shifts the coordinates; the orbits are lines in
+  linear coordinates, which end on the boundary of the positive orthant, and the invariants are
   linear;
 - every other direction is *curved*.
 
@@ -66,7 +66,7 @@ stay the same:
 Levels and rank status
 ----------------------
 
-A direction is proven, checked with an error bound, or checked without one. Its ``level`` is
+A direction is proven, checked with an error bound, or checked without one. The ``level`` is
 
 ``exact``
    proven over Q;
@@ -82,7 +82,7 @@ A direction is proven, checked with an error bound, or checked without one. Its 
 non-identifiable directions. ``info["rank_status"]`` gives the status and the reason, the
 printout flags an unproven rank, and :ref:`levels` states when each applies.
 
-``res.symmetries`` lists :class:`~symident.Symmetry` objects, with the generator, its
+``res.symmetries`` lists :class:`~symident.Symmetry` objects, with the generator, the
 ``level``, ``kind`` (scaling, translation or curved), ``type`` (scaling or general), ``support``,
 the coordinates it moves, and ``route``,
 the way the closed form was obtained (:ref:`general-directions`). ``res.summary()`` adds the Lie order,

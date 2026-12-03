@@ -162,3 +162,123 @@ def rest_chart(odes, observables, inputs, coords, positive, fixed=(), events=(),
         "positive": new_pos,
         "coordinates": [c for c in coords if spy.Symbol(c) not in exch] + [str(R[x]) for x in H],
     }
+
+
+def rest_exchange(rhs, start, coords, fixed=(), positive=True):
+    """({state: resting coordinate}, {coordinate: value}) for balances with no closed form in the states: the
+    resting value of each state not in `start` is a new coordinate, and as many coordinates entering the balances
+    linearly, with a coefficient matrix invertible at a random point, are solved from them. `rhs` holds the
+    right-hand sides at rest as SymPy expressions, `start` the states with a resting value already. A ValueError
+    where no such coordinates exist."""
+    rng = random.Random("rest exchange")
+    U = [x for x in rhs if x not in start]
+    cs = {spy.Symbol(c) for c in coords} - set(rhs)
+    taken = {str(s) for e in rhs.values() for s in e.free_symbols} | {str(x) for x in rhs} | set(coords)
+    R = {x: _fresh(f"si_{x}_rest", taken) for x in U}
+    held = {**start, **R}
+    hb = [spy.fraction(spy.together(rhs[x].xreplace(held)))[0] for x in U]
+    pos = None if positive is True else {str(p) for p in (positive or ())}
+
+    def candidates(e):
+        return [p for p in sorted(e.free_symbols & cs, key=str) if str(p) not in fixed and spy.Poly(e, p).degree() == 1]
+
+    nb = {p: sum(p in e.free_symbols for e in hb) for p in cs}
+    syms = set(cs) | set(R.values())
+    for key in (
+        lambda p: (pos is None or str(p) in pos, nb[p], str(p)),
+        lambda p: (nb[p], pos is None or str(p) in pos, str(p)),
+    ):
+        pick = []
+        for e in sorted(hb, key=lambda e: len(candidates(e))):
+            c = [p for p in sorted(candidates(e), key=key) if p not in pick]
+            if not c:
+                break
+            pick.append(c[0])
+        if len(pick) == len(hb):
+            exch = _solve_linear(hb, pick, syms, rng)
+            if exch is not None:
+                return R, exch
+    raise ValueError(
+        "no coordinates enter the balances of " + ", ".join(map(str, U)) + " linearly with an invertible "
+        "coefficient matrix"
+    )
+
+
+def _half_powers(e):
+    """The subexpressions b^(k/2) of `e` with k odd."""
+    return [a for a in spy.preorder_traversal(e) if a.is_Pow and a.exp.is_Rational and a.exp.q == 2]
+
+
+def _reduce(E, w, P):
+    """(a, b) with E = a + b w modulo w^2 - P, E a polynomial in w."""
+    q = spy.Poly(spy.expand(E), w).rem(spy.Poly(w**2 - P, w))
+    return q.coeff_monomial(1), q.coeff_monomial(w)
+
+
+def root_chart(parts, coords, positive=True, fixed=()):
+    """{"rest", "exchanged", "kind"} where the starts hold the square root w of one polynomial P of the coordinates:
+    the start R of one state is a new coordinate, and a coordinate p of degree one in the factor of the relation of
+    R and P that the start satisfies is solved from it. In the starts of `parts` the root is replaced by w as a
+    rational function of R and the coordinates. None where no start holds a root; a ValueError where the roots are
+    not of this form or no such coordinate exists. A count of one in the chart is one for the model: the map from
+    the coordinates to the chart is injective, p being rational in the chart (docs/method/global.rst)."""
+    cs = {spy.Symbol(c) for c in coords}
+    starts = [seg["ic"] for part in parts for seg in part["segments"][:1] if seg.get("ic")]
+    exprs = [(ic, k, model_sympify(str(v))) for ic in starts for k, v in ic.items() if v is not None]
+    pows = [a for _, _, e in exprs for a in _half_powers(e)]
+    if not pows:
+        return None
+    rads = {spy.expand(a.base) for a in pows}
+    if len(rads) > 1:
+        raise ValueError("discrete() handles starts with the square root of one polynomial of the coordinates")
+    P = rads.pop()
+    if not P.free_symbols <= cs or not P.is_polynomial(*sorted(P.free_symbols, key=str)):
+        raise ValueError(f"discrete() handles square roots of polynomials of the coordinates, not of {_str(P)}")
+    w = spy.Dummy("w")
+
+    def in_w(e):
+        return e.replace(
+            lambda a: a.is_Pow and a.exp.is_Rational and a.exp.q == 2 and spy.expand(a.base) == P,
+            lambda a: w ** int(2 * a.exp),
+        )
+
+    # the start of least size that depends on the root
+    best = None
+    for _, k, e in sorted(exprs, key=lambda t: spy.count_ops(t[2])):
+        N, D = spy.fraction(spy.together(in_w(e)))
+        (a, b), (c, d) = _reduce(N, w, P), _reduce(D, w, P)
+        if b != 0 or d != 0:
+            best = (k, e, a, b, c, d)
+            break
+    k, e, a, b, c, d = best
+    taken = {str(s) for _, _, x in exprs for s in x.free_symbols} | set(coords) | {kk for _, kk, _ in exprs}
+    R = _fresh(f"si_{k}_start", taken)
+    # w = (a - R c) / (R d - b); the factor of (a - R c)^2 - P (R d - b)^2 that the start satisfies
+    Q = spy.expand((a - R * c) ** 2 - P * (R * d - b) ** 2)
+    at = spy.together(in_w(e))
+    F = None
+    for f, _ in spy.factor_list(Q)[1]:
+        if R not in f.free_symbols:
+            continue
+        num = spy.fraction(spy.together(f.xreplace({R: at})))[0]
+        if _reduce(spy.expand(num), w, P) == (0, 0):
+            F = f
+            break
+    if F is None:
+        raise ValueError("discrete(): no factor of the relation of the start and the root vanishes at the start")
+    pos = None if positive is True else {str(p) for p in (positive or ())}
+    cand = [p for p in sorted(F.free_symbols & cs, key=str) if str(p) not in fixed and spy.Poly(F, p).degree() == 1]
+    if not cand:
+        raise ValueError(f"discrete(): no coordinate enters the relation of the start of {k} and the root linearly")
+    p = sorted(cand, key=lambda q: (pos is not None and str(q) not in pos, spy.count_ops(F.coeff(q)), str(q)))[0]
+    L = spy.Poly(F, p)
+    value = spy.cancel(-L.coeff_monomial(1) / L.coeff_monomial(p))
+    root = (a - R * c) / (R * d - b)
+    for ic, kk, x in exprs:
+        if kk == k and x != e and in_w(x) != x:
+            raise ValueError(f"discrete() needs the start of {k} with the root alike in every condition")
+        if kk == k and x == e:
+            ic[kk] = str(R)
+        elif in_w(x) != x:
+            ic[kk] = _str(spy.cancel(in_w(x).xreplace({w: root})))
+    return {"rest": {k: str(R)}, "exchanged": {p: value}, "kind": "root", "root": _str(spy.sqrt(P))}

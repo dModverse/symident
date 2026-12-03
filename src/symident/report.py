@@ -289,10 +289,12 @@ def global_lines(res, width=None):
             if cert.get("complete") == "exact"
             else f"at most {k} values at a generic point, error bound {cb:.3g}"
             if cb is not None
-            else "the count at a generic point rests on the axiom of the count"
+            else f"{k} values modulo a prime at a random point, without an error bound"
             + (f" ({cert['count_bound_why']})" if cert.get("count_bound_why") else "")
         )
         out.append(_wrap(text, "  ", width))
+        for pr in cert.get("premises") or []:
+            out.append(_wrap(f"under the premise: {pr['text']}", "  ", width))
     if route:
         out.append(
             _wrap(
@@ -849,7 +851,7 @@ def red_input_lines(x, width=None):
 
 
 def branch_lines(x, width=None):
-    """The branches of a discrete symmetry: per side of its fixed set the coordinate it solves, the chosen one
+    """The branches of a discrete symmetry: per side of the fixed set the coordinate it solves, the chosen one
     marked; the boundary once."""
     d = x.get("discrete") or {}
     bs = d.get("branches") or []

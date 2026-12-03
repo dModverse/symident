@@ -155,7 +155,7 @@ def test_two_compartments_count_their_swap_on_several_experiments():
     assert ex["first_integrals"]["proven"]
     cert = info["certificate"]
     assert info["count"] == 2 and info["count_final"] and cert["route"]["experiments"] == ex["experiments"]
-    assert cert["complete"] in ("verified", "axiom")
+    assert cert["complete"] in ("verified", "checked")
     assert any("divides the size of the fiber" in p for p in cert["proven"])
     assert "counted on experiments with shared parameters" in str(r)
 
@@ -204,3 +204,18 @@ def test_two_experiments_on_one_level_set_count_a_globally_identifiable_exchange
     ex = info["experiments"]
     assert ex["why"] is None and ex["first_integrals"]["laws"] and ex["count"] == 1
     assert info["count"] == 1 and info["count_final"] and "route" in info["certificate"]
+
+
+def test_a_fixed_start_next_to_a_coordinate_it_scales_becomes_a_free_start():
+    from symident.detection.discrete import Series
+    from symident.detection.multiexp import absorbed_starts, eligible
+
+    seg = {"f": {"x": "a - b*x", "nu": "-k*nu*x"}, "g": {"y": "W*nu", "z": "x"}, "ic": {"x": "x0", "nu": "1"}, "t": "0"}
+    coords = ["a", "b", "k", "W", "x0"]
+    parts = [{"segments": [seg]}]
+    assert eligible(Series(parts, coords, True))[1].startswith("the start of nu is fixed")
+    absorbed, new = absorbed_starts(parts, coords)
+    assert absorbed == {"nu": ("si_Z1", "W")}
+    s2 = new[0]["segments"][0]
+    assert s2["ic"] == {"x": "x0", "si_Z1": "W"} and s2["g"]["y"] == "si_Z1"
+    assert "W" not in s2["f"]["si_Z1"] and eligible(Series(new, coords, True))[1] is None

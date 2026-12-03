@@ -12,6 +12,8 @@ becomes the observed product ``x2`` or is degraded. From rest, ``u`` switches on
    \dot x_1 = k_b + k_{in}\, u - (k_1 + k_l)\, x_1, \qquad
    \dot x_2 = k_1 x_1 - k_2 x_2, \qquad \dot u = 0, \qquad y = s\, x_2 .
 
+.. index:: free initial values
+
 The *coordinates* of a model are the quantities whose identifiability is decided: the
 estimated parameters, here ``kb``, ``kin``, ``k1``, ``kl``, ``k2`` and ``s``, and the initial
 values that neither the model nor ``trafo`` fixes, the *free initial values*. Symbols listed in
@@ -52,6 +54,8 @@ Arguments
 
 The further arguments of :class:`~symident.Model` describe how the model is observed:
 
+.. index:: condition grid
+
 ``inputs``
    input states, i.e., inputs that events set, as ``u`` above; they are zero at the start and
    at rest.
@@ -71,8 +75,8 @@ The further arguments of :class:`~symident.Model` describe how the model is obse
    shared between conditions unless the grid or ``trafo`` sets them.
 ``trafo``
    a parameter transformation, i.e., a dict of expressions by symbol; an entry named like a
-   state sets its initial value. A list gives one dict per condition and must have as many
-   entries as the grid has rows.
+   state sets the initial value of that state. A list gives one dict per condition and must have as
+   many entries as the grid has rows.
 ``fixed``
    known symbols; they take generic values and are no coordinates.
 ``parameters``

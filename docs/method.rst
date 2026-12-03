@@ -3,7 +3,7 @@ Method
 
 The method chapters state the mathematics behind symident: the rank of the
 observability-identifiability matrix and when the order is sufficient, non-identifiable directions
-in closed form and their proofs, the reduction to identifiable parameters, and the count of
+in closed form and their certificates, the reduction to identifiable parameters, and the count of
 parameter values with the same output. Every statement that rests on random points comes with an
 error probability or is named in the result.
 
@@ -11,7 +11,7 @@ error probability or is named in the result.
    :maxdepth: 1
 
    method/local
-   method/proofs
+   method/certificates
    method/reduction
    method/global
    method/conditions
@@ -20,12 +20,18 @@ error probability or is named in the result.
 Notation and terms
 ------------------
 
+.. index::
+   single: θ (coordinates)
+   single: Θ (parameter space)
+
 **Model.** symident analyzes models given by ordinary differential equations (ODEs),
 
 .. math::
    :label: eq-model
 
    \dot x = f(x, u, \eta), \qquad x(t_0) = x_0(\eta),
+
+.. index:: coordinates, parametrization, parameter space
 
 with states :math:`x \in \mathbb{R}^{n_x}`, parameters :math:`\eta`, start time :math:`t_0`,
 given inputs :math:`u = u(t, \eta)`, and an observation function :math:`h = (h_1, \dots, h_{n_y})` with one component per
@@ -39,10 +45,14 @@ solution,
 
    g(t; \theta) = h\big(x(t), \eta(\theta)\big),
 
+.. index:: direction
+
 form the *output*. Right-hand sides, initial values and observables are rational
 functions, or they are made rational by auxiliary states (see :ref:`non-rational`). A
 *direction* at :math:`\theta` is a vector :math:`\xi \in \mathbb{R}^d` of rates of change of
 the coordinates.
+
+.. index:: invariant
 
 **Extended state.** Adding parameters and time to the states, :math:`z = (x, \eta, t)` with
 :math:`\dot\eta = 0` and :math:`\dot t = 1`, makes the model the autonomous vector field
@@ -56,6 +66,8 @@ solution that starts in :math:`S` stays in :math:`S`.
 and differ in fixed values, inputs or renamings. An *event* changes a state or an input
 instantaneously at a given time and splits a condition into *segments*.
 
+.. index:: variety, irreducible, generic, generic rank
+
 **Algebra.** A *variety* is the common zero set of finitely many polynomials; it is
 *irreducible* when it is not the union of two smaller varieties. A statement holds for
 *generic* points of an irreducible variety :math:`V` when it holds outside a proper subvariety
@@ -67,12 +79,27 @@ denominator; to *clear* an expression is to multiply it by the denominator. The 
 :math:`\deg V` of a variety of dimension :math:`m` is the number of points of :math:`V` on a generic
 affine subspace of complementary dimension.
 
+.. index::
+   single: ℚ(θ)
+   single: algebraic closure
+   single: 𝔽_p
+
+**Fields.** :math:`\mathbb{Q}(\theta)` is the field of rational functions of the coordinates with
+rational coefficients, :math:`K(c)` the smallest field that holds :math:`K` and the elements
+:math:`c`, and :math:`\overline{K}` the algebraic closure of :math:`K`, which holds the roots of
+every polynomial over :math:`K`. :math:`\mathbb{F}_p` is the field of integers modulo a prime
+:math:`p`.
+
+.. index:: base point
+
 **Primes.** Ranks are computed over finite fields :math:`\mathbb{F}_p`. The four *engine
 primes* :math:`p_1, \dots, p_4`, close to :math:`1.5 \cdot 10^9`, are fixed. The *verification
 prime* :math:`p`, a prime below :math:`1.4 \cdot 10^9` distinct from them, is drawn from the
 seed of each detection. A point *uniform modulo* :math:`p` has independent coordinates, each
 uniform in :math:`\{0, \dots, p - 1\}`, drawn from a separate seed. The *base point*
 :math:`\theta_b` has the coordinates 2, 3, 5, ..., the first primes.
+
+.. index:: closed form, level, route
 
 **Closed forms.** A *closed form* of a direction gives each component :math:`\xi_i` as a
 rational expression of the coordinates. The *level* (``exact``, ``verified``, ``checked``,
@@ -94,6 +121,8 @@ with free initial values :math:`A_0` and :math:`B_0`, so that
 Structural identifiability and Lie symmetries
 ---------------------------------------------
 
+.. index:: locally structurally identifiable
+
 The model is *locally structurally identifiable* at :math:`\theta` if no nearby
 :math:`\tilde\theta \ne \theta` has the same output. *Structural* means that the question
 is decided by the equations alone, for exact and continuous observables and generic
@@ -108,6 +137,8 @@ symmetry*, a local one-parameter group :math:`\Phi_\lambda` of transformations o
 
    g\big(t; \Phi_\lambda(\theta)\big) = g(t; \theta)
 
+.. index:: generator
+
 :cite:p:`Yates2009,Merkt2015,Massonis2020`. The group is described by the *generator*, the
 vector field
 
@@ -116,6 +147,8 @@ vector field
 
    X = \sum_{i=1}^d \xi_i(\theta)\, \partial_{\theta_i}, \qquad
    \xi(\theta) = \partial_\lambda \Phi_\lambda(\theta)\big|_{\lambda = 0},
+
+.. index:: orbit, identifiable
 
 whose value :math:`\xi(\theta)` at :math:`\theta` is a direction. The integral curve of
 :math:`X` through :math:`\theta` is the *orbit* :math:`\mathcal{O}(\theta)`. The coordinates

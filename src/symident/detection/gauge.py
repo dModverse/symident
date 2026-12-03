@@ -207,7 +207,7 @@ def gauged_detection(args, pref, fixed, reconstruct):
             s2 = symmetry_detection(**a2)
         res["symmetries"] = scal + s2["symmetries"]
         res["info"]["verification"] = s2["info"].get("verification")
-        # the second pass reconstructs the general directions: its proofs, attempts and bound
+        # the second pass reconstructs the general directions: the proofs, attempts and bound of the pass
         res["info"]["attempts"] = s2["info"].get("attempts") or []
         res["info"]["proof"] = list(s1info.get("proof") or []) + list(s2["info"].get("proof") or [])
         res["info"]["bound"] = _joint_bound(s1info.get("bound"), s2["info"].get("bound"))

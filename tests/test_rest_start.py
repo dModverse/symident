@@ -51,6 +51,20 @@ def test_forward_seed_with_a_pool_of_a_total():
         assert int(spy.sympify(line.split("=", 1)[1]).subs(vals)) % P == 0
 
 
+def test_a_rate_that_divides_a_balance_is_never_solved_for():
+    model = ["x1 = a - b*x1", "x2 = k*(x1 - x2)"]
+    rng = random.Random(2)
+    sv = {s: rng.randrange(2, P) for s in ("x1", "x2")}
+    pv = {q: rng.randrange(2, P) for q in ("a", "b", "k")}
+    r = solve_forward_modular(model, ["x1", "x2"], ["a", "b", "k"], sv, pv, P)
+    assert r["ok"], r.get("why")
+    assert "k" not in r["solve_rates"]
+    assert all(v % P for v in r["rates"].values())
+    vals = {spy.Symbol(n): v for n, v in {**pv, **sv, **r["rates"], **r["val_by"]}.items()}
+    for line in model:
+        assert int(spy.sympify(line.split("=", 1)[1]).subs(vals)) % P == 0
+
+
 def test_diagonal_start_keeps_the_rates_of_states_at_zero():
     ctrl = ["m = kt - kd*m", "r = kl*m - kdr*r", "s = kb - ks*s"]
     knd = ["m = kt - kdK*m", "r = kl*m - kdr*r", "s = kb - ks*s"]

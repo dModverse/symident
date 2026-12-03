@@ -4,6 +4,8 @@ Settings and diagnostics
 Reconstruction settings
 -----------------------
 
+.. index:: saturation
+
 :func:`symident.reconst_control` builds the ``control`` argument of :func:`~symident.detect`,
 which governs the *saturation*, i.e., the choice of the Lie order at which the rank stops
 growing, and the reconstruction of closed forms. The most used
@@ -23,6 +25,8 @@ the others. Model, settings and seed fix the result for any number of ``cores``.
 
 Diagnostic output and switches
 ------------------------------
+
+.. index:: switches
 
 ``detect(trace=True)`` prints the time of each stage, and ``trace="full"`` also the
 diagnostics of the Lie order. Further diagnostics and route choices are *switches*. A switch is

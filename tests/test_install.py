@@ -15,7 +15,7 @@ GOOD = "[0, [65521, 2, 3, [36, 0, 65514, 1]]]:"
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script")
 
 
-def fake_msolve(path, version="0.10.1", answer=GOOD):
+def fake_msolve(path, version=install.MSOLVE_VERSION, answer=GOOD):
     # a script that answers the test system of msolve_check and reports `version`
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
@@ -55,7 +55,7 @@ def test_cache_dir_per_platform(monkeypatch):
 def test_msolve_check(tmp_path):
     assert install.msolve_check(None) is None
     assert install.msolve_check(str(tmp_path / "missing")) is None
-    assert install.msolve_check(fake_msolve(str(tmp_path / "a" / "msolve"))) == "0.10.1"
+    assert install.msolve_check(fake_msolve(str(tmp_path / "a" / "msolve"))) == install.MSOLVE_VERSION
     assert install.msolve_check(fake_msolve(str(tmp_path / "b" / "msolve"), answer="[1]")) is None
 
 
@@ -73,7 +73,7 @@ def test_find_msolve_order(monkeypatch, tmp_path):
     for v in ("0.9.9", "0.10.1"):
         fake_msolve(str(cache / f"deps-msolve-{v}" / "bin" / "msolve"))
         (cache / f"deps-msolve-{v}" / ".msolve-complete").touch()
-    fake_msolve(str(cache / "deps-msolve-0.11.0" / "bin" / "msolve"))
+    fake_msolve(str(cache / "deps-msolve-99.0.0" / "bin" / "msolve"))
     assert install.find_msolve() == (str(cache / "deps-msolve-0.10.1" / "bin" / "msolve"), "cache")
     env = fake_msolve(str(tmp_path / "env" / "msolve"))
     monkeypatch.setenv("SYMIDENT_MSOLVE", env)
@@ -140,7 +140,7 @@ def test_install_msolve_builds_into_the_cache(monkeypatch, tmp_path, capsys):
     stub_build(monkeypatch)
     monkeypatch.setattr("builtins.input", lambda prompt: "")
     path = install.install_msolve(ask=True, jobs=2)
-    expected = str(tmp_path / "cache" / "deps-msolve-0.10.1" / "bin" / "msolve")
+    expected = str(tmp_path / "cache" / f"deps-msolve-{install.MSOLVE_VERSION}" / "bin" / "msolve")
     assert path == expected
     assert "msolve installed in" in capsys.readouterr().out
     assert install.find_msolve() == (expected, "cache")

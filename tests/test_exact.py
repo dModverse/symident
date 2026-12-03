@@ -702,3 +702,47 @@ def test_an_unknown_input_under_a_log_chart_and_free_powers_is_exact():
         reconstruct=True,
     )
     assert r.info["rank_status"]["status"] == "proven" and [s.level for s in r.symmetries] == ["exact"] * 6
+
+
+def test_the_determinant_of_the_elimination_is_the_expansion_within_the_term_cap():
+    import flint
+
+    from symident.detection import elim
+
+    ctx = flint.fmpz_mpoly_ctx.get(("a", "b", "c"), "lex")
+    a, b, c = ctx.gens()
+    one = ctx.from_dict({(0, 0, 0): 1})
+    M = [[a + b, c, one], [b, a + c, b], [one, c, a + b + c]]
+    want = (a + b) * ((a + c) * (a + b + c) - b * c) - c * (b * (a + b + c) - b) + (b * c - (a + c))
+    assert elim._det(M) == want
+    assert elim._det(M, 10**6) == want
+    with pytest.raises(ValueError, match="the cap elimination_terms"):
+        elim._det(M, 5)
+
+
+def test_a_product_in_the_jets_past_the_term_products_is_not_formed(monkeypatch):
+    import sympy as spy
+
+    from symident.detection import ioproj
+
+    R, x, y = spy.ring("x,y", spy.QQ)
+    a, b = (1 + x + y) ** 3, (1 - x) ** 2
+    assert ioproj._mul(a, b) == a * b
+    monkeypatch.setattr(ioproj, "_JET_PRODUCTS", len(a) * len(b) - 1)
+    with pytest.raises(ioproj.JetTooLargeError):
+        ioproj._mul(a, b)
+
+
+def test_a_monomial_of_the_base_functions_past_the_term_products_is_not_formed(monkeypatch):
+    import flint
+
+    from symident.detection import ioproj
+
+    ctx = flint.fmpq_mpoly_ctx.get(("x", "y"), "degrevlex")
+    x, y = ctx.gens()
+    J = type("J", (), {"R": ctx, "one": ctx.constant(1)})()
+    base = [ioproj.Quo(1 + x + y, []), ioproj.Quo(1 - x, [])]
+    assert ioproj.products(J, base, [(2, 1)])[0].numer == (1 + x + y) ** 2 * (1 - x)
+    monkeypatch.setattr(ioproj, "_JET_PRODUCTS", 8)
+    with pytest.raises(ioproj.JetTooLargeError):
+        ioproj.products(J, base, [(2, 1)])

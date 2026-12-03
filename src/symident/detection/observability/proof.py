@@ -752,7 +752,7 @@ def _lines_dict(lines):
 
 
 def _jet_forms(tapes, ch):
-    """(fs, g, x0, events, times) of the chain `ch` from the jets of its tapes, or why there are none."""
+    """(fs, g, x0, events, times) of the chain `ch` from the jets of the tapes of the chain, or why there are none."""
     if any(not tapes[i].get("jet_f") for i in ch):
         return "no rational form of the kernel"
     t = tapes[ch[0]]
@@ -819,8 +819,8 @@ def _checked_at_random(route):
 
 
 def _rests_read(an, v, ci, rest):
-    """Bezout numbers of the resting systems the identity of condition `ci` with the closed form `v` reads: its own,
-    those of the states x_c<k>, and the largest for a state read by its plain name."""
+    """Bezout numbers of the resting systems the identity of condition `ci` with the closed form `v` reads: that of
+    the condition, those of the states x_c<k>, and the largest for a state read by the plain name."""
     sys = an.sys
     states = set(sys.real_state_names)
     toks = {t for x in v.values() for t in _IDENT.findall(str(x))}
@@ -854,7 +854,7 @@ def prove_exact(an, result):
     except Exception as exc:
         swallow(exc, "exact proof")
         return _fail(dirs, f"field setup failed: {type(exc).__name__}")
-    # L = log(b) of a recast holds no state of its own; its field F(b)/b enters the identities
+    # L = log(b) of a recast holds no separate state; the field F(b)/b enters the identities
     for r in an.recast or []:
         for rg in light["regimes"]:
             F = dict(line.split("=", 1) for line in rg["f"])
@@ -867,7 +867,7 @@ def prove_exact(an, result):
         _exact_scalings(an, dirs)
         return _fail([d for d in dirs if not d.get("exact")], "no exact proof with these nuisance coordinates")
     if nuis:
-        # the input itself starts the chain (log_<name> under a log chart); its component is free as well
+        # the input itself starts the chain (log_<name> under a log chart); the component of the input is free as well
         starts = []
         for w in strs(an.multi.get("nuisance_kept")):
             starts += [x for x in light["states"] if x == w or re.fullmatch(f"log_{re.escape(w)}_*", x)]

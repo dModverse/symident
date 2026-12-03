@@ -988,7 +988,7 @@ def compile_observability_tape_multi(
     paramset |= set(held_param_syms)  # held-variable initial-value parameters
     # coordinates a trafo absorbed stay coordinates
     paramset |= {local.get(_s(n), spy.Symbol(_s(n))) for n in _as_list(keep_coords)}
-    # one coordinate per name: a leaf read off a relation by name is the leaf with its assumptions
+    # one coordinate per name: a leaf read off a relation by name is the leaf with the assumptions on it
     params = sorted(
         {_s(x): x for x in sorted(paramset, key=lambda x: (_s(x), bool(x.assumptions0)))}.values(),
         key=spy.default_sort_key,

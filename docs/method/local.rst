@@ -11,6 +11,8 @@ of the rank is reached.
 Lie derivatives and the observability-identifiability matrix
 ------------------------------------------------------------
 
+.. index:: Lie derivatives
+
 The *Lie derivatives* of the output are
 
 .. math::
@@ -25,15 +27,23 @@ For analytic models they determine the output: near :math:`t_0` it is the Lie se
 
    g(t; \theta) = \sum_{k \ge 0} \frac{(t - t_0)^k}{k!}\, L_F^k h\big(z_0(\theta)\big),
 
+.. index:: Lie order
+
 and elsewhere the analytic continuation of this series, so equal Lie derivatives at :math:`t_0` give equal
 outputs :cite:p:`Pohjanpalo1978`. The Lie derivatives up to the *Lie order* :math:`N`,
 differentiated with respect to :math:`\theta`,
+
+.. index::
+   single: Ψ_N (output coefficients up to order N)
+   single: OIM (observability-identifiability matrix)
 
 .. math::
    :label: eq-oim
 
    \Psi_N(\theta) = \big(h, L_F^1 h, \dots, L_F^N h\big)\big(z_0(\theta)\big), \qquad
    \mathrm{OIM}_N(\theta) = \frac{\partial \Psi_N}{\partial \theta},
+
+.. index:: observability-identifiability matrix
 
 give the *observability-identifiability matrix* (OIM) :cite:p:`Villaverde2016`. The *rows of
 order* :math:`k` are the gradients :math:`\partial_\theta\, L_F^k h_i(z_0(\theta))`,
@@ -62,6 +72,8 @@ and the kernel is spanned by the value of the generator above.
 Ranks over finite fields
 ------------------------
 
+.. index:: modular engine
+
 symident evaluates :math:`\mathrm{OIM}_N` exactly over :math:`\mathbb{F}_p` in a compiled
 *modular engine*: the Lie derivatives as power series in time truncated at order :math:`N`, the
 derivatives with respect to :math:`\theta` as dual numbers :cite:p:`Sedoglavic2002`. A point can
@@ -73,6 +85,8 @@ engine primes, and checked at points uniform modulo the verification prime.
 
 Sufficient Lie order
 --------------------
+
+.. index:: ceiling
 
 The Lie order :math:`N` has to stop, and a rank that stays constant for a few orders is not
 final at a special start, such as an initial value fixed to a number, a resting state or the
@@ -89,25 +103,6 @@ under :math:`F`. By the chain rule,
 **Lemma.** At a generic point of :math:`S`, once :math:`\operatorname{rank} D_{k+1} =
 \operatorname{rank} D_k` for one :math:`k`, the rank stays the same for every later order.
 
-*Proof.* Let :math:`\Omega_k` be the span of the rows of :math:`D_k` over the rational
-functions on :math:`S`. A row is a one-form :math:`\omega = \sum_i \omega_i\, \mathrm{d}z_i`,
-and the Lie derivative of :math:`\omega` along :math:`F` is
-:math:`(\mathcal{L}_F \omega)_i = \sum_j F_j\, \partial_{z_j} \omega_i + \sum_j \omega_j\,
-\partial_{z_i} F_j`. It is additive, satisfies :math:`\mathcal{L}_F(a\, \omega) = F(a)\, \omega
-+ a\, \mathcal{L}_F \omega` for functions :math:`a`, and by the chain rule
-:math:`\mathcal{L}_F\, \partial_z \varphi = \partial_z F(\varphi)`, so it maps the row of
-:math:`L_F^j h_i` to that of :math:`L_F^{j+1} h_i`. Hence
-
-.. math::
-   :label: eq-filtration
-
-   \mathcal{L}_F \sum_{j \le k} a_j\, \partial_z L_F^j h_i
-   = \sum_{j \le k} F(a_j)\, \partial_z L_F^j h_i + \sum_{j \le k} a_j\, \partial_z L_F^{j+1} h_i .
-
-If :math:`\Omega_{k+1} = \Omega_k`, the right-hand side lies in :math:`\Omega_k` for every
-element of :math:`\Omega_k`, so :math:`\Omega_k` is invariant under :math:`\mathcal{L}_F` and
-contains every later row. :math:`\square`
-
 Let :math:`\rho_S`, the *ceiling*, be this final rank at a generic point of :math:`S`.
 
 **Proposition.** Let :math:`S` contain the start :math:`z_0(\theta)` of every
@@ -115,14 +110,7 @@ Let :math:`\rho_S`, the *ceiling*, be this final rank at a generic point of :mat
 equals :math:`\rho_S`, then :math:`\ker \mathrm{OIM}_k(\theta) = \ker \mathrm{OIM}_N(\theta)`
 for all :math:`k \ge N`, both at :math:`\theta^\ast` and at generic :math:`\theta`.
 
-*Proof.* By the lemma no :math:`D_k` exceeds rank :math:`\rho_S` on :math:`S`, so every minor
-of size :math:`\rho_S + 1` vanishes on :math:`S`, and :math:`\operatorname{rank} D_k \le
-\rho_S` at every point of :math:`S`. The rank of :math:`D_N(z_0(\theta))` is the rank of a
-matrix rational in :math:`\theta`, so at generic :math:`\theta` it is at least the value at
-:math:`\theta^\ast`, hence equal to :math:`\rho_S`. Wherever it equals :math:`\rho_S`, the row
-spaces of :math:`D_k(z_0(\theta))`, :math:`k \ge N`, contain that of :math:`D_N` and have
-dimension at most :math:`\rho_S`, so they coincide, and so do the kernels after multiplication
-by :math:`\partial_\theta z_0`. :math:`\square`
+.. index:: resting point, Krylov sequence
 
 The proposition is what the checks of closed forms need: they run at random coordinate values,
 at the order certified at one start. A *resting point* :math:`z_*` is one with
@@ -136,6 +124,8 @@ the same matrix,
    \partial_z L_F^{k+1} h(z_*) = \partial_z L_F^k h(z_*)\; \partial_z F(z_*),
 
 so there one order without change of rank is final at the point itself.
+
+.. index:: plateau
 
 **The set** :math:`S`. Without ``equilibrate``, :math:`S` consists of the starts shifted by a
 subspace :math:`U` of the states, :math:`S = \{z_0(\theta) + (b, 0, 0) : \theta \in \Theta,\ b \in
@@ -160,6 +150,8 @@ a state by a value of the coordinates removes that state from :math:`U`, an even
 state or reads the states adds it, and the proposition extends to the power series of
 :ref:`conditions-events`. :math:`U` and :math:`\rho_S` are taken at points uniform modulo the
 verification prime; the error is bounded in :ref:`order-bound`.
+
+.. index:: saturation guard
 
 **Without a stopping rule.** A direction that is an exact symmetry (:ref:`scalings`,
 :ref:`proofs-over-q`) lies in the kernel at every order, so a rank that together with such
@@ -195,8 +187,9 @@ Non-rational terms
 
 The modular engine needs rational functions. Elementary functions are therefore recast into
 rational form :cite:p:`Savageau1987`, innermost first. A term :math:`\nu = \varphi(\psi)` with
-:math:`\psi` rational in the states becomes a new state with right-hand side :math:`\varphi'(\psi)\,
-\sum_j \partial_{x_j} \psi \, f_j`, which is rational in :math:`\nu` and :math:`\psi` for
+:math:`\psi` rational in the states becomes a new state with right-hand side
+:math:`\frac{\mathrm{d}\varphi}{\mathrm{d}\psi}\, \sum_j \partial_{x_j} \psi \, f_j`, which is
+rational in :math:`\nu` and :math:`\psi` for
 
 .. math::
 
@@ -205,11 +198,15 @@ rational form :cite:p:`Savageau1987`, innermost first. A term :math:`\nu = \varp
    \arctan(\psi):\ \ \frac{1}{1 + \psi^2}, \qquad \operatorname{artanh}(\psi):\ \ \frac{1}{1 -
    \psi^2},
 
+.. index:: free power
+
 and for the other inverse functions contains a square root, which is recast in turn.
 Trigonometric functions go through :math:`\tan(\psi/2)`. A *free power* :math:`b^\mu`, with a
 parameter :math:`\mu` as exponent, becomes a state :math:`B = b^\mu` with companion :math:`L_b =
 \log b`, so that :math:`\mu` enters through :math:`\partial B / \partial \mu = B L_b`. A nesting the
 recast cannot order, such as :math:`\sin(\exp x)`, is refused.
+
+.. index:: leaf
 
 A new state starts at :math:`\varphi(\psi)` of the initial state. Where this depends on the
 coordinates, a transcendental :math:`\varphi` becomes a separate input of the engine, a *leaf*,
@@ -223,10 +220,11 @@ the declared signs do not make positive on :math:`\Theta` is named in ``info["li
 
 **Terms of resting states.** Under ``equilibrate`` a transcendental term :math:`\varphi(\psi(x,
 \theta))` is a leaf :math:`W` in the balances as well, tied to states and coordinates by
-:math:`\mathrm{d}W = \varphi'(\psi)\, \mathrm{d}\psi`, and the resting states are solved at the drawn
-leaves. Let :math:`M = \{(\theta, x, W) : f(x, \theta, W) = 0,\ W = \varphi(\psi(x, \theta))\}` be
-the resting set and :math:`A` the component of :math:`\{f(x, \theta, W) = 0\}` on which the drawn
-points lie. Rank and kernel are rational, so their generic values on :math:`A` are those on
+:math:`\mathrm{d}W = \frac{\mathrm{d}\varphi}{\mathrm{d}\psi}\, \mathrm{d}\psi`, and the resting
+states are solved at the drawn leaves. Let :math:`M = \{(\theta, x, W) : f(x, \theta, W) = 0,\ W =
+\varphi(\psi(x, \theta))\}` be the resting set and :math:`A` the component of :math:`\{f(x, \theta,
+W) = 0\}` on which the drawn points lie. Rank and kernel are rational, so their generic values on
+:math:`A` are those on
 :math:`M` when :math:`M` is Zariski dense in :math:`A`. This holds when the resting values of the
 states inside the arguments vary independently of the coordinates inside them, which gives a chart
 of :math:`M` with rational arguments, and no nontrivial integer combination of the arguments is
@@ -236,12 +234,6 @@ Kolchin-Ostrowski theorem :cite:p:`Kolchin1968,Ostrowski1946`:
 **Lemma.** Exponentials :math:`e^{\psi_1}, \dots, e^{\psi_n}` of rational functions :math:`\psi_i
 \in \mathbb{C}(z)` are algebraically independent over :math:`\mathbb{C}(z)` if and only if no
 nontrivial integer combination :math:`\sum_i n_i \psi_i` is constant.
-
-*Proof of the direction used.* A relation reads :math:`\sum_a c_a(z)\, e^{\langle a, \psi \rangle}
-= 0` with rational :math:`c_a \ne 0` and exponents that differ pairwise by nonconstant functions,
-also on a generic line. In a relation with the fewest terms, divided by the last term and
-differentiated, every :math:`r_j' + r_j h_j' = 0`, so :math:`e^{h_j}` is a constant over a rational
-function, which a nonconstant rational :math:`h_j` excludes. :math:`\square`
 
 Logarithms of rational functions no product of integer powers of which is constant are
 algebraically independent in the same way, and :math:`\tan(\psi/2)` is rational in
@@ -281,12 +273,6 @@ The stopping rule of :ref:`sufficient-lie-order` extends to these outputs. Let :
 **Lemma.** Let :math:`U_\infty` be the span of the coefficients of :math:`u`. Then :math:`\dim
 U_\infty \le \rho_S`.
 
-*Proof.* :math:`\dim U_\infty` is the rank of the Wronskian matrix :math:`(u^{(j)}(t))_{j \ge 0}`.
-By the chain rule :math:`u^{(j)}(t) = \partial_z L_F^j h(\varphi_t(z_0))\, \Phi(t)` with the
-invertible fundamental matrix :math:`\Phi(t)`, and for small :math:`t > 0`, :math:`\varphi_t(z_0)`
-is a point of :math:`S` where the output is defined, so the rank is at most :math:`\rho_S`.
-:math:`\square`
-
 If the coefficients of :math:`u` up to order :math:`N`, those of negative order included, reach
 rank :math:`\rho_S` at the start, they span :math:`U_\infty`, and the order is proven sufficient.
 The event that the base point lies where a leading coefficient vanishes is not counted in
@@ -302,20 +288,18 @@ coordinate :math:`\alpha > 0`. Generically :math:`x = c_x t^k (1 + O(t))` with :
 
    x^\alpha = S\, Q, \qquad Q = \Big(\frac{x}{c_x t^k}\Big)^{\alpha},
 
+.. index:: layer
+
 where :math:`Q` is a power series in :math:`t` with constant term 1. Every state and output becomes
 a power series in :math:`t` and :math:`S`; a coefficient of :math:`t^n S^m`, the *index* :math:`n`
 and the *layer* :math:`m`, stands for :math:`t^{n - km + km\alpha}`, and differentiation multiplies
 it by :math:`\lambda_{n,m} = n + km(\alpha - 1) \ge \min(1, \alpha)\, n`. So the coefficients
 :math:`d_{n,m}` are rational in :math:`\theta` for :math:`\alpha > 0`, and the series converges for
-small :math:`t > 0` by a Cauchy majorant.
+small :math:`t > 0`.
 
 **Lemma.** For distinct real numbers :math:`q_j`, the functions :math:`t^{q_j}` and :math:`t^{q_j}
 \log t` are linearly independent over :math:`\mathbb{R}` on every interval :math:`(0,
 \varepsilon)`, also as terms of convergent sums whose exponents have no accumulation point.
-
-*Proof.* In a relation, divide by the term of least exponent with a nonzero coefficient
-:math:`a_j + b_j \log t`; the other terms tend to 0 as :math:`t \to 0^+`, and :math:`a_j + b_j
-\log t` does not. :math:`\square`
 
 For :math:`\alpha \notin \mathbb{Q}` distinct :math:`(n, m)` give distinct exponents, and with
 several powers this holds where the exponents are distinct coordinates; two powers of states at 0

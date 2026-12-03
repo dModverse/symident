@@ -8,7 +8,7 @@ from ..sym.parse import model_sympify
 
 
 def _side_text(e):
-    """`e > 0` as an inequality between its positive and its negative terms, e.g. "k01 > k12"."""
+    """`e > 0` as an inequality between the positive and the negative terms of e, e.g. "k01 > k12"."""
     pos, neg = [], []
     for t in spy.Add.make_args(spy.expand(e)):
         (neg if t.could_extract_minus_sign() else pos).append(t)

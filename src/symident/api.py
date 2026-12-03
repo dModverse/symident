@@ -22,7 +22,7 @@ _GLOBAL_OPTIONS = (
     "points",
     "memory",
     "experiments",
-    "msolve_entries",
+    "msolve_work",
     "msolve_terms",
     "search_entries",
     "elimination_terms",
@@ -305,6 +305,13 @@ class Symmetry(dict):
         return {k: model_sympify(v) for k, v in self["generator"].items()}
 
 
+def _level_rank(out):
+    """The order of the level of a result of discrete(): exact above verified above checked above the rest, and at
+    one level a result without premises above one with."""
+    cert = (out.get("info") or {}).get("certificate") or {}
+    return 2 * {"exact": 3, "verified": 2, "checked": 1}.get(cert.get("complete"), 0) - bool(cert.get("premises"))
+
+
 class Symmetries:
     """Result of :func:`detect`.
 
@@ -437,7 +444,7 @@ class Symmetries:
         -------
         dict or None
             ``{"count", "order", "prime"}``, or None where the model is not rational, msolve
-            fails, reaches the work caps (``msolve_entries`` and ``msolve_terms`` of
+            fails, reaches the work caps (``msolve_work`` and ``msolve_terms`` of
             :meth:`discrete`), or the solutions are not finitely many. Points where a
             coordinate or a denominator vanishes are not counted.
 
@@ -496,7 +503,7 @@ class Symmetries:
         cores=1,
         memory=None,
         experiments=None,
-        msolve_entries=None,
+        msolve_work=None,
         msolve_terms=None,
         search_entries=None,
         elimination_terms=None,
@@ -543,21 +550,24 @@ class Symmetries:
             one experiment finds none; ``True`` runs it first with the number of experiments from
             the rank criterion, a number ``K`` with ``K`` experiments, ``False`` never.
             ``info["experiments"]`` reports it, or why it does not apply.
-        msolve_entries : int, optional
-            The nonzero entries of the matrices of the F4 rounds that one call of msolve may reduce,
-            4 * 10^8 by default, read from the output of msolve; the call ends after the round that
-            passes it, without a result. The first short count and the count of a block before the
-            stages take a fraction of it.
+        msolve_work : int, optional
+            The work of the F4 rounds that one call of msolve may do, 10^10 by default, read from
+            the output of msolve: per round the columns of the matrix times the pairs selected and
+            the elements of the basis before it, and the new elements times the pairs after it. A
+            round is charged at the header with the widest matrix so far, so the call ends before
+            the symbolic preprocessing of a round past the cap, without a result. The first short
+            count and the count of a block before the stages take a fraction of it, and the calls
+            of one count share twice this cap.
         msolve_terms : int, optional
             The most terms of one system given to msolve, 10^5 by default; a larger system is not
             solved.
         search_entries : int, optional
-            The entries of the matrices over finite fields that the exact count may reduce, 5 * 10^8
+            The entries of the matrices over finite fields that the exact count may reduce, 2 * 10^9
             by default, in the search for the invariant functions as rational functions of the
             output coefficients (docs/method/global.rst, "The exact count").
         elimination_terms : int, optional
             The most terms of a polynomial of the elimination of the states in the exact count,
-            3 * 10^6 by default.
+            3 * 10^6 by default, and of the minors of one determinant together.
 
         The global analysis stops on these work limits and on further fixed caps on orders,
         points and candidates, never on a clock, so that the result is the same on every machine.
@@ -584,8 +594,10 @@ class Symmetries:
             ``rewrites``, ``candidates``, ``timing`` (seconds per stage), ``certificate`` (what
             the result rests on: the invariance per map, the size of the orbit, ``exact`` with the
             invariant functions as rational functions of the output coefficients, the verified
-            count with ``count_bound``, or the axiom of the count where neither applies, and
-            ``complete``: ``"exact"``, ``"verified"``, ``"axiom"``, ``"no"`` or ``"open"``; with the
+            count with ``count_bound``, or the count modulo a prime without a bound where neither
+            applies, and ``complete``: ``"exact"``, ``"verified"``, ``"checked"``, ``"no"`` or
+            ``"open"``; ``premises``, each ``{"kind", "text"}``, under which the count holds at the
+            stated level; with the
             count of several experiments also ``route``, and ``pinned`` where the exact search stopped
             and the functions it proved were counted), ``experiments`` (the number of experiments,
             the orders, the count and the certificate ``first_integrals`` of the premise, or ``why``
@@ -603,7 +615,7 @@ class Symmetries:
         from .detection import work
 
         limits = {
-            "msolve_entries": msolve_entries,
+            "msolve_work": msolve_work,
             "msolve_terms": msolve_terms,
             "search_entries": search_entries,
             "elimination_terms": elimination_terms,
@@ -623,6 +635,7 @@ class Symmetries:
             from .detection.relax import terms_of_states
 
             obs = self.model.observables
+            relaxed = None
             if isinstance(obs, dict) and terms_of_states(self.model.odes, obs):
                 # the relaxed model is rational: the directions reduce there, without a reduction of this model
                 try:
@@ -633,13 +646,17 @@ class Symmetries:
                         cores=cores,
                     )
                     if not (out["info"].get("certificate") or {}).get("relaxed_why"):
-                        return out
+                        if _level_rank(out) >= _level_rank({"info": {"certificate": {"complete": "verified"}}}):
+                            return out
+                        relaxed = out
                 except ValueError:
                     pass
             # the continuous symmetries first: the reduced model has a finite fiber
             try:
                 red = self._reduced_detection()
             except ValueError as exc:
+                if relaxed is not None:
+                    return self._keep_discrete(relaxed)
                 from .detection.rationalize import _blocking
                 from .sym.parse import model_sympify
 
@@ -650,6 +667,8 @@ class Symmetries:
                 # a direction the reduction does not remove can be a scaling of the relaxed model
                 return self._relaxed_discrete(exc, order=order, points=points, cores=cores, experiments=experiments)
             out = red.discrete(order=order, points=points, cores=cores, experiments=experiments)
+            if relaxed is not None and _level_rank(relaxed) > _level_rank(out):
+                return self._keep_discrete(relaxed)
             out["info"]["reduced"] = {
                 "trafo": red.model.trafo,
                 "fixed": list(red.model.fixed or []),
@@ -667,6 +686,15 @@ class Symmetries:
             return self._relaxed_discrete(exc, order=order, points=points, cores=cores, experiments=experiments)
         st = self.info.get("settings") or {}
         positive = st.get("positive", True)
+        rest = rw.get("rest")
+        if rest is not None:
+            coords = list(rest["coordinates"])
+            if positive is not True:
+                # a resting value holds the sign of the state; a coordinate solved in exchange holds none
+                old = [str(x) for x in declared(positive)[0] or ()] + [str(x) for x in declared(positive)[1]]
+                positive = [p for p in old if p not in rest["exchanged"]] + [
+                    r for x, r in rest["rest"].items() if x in old
+                ]
         if rw["logs"] and positive is not True:
             # X = b^theta is positive whatever the domain of theta
             positive = list(declared(positive)[0] or ()) + [str(x) for x in declared(positive)[1]] + list(rw["logs"])
@@ -689,6 +717,8 @@ class Symmetries:
             "a prime, the real count at rational points"
         ] + out["info"]["limits"]
         out["info"]["rewrites"] = rw["rewrites"]
+        if rest is not None:
+            self._rest_exchanged(out, rest)
         if rw["eliminated"]:
             out["info"]["eliminated"] = {x: v.replace("**", "^") for x, v in rw["eliminated"].items()}
             free = [t for t in self.model.totals or {} if t in set(coords)]
@@ -707,6 +737,45 @@ class Symmetries:
             report_given(out, rw["logs"])
         return self._keep_discrete(out)
 
+    def _rest_exchanged(self, out, rest):
+        """The result of discrete() in the resting chart: the coordinates solved from the balances map the values
+        of the coordinates injectively into the chart, so a count of one there is one here; other counts and the
+        maps stay in the chart."""
+        info = out["info"]
+        cert = info.get("certificate") or {}
+        info["rest_exchange"] = rest
+        if rest.get("kind") == "root":
+            info["limits"].append(
+                "the start "
+                + ", ".join(rest["rest"].values())
+                + f" holds {rest['root']} and is a coordinate in place of "
+                + ", ".join(rest["exchanged"])
+                + ", solved from it (info['discrete']['rest_exchange']); the count is that of this chart, "
+                "and the domain does not hold the coordinates solved in exchange in their declared signs"
+            )
+        else:
+            info["limits"].append(
+                "under equilibrate the resting values "
+                + ", ".join(rest["rest"].values())
+                + " are coordinates in place of "
+                + ", ".join(rest["exchanged"])
+                + ", solved from the balances (info['discrete']['rest_exchange']); the count is that of this chart, "
+                "and the domain does not hold the coordinates solved in exchange in their declared signs"
+            )
+        cert.setdefault("proven", []).append(
+            "the coordinates solved in exchange are rational functions of the chart, so the values of the "
+            "coordinates with the output of a generic point map injectively into the fiber of the chart"
+        )
+        info["count_domain"] = None
+        if info.get("count") != 1:
+            # a map of the chart need not keep the resting state the model starts from
+            cert["rest_why"] = "the count of the chart is not one, and the maps of the chart are not mapped back"
+            if cert.get("complete") in ("exact", "verified", "checked"):
+                cert["complete"] = "open"
+            info["count_final"] = False
+            for sym in out["symmetries"]:
+                sym["chart"] = True
+
     def _keep_discrete(self, out):
         """The result `out` of discrete(), stored on this result."""
         self.info["discrete"] = out["info"]
@@ -719,7 +788,16 @@ class Symmetries:
         """discrete() on the relaxed model of detection.relax: the count there, modulo the continuous directions, bounds
         the count of the model, which is proven where the new coordinates are absorbed or independent and the maps
         keep the starts of the new states (docs/method/global.rst, "Rational form of the fiber")."""
-        from .detection.relax import independent_leaves, keeps_leaves, relax, scalings_keep_leaves
+        from .detection.discrete import add_premise
+        from .detection.relax import (
+            affine_on_orbits,
+            independent_leaves,
+            keeps_leaves,
+            monotone_on_orbits,
+            private_leaves,
+            relax,
+            scalings_keep_leaves,
+        )
 
         if getattr(self, "_relaxed", False):
             # a relaxed model is not relaxed again
@@ -774,16 +852,25 @@ class Symmetries:
         out = r.discrete(**opts)
         info = out["info"]
         cert = info.get("certificate") or {}
-        why = (
-            scalings_keep_leaves(r._raw.get("symmetries") or [], rx["leaves"], rx["dropped"])
-            if not r.identifiable
-            else None
+        syms = r._raw.get("symmetries") or []
+        why = scalings_keep_leaves(syms, rx["leaves"], rx["dropped"]) if not r.identifiable else None
+        affine = why is not None and affine_on_orbits(syms, rx["leaves"], rx["dropped"]) is None
+        monotone = (
+            why is not None
+            and not affine
+            and monotone_on_orbits(syms, rx["leaves"], rx["dropped"], rx["positive"]) is None
         )
+        if affine or monotone:
+            why = None
         moved = {n for s in r._raw.get("symmetries") or [] for n in s.get("support") or []}
         free = [lf for lf in rx["leaves"] if lf["absorbs"] is None and lf["name"] not in moved]
         kinds = {lf["kind"] for lf in free}
         premise = None
-        if free and not (len(kinds) == 1 and kinds <= {"exp", "log"} and independent_leaves(free, coords)):
+        if (
+            free
+            and not (len(kinds) == 1 and kinds <= {"exp", "log"} and independent_leaves(free, coords))
+            and not private_leaves(free, coords)
+        ):
             premise = (
                 "the starts of the new states " + ", ".join(lf["name"] for lf in free) + " are algebraically "
                 "independent over the rational functions of the coordinates"
@@ -831,19 +918,31 @@ class Symmetries:
             info["relaxed"]["count"], info["count"] = count, None
             info["count_domain"] = None
             cert["relaxed_why"] = why
-            if cert.get("complete") in ("exact", "verified", "axiom"):
+            if cert.get("complete") in ("exact", "verified", "checked"):
                 cert["complete"] = "open"
             info["count_final"] = False
         elif premise is not None:
-            # with the premises of the count of the relaxed model
-            cert["premise"] = "; ".join(p for p in (cert.get("premise"), premise) if p)
-            if cert.get("complete") in ("exact", "verified"):
-                cert["complete"] = "axiom"
-                cert["axiom"] = cert["premise"]
+            # with the premise of the count of the relaxed model
+            add_premise(cert, "independent_starts", premise)
         cert.setdefault("proven", []).append(
             "the values of the coordinates with the output of a generic point map injectively into the fiber of the "
             "relaxed model modulo the continuous directions"
         )
+        if affine:
+            cert["proven"].append(
+                "the conditions that tie the new coordinates to their starts are affine in the parameters of the "
+                "continuous directions on every orbit, so an orbit meets the starts in a connected set"
+            )
+        if monotone:
+            cert["proven"].append(
+                "the conditions that tie the new coordinates to their starts have rates along the continuous "
+                "directions whose principal minors keep one sign on the domain, so an orbit meets the starts in the "
+                "domain in one point at most (Gale and Nikaido)"
+            )
+            info["limits"].append(
+                "the count of the relaxed model bounds the points of the fiber in the domain, where the conditions "
+                "of the new coordinates are monotone along the continuous directions"
+            )
         for s in out["symmetries"]:
             if s.get("map"):
                 s["relaxed"] = True
@@ -899,7 +998,7 @@ class Symmetries:
             time_value,
         )
         from .detection.core import _input_jets
-        from .detection.discrete import observed_states, resting_start
+        from .detection.discrete import observed_states, resting_exchange, resting_start
         from .errors import SYMPY_FAILS
         from .rexpr import get_symbols, replace_symbols
         from .sym.switching import _SWITCHY
@@ -921,12 +1020,22 @@ class Symmetries:
             from .detection.cq import reduced_by_totals
 
             f0, obs, events, recon = reduced_by_totals(f0, obs, events, m.totals, st["eliminated"])
+        from .detection.clock import clock_events
+
+        # a switch on the clock alone is an indicator state set by an event at the time of the switch
+        gs = list(obs) if isinstance(obs, (list, tuple)) else [dict(obs)]
+        clock = clock_events(f0, gs, list(get_symbols(list(f0.values()))), st.get("positive", True))
+        clock_starts = {}
+        if clock is not None:
+            f0, gs, clock_starts, clock_ev = clock
+            obs = gs if isinstance(obs, (list, tuple)) else gs[0]
+            events = list(events) + [{**e, "root": None} for e in clock_ev]
         states = list(f0)
         obs_list = list(obs) if isinstance(obs, (list, tuple)) else None
         texts = list(f0.values()) + [str(v) for o in (obs_list or [obs]) for v in dict(o).values()]
         roots = [e for e in events if e.get("root") is not None]
         hy = None
-        if self.info.get("switching") or roots or any(_SWITCHY.search(v) for v in texts):
+        if (self.info.get("switching") and clock is None) or roots or any(_SWITCHY.search(v) for v in texts):
             if not switches:
                 return None
             hy = self._switches(f0, obs, events, what)
@@ -948,6 +1057,7 @@ class Symmetries:
         rows = (grid.rows if grid is not None and grid.rows else None) or [str(c + 1) for c in range(K)]
         inputs = set(m.inputs or [])
         per = []
+        chart = {}
         for c in range(K):
             g = {str(k): str(v) for k, v in dict(obs_list[c] if obs_list else obs).items()}
             # one simultaneous substitution as in the detection: the trafo, then the cells of the grid
@@ -957,6 +1067,7 @@ class Symmetries:
                 if str(k) not in recon
             }
             tr = initial_value_split([tr], list(f0), taken=list(g))["trafos"][0]
+            tr.update(clock_starts)
             sub = {k: v for k, v in tr.items() if k not in f0}
             cells = (
                 {}
@@ -997,7 +1108,16 @@ class Symmetries:
             ic = {x: "0" if x in inputs else at_time(apply(tr.get(x, cells.get(x, x))), start) for x in f}
             if equil:
                 # the condition rests with the inputs at zero before the events at the start
-                ic = resting_start(f, ic, inputs, set(self.info.get("coordinates") or ()))
+                cset = set(self.info.get("coordinates") or ())
+                try:
+                    ic = resting_start(f, ic, inputs, cset)
+                except ValueError as exc:
+                    if what != "discrete()" or "does not solve the balances" not in str(exc):
+                        raise
+                    try:
+                        ic = resting_exchange(f, ic, inputs, cset, chart, list(m.fixed or []), st.get("positive", True))
+                    except ValueError as err:
+                        raise ValueError(f"{exc}; no resting chart: {err}") from None
             # an event on a state the observables do not depend on changes nothing
             ev = [e for e in ev if e["var"] in f]
             first = [e for e in ev if time_value(e["time"]) is not None and time_value(e["time"]) <= t0]
@@ -1076,15 +1196,46 @@ class Symmetries:
             if regimes is not None:
                 for part in parts[n0:]:
                     part["surfaces"] = [apply(q) for q in regimes[0]["surfaces"]]
+        coords = list(self.info.get("coordinates") or ())
+        if not chart:
+            from .detection.restchart import root_chart
+
+            # starts with the square root of a polynomial: the start of one state in exchange for a coordinate
+            chart = root_chart(parts, coords, st.get("positive", True), list(m.fixed or [])) or {}
+        if chart:
+            # the coordinates solved from the balances in exchange for the resting values
+            ex = {str(p): f"({v})" for p, v in chart["exchanged"].items()}
+
+            def swap(e):
+                return None if e is None else replace_symbols(list(ex), list(ex.values()), str(e))
+
+            for part in parts:
+                for seg in part["segments"]:
+                    seg["f"] = {k: swap(v) for k, v in seg["f"].items()}
+                    seg["g"] = {k: swap(v) for k, v in seg["g"].items()}
+                    if "ic" in seg:
+                        seg["ic"] = {k: swap(v) for k, v in seg["ic"].items()}
+                    for e in seg.get("events") or []:
+                        e["value"] = swap(e["value"])
+            coords = [c for c in coords if c not in ex] + [str(r) for r in chart["rest"].values()]
         from .detection.rationalize import NotRationalError, rationalize
 
         try:
-            parts, rewrites, logs = rationalize(parts, list(self.info.get("coordinates") or ()), states)
+            parts, rewrites, logs = rationalize(parts, coords, states)
         except NotRationalError:
             raise
         except SYMPY_FAILS as exc:
             raise ValueError(f"{what} needs a model rational in the states and coordinates") from exc
-        return parts, {"rewrites": rewrites, "logs": logs, "states": states, "eliminated": recon}
+        rest = None
+        if chart:
+            rest = {
+                "rest": {str(x): str(r) for x, r in chart["rest"].items()},
+                "exchanged": {str(p): str(v).replace("**", "^") for p, v in chart["exchanged"].items()},
+                "coordinates": coords,
+            }
+            if chart.get("kind") == "root":
+                rest.update(kind="root", root=chart["root"])
+        return parts, {"rewrites": rewrites, "logs": logs, "states": states, "eliminated": recon, "rest": rest}
 
     def _switches(self, f, obs, events, what):
         """The model in the indicators of the undecided switches (sym.switching.Hybrid), a dict where the declared
@@ -1412,7 +1563,7 @@ def detect(
         ``info["discrete"]["unsupported"]`` and a warning.
     global_options : dict, optional
         Arguments of the global analysis: ``order``, ``points``, ``memory``, ``experiments`` and the
-        work limits ``msolve_entries``, ``msolve_terms``, ``search_entries`` and
+        work limits ``msolve_work``, ``msolve_terms``, ``search_entries`` and
         ``elimination_terms`` of :meth:`Symmetries.discrete`.
 
     Returns

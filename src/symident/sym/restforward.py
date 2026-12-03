@@ -2,6 +2,7 @@
 
 import contextlib
 import contextvars
+import copy
 import sys
 
 import sympy as spy
@@ -22,6 +23,11 @@ def excluding_rates(names):
         yield
     finally:
         _excluded.reset(token)
+
+
+def _divides(pv):
+    """Whether the rate of `pv` divides the balance: solved from it, the rate would be zero at every draw."""
+    return pv.nth(0) == 0
 
 
 def _forward_rate_pick(rhs_by_name, solve_states, param_names, forcings, keep_free=None):
@@ -48,7 +54,7 @@ def _forward_rate_pick(rhs_by_name, solve_states, param_names, forcings, keep_fr
                 pv = spy.Poly(f, r)
             except spy.PolynomialError:
                 continue
-            if pv.degree() != 1 or r in pv.nth(1).free_symbols:
+            if pv.degree() != 1 or r in pv.nth(1).free_symbols or _divides(pv):
                 continue
             coef = pv.nth(1)
             turnover = s_sym in coef.free_symbols
@@ -124,7 +130,7 @@ def _forward_plan_once(rhs_by_name, solve_states, param_names, forcings, keep_fr
                 pv = spy.Poly(polys[s], r)
             except spy.PolynomialError:
                 continue
-            if pv.degree() == 1 and r not in pv.nth(1).free_symbols:
+            if pv.degree() == 1 and r not in pv.nth(1).free_symbols and not _divides(pv):
                 lst.append(str(r))
         cand[s] = lst
     state_set = set(solve_states)
@@ -282,6 +288,16 @@ def _forward_plan_once(rhs_by_name, solve_states, param_names, forcings, keep_fr
 
 
 _forward_cache: dict = {}
+# the plans depend on the balances only: every draw of one resting system shares them
+_plan_cache: dict = {}
+
+
+def _memo(key, make):
+    if key not in _plan_cache:
+        if len(_plan_cache) >= 256:
+            _plan_cache.clear()
+        _plan_cache[key] = make()
+    return copy.deepcopy(_plan_cache[key])
 
 
 def _forward_compile(model, state_names, param_names, forcings, solve_rates, state_solve=(), held=()):
@@ -374,10 +390,24 @@ def solve_forward_modular(
         (_ps, _ss, _polys, *_r) = _ss_compile(model, state_names, param_names, forcings, linear=False)
         rhs_by_name = {str(_ss[i]): _polys[i] for i in range(len(_ss))}
         ss_names = [str(s) for s in _ss if str(s) not in held]
-        solve_rates = _forward_rate_pick(rhs_by_name, ss_names, param_names, forcings, keep_free=keep_free)
+        key = (
+            session.current().seed("restforward.basis"),
+            tuple(model),
+            tuple(ss_names),
+            tuple(param_names),
+            tuple(sorted(forcings)),
+            tuple(sorted(keep_free)),
+        )
+
+        def planned():
+            return _memo(("plan", *key), lambda: _forward_plan(rhs_by_name, ss_names, param_names, forcings, keep_free))
+
+        solve_rates = _memo(
+            ("pick", *key), lambda: _forward_rate_pick(rhs_by_name, ss_names, param_names, forcings, keep_free)
+        )
         state_solve = []
         if solve_rates is None:
-            plan = _forward_plan(rhs_by_name, ss_names, param_names, forcings, keep_free=keep_free)
+            plan = planned()
             if plan is None:
                 return {"ok": False, "why": "no complete forward rate matching"}
             state_solve, solve_rates = plan
@@ -385,7 +415,7 @@ def solve_forward_modular(
     c = _forward_compile(model, state_names, param_names, forcings, solve_rates, state_solve, held)
     if "bad" in c and picked:
         # the direct pick holds two rates of one product: use the planned matching
-        plan = _forward_plan(rhs_by_name, ss_names, param_names, forcings, keep_free=keep_free)
+        plan = planned()
         if plan is not None:
             state_solve, solve_rates = plan
             c = _forward_compile(model, state_names, param_names, forcings, solve_rates, state_solve, held)
@@ -417,7 +447,7 @@ def solve_forward_modular(
     if X is None and picked and not state_solve:
         # a matching of the direct pick is singular where a sum of balances holds none of the picked rates;
         # the plan takes a column basis of the coefficient matrix at a random point
-        plan = _forward_plan(rhs_by_name, ss_names, param_names, forcings, keep_free=keep_free)
+        plan = planned()
         if plan is not None and list(plan[1]) != list(solve_rates):
             return solve_forward_modular(
                 model,

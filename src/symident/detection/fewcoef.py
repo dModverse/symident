@@ -109,58 +109,56 @@ def _ranges(lines, p, r0, entries, beta=None):
     """{entry: per parameter (lowest, highest) exponent} of the entries over entry r0 that are Laurent polynomials on
     every axis line; with the number of entries found on every line that are not, and with `beta`, the point of the
     lines, {entry: gradient there}."""
-    out, other, grads = {}, 0, {}
-    for e in entries:
-        rg, gr = [], []
-        for ts, vals in lines:
-            den = vals[:, r0]
-            if not den.all():
-                break
-            w = [int(a) * pow(int(b), -1, p) % p for a, b in zip(vals[:, e], den)]
-            got = ioproj.ratrec1(ts, w, p)
+    entries = list(entries)
+    alive = set(entries)
+    rg, gr, other = {e: [] for e in entries}, {e: [] for e in entries}, 0
+    for v, (ts, vals) in enumerate(lines):
+        den = vals[:, r0]
+        if not den.all():
+            alive = set()
+            break
+        cols = [e for e in entries if e in alive]
+        inv = np.array([pow(int(d), -1, p) for d in den], dtype=np.int64)
+        W = vals[:, cols] % p * inv[:, None] % p
+        for e, got in zip(cols, ioproj.ratrec_columns(ts, W, p)):
             if got is None:
-                break
+                alive.discard(e)
+                continue
             a = _pure(got[1])
             nz = [i for i, c in enumerate(got[0]) if c]
-            if a is None:
-                other += 1
-                break
-            if not nz:
-                break
-            rg.append((nz[0] - a, nz[-1] - a))
+            if a is None or not nz:
+                other += a is None
+                alive.discard(e)
+                continue
+            rg[e].append((nz[0] - a, nz[-1] - a))
             if beta is not None:
                 # d/dt N(t) t^-a at t = beta_v
-                t0 = beta[len(rg) - 1]
+                t0 = beta[v]
                 N = sum(c * pow(t0, i, p) for i, c in enumerate(got[0])) % p
                 dN = sum(i * c * pow(t0, i - 1, p) for i, c in enumerate(got[0]) if i) % p
-                gr.append((dN * t0 - a * N) * pow(pow(t0, a + 1, p), -1, p) % p)
-        else:
-            out[e] = rg
-            grads[e] = gr
+                gr[e].append((dN * t0 - a * N) * pow(pow(t0, a + 1, p), -1, p) % p)
+    out = {e: rg[e] for e in entries if e in alive}
+    grads = {e: gr[e] for e in out}
     return (out, other, grads) if beta is not None else (out, other)
 
 
 def _monomial_ref(lines, p, r):
-    """The entries whose coefficient is a monomial in the parameters, least degree first: on every axis line the
+    """The first entry, least degree first, whose coefficient is a monomial in the parameters: on every axis line the
     quotient by the normalizing entry has a numerator with one term, and every other entry over it is a Laurent
-    polynomial there."""
-    cands = []
-    for e in range(r):
-        tot = 0
-        for ts, vals in lines:
-            got = ioproj.ratrec1(ts, [int(x) for x in vals[:, e]], p)
+    polynomial there; [] where none of the eight of least degree is."""
+    tot = dict.fromkeys(range(r), 0)
+    for ts, vals in lines:
+        for e, got in zip(range(r), ioproj.ratrec_columns(ts, vals, p)):
             a = None if got is None else _pure(got[0])
-            if a is None:
-                break
-            tot += a
-        else:
-            cands.append((tot, e))
-    out = []
-    for _, e in sorted(cands)[:8]:
+            if e in tot and a is None:
+                del tot[e]
+            elif e in tot:
+                tot[e] += a
+    for e in sorted(tot, key=lambda e: (tot[e], e))[:8]:
         found, other = _ranges(lines, p, e, range(r))
         if not other and len(found) > 1:
-            out.append((e, found))
-    return out
+            return [(e, found)]
+    return []
 
 
 class _BT:
@@ -298,13 +296,13 @@ class _Bounds:
         funcs = pr.base.funcs
 
         def deg(P):
-            return max((sum(m) for m in P.itermonoms()), default=0)
+            return max((int(sum(m)) for m in P.monoms()), default=0)
 
         def height(P):
             # log2 of the 1-norm of P times the least common multiple of the denominators of the coefficients
-            dens = [int(c.denominator) for c in P.itercoeffs()]
+            dens = [int(c.denominator) for c in P.coeffs()]
             L = math.lcm(*dens) if dens else 1
-            return math.log2(max(1, sum(abs(int(c.numerator) * (L // int(c.denominator))) for c in P.itercoeffs())))
+            return math.log2(max(1, sum(abs(int(c.numerator) * (L // int(c.denominator))) for c in P.coeffs())))
 
         dN = [deg(f.numer) for f in funcs]
         hN = [height(f.numer) for f in funcs]

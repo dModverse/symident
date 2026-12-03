@@ -310,13 +310,267 @@ py::array_t<i64> mono_matrix(py::array_t<i64, py::array::c_style | py::array::fo
   return out;
 }
 
+typedef std::vector<u64> Poly;
+
+void trim(Poly& a) {
+  while (!a.empty() && !a.back()) a.pop_back();
+}
+
+// a - q b modulo p, trimmed
+Poly sub_mul(const Poly& a, const Poly& q, const Poly& b, const Mod& md) {
+  Poly out(std::max(a.size(), q.empty() || b.empty() ? 0 : q.size() + b.size() - 1), 0);
+  for (size_t i = 0; i < a.size(); ++i) out[i] = a[i];
+  for (size_t i = 0; i < q.size(); ++i)
+    if (q[i])
+      for (size_t j = 0; j < b.size(); ++j) out[i + j] = md.sub(out[i + j], md.mul(q[i], b[j]));
+  trim(out);
+  return out;
+}
+
+// The rational function of one variable through the points (ts, v): the step of the extended Euclidean algorithm
+// before the quotient of largest degree, at least three; false where there is none. As ioproj.ratrec1().
+bool ratrec(const std::vector<u64>& ts, const std::vector<u64>& dinv, const Poly& m, std::vector<u64> c, const Mod& md,
+            Poly& num, Poly& den) {
+  const int n = (int)ts.size();
+  for (int j = 1; j < n; ++j)
+    for (int i = n - 1; i >= j; --i)
+      c[i] = md.mul(md.sub(c[i], c[i - 1]), dinv[(size_t)j * n + i]);
+  Poly r1(n, 0);
+  for (int i = n - 1; i >= 0; --i) {
+    for (int k = n - 1; k >= 1; --k) r1[k] = md.sub(r1[k - 1], md.mul(ts[i], r1[k]));
+    r1[0] = (md.p - md.mul(ts[i], r1[0])) % md.p;
+    r1[0] = (r1[0] + c[i]) % md.p;
+  }
+  trim(r1);
+  if (r1.empty()) {
+    num.clear();
+    den.assign(1, 1);
+    return true;
+  }
+  Poly r0 = m, s0, s1(1, 1), bn, bd;
+  int gap = 2;
+  bool got = false;
+  while (!r1.empty()) {
+    Poly q(r0.size() >= r1.size() ? r0.size() - r1.size() + 1 : 1, 0), r = r0;
+    const u64 inv = md.inv(r1.back());
+    for (int k = (int)r0.size() - (int)r1.size(); k >= 0; --k) {
+      const u64 a = md.mul(r[k + r1.size() - 1], inv);
+      q[k] = a;
+      if (a)
+        for (size_t j = 0; j < r1.size(); ++j) r[k + j] = md.sub(r[k + j], md.mul(a, r1[j]));
+    }
+    r.resize(r1.size() - 1);
+    trim(q);
+    trim(r);
+    if ((int)q.size() - 1 > gap) {
+      bn = r1;
+      bd = s1;
+      gap = (int)q.size() - 1;
+      got = true;
+    }
+    Poly s2 = sub_mul(s0, q, s1, md);
+    r0.swap(r1);
+    r1.swap(r);
+    s0.swap(s1);
+    s1.swap(s2);
+  }
+  if (!got) return false;
+  const u64 ic = md.inv(bd.back());
+  for (auto& x : bn) x = md.mul(x, ic);
+  for (auto& x : bd) x = md.mul(x, ic);
+  num.swap(bn);
+  den.swap(bd);
+  return true;
+}
+
+// Per column of V (values at the points ts) the (numerator, denominator) of ratrec(), None where there is none.
+py::list ratrec_columns(py::array_t<i64, py::array::c_style | py::array::forcecast> ts_in,
+                        py::array_t<i64, py::array::c_style | py::array::forcecast> V, double pIn, int threads) {
+  check_prime(pIn);
+  Mod md((u64)pIn);
+  const int n = (int)V.shape(0), C = (int)V.shape(1);
+  if ((int)ts_in.shape(0) != n) throw std::runtime_error("points and values differ in number");
+  std::vector<u64> ts(n);
+  for (int i = 0; i < n; ++i) ts[i] = residue(ts_in.data()[i], md.p);
+  Poly m(1, 1);
+  for (int i = 0; i < n; ++i) {
+    Poly next(m.size() + 1, 0);
+    for (size_t k = 0; k < m.size(); ++k) {
+      next[k + 1] = (next[k + 1] + m[k]) % md.p;
+      next[k] = md.sub(next[k], md.mul(ts[i], m[k]));
+    }
+    m.swap(next);
+  }
+  // the inverses of the differences of the points of the divided differences
+  std::vector<u64> dinv((size_t)n * n, 0);
+  for (int j = 1; j < n; ++j)
+    for (int i = j; i < n; ++i) dinv[(size_t)j * n + i] = md.inv(md.sub(ts[i], ts[i - j]));
+  std::vector<Poly> nums(C), dens(C);
+  std::vector<char> ok(C, 0);
+  const i64* D = V.data();
+  {
+    py::gil_scoped_release rel;
+#pragma omp parallel for schedule(dynamic) num_threads(threads > 0 ? threads : 1)
+    for (int e = 0; e < C; ++e) {
+      std::vector<u64> c(n);
+      for (int i = 0; i < n; ++i) c[i] = residue(D[(size_t)i * C + e], md.p);
+      ok[e] = ratrec(ts, dinv, m, c, md, nums[e], dens[e]);
+    }
+  }
+  py::list out;
+  for (int e = 0; e < C; ++e) {
+    if (!ok[e]) {
+      out.append(py::none());
+      continue;
+    }
+    py::list a, b;
+    for (u64 x : nums[e]) a.append((i64)x);
+    for (u64 x : dens[e]) b.append((i64)x);
+    out.append(py::make_tuple(a, b));
+  }
+  return out;
+}
+
 }  // namespace
 
+// The derivatives y_r^(j) = j! c_j, j <= m, of y_r = M_r / E_r along x_s' Q = F_s at each point modulo p, from the
+// Taylor coefficients c_j there; polynomials F_0..F_{S-1}, Q, M_0, E_0, M_1, ... in the layout of poly_eval, `states`
+// the state variables. A row is -1 where Q or an E vanishes at the point.
+py::array_t<i64> lie_values(py::array_t<int32_t, py::array::c_style | py::array::forcecast> exps,
+                            py::array_t<i64, py::array::c_style | py::array::forcecast> coef,
+                            py::array_t<i64, py::array::c_style | py::array::forcecast> off,
+                            py::array_t<int32_t, py::array::c_style | py::array::forcecast> states,
+                            py::array_t<i64, py::array::c_style | py::array::forcecast> pts, int m, double pIn,
+                            int threads) {
+  check_prime(pIn);
+  Mod md((u64)pIn);
+  const int T = (int)exps.shape(0), V = (int)exps.shape(1), M = (int)pts.shape(0);
+  const int S = (int)states.shape(0), NP = (int)off.shape(0) - 1, R = (NP - S - 1) / 2;
+  if (pts.shape(1) != V || NP != S + 1 + 2 * R) throw std::runtime_error("lie_values: inconsistent layout");
+  const int32_t* E = exps.data();
+  const i64* O = off.data();
+  std::vector<int> slot(V, -1);
+  for (int s = 0; s < S; ++s) slot[states.data()[s]] = s;
+  // the monomials in the states with a parent of one degree less, shared by every point
+  std::vector<std::vector<int> > mon(1, std::vector<int>(S, 0));
+  std::vector<std::pair<int, int> > parent(1, {-1, -1});
+  std::vector<int> termMon(T);
+  // a linear search is enough for the few monomials of the right-hand sides and observables
+  for (int t = 0; t < T; ++t) {
+    std::vector<int> e(S, 0);
+    for (int v = 0; v < V; ++v)
+      if (slot[v] >= 0) e[slot[v]] = E[t * V + v];
+    // insert e and the chain of parents of e
+    std::vector<std::vector<int> > chain;
+    std::vector<int> cur = e;
+    int at = -1;
+    while (true) {
+      auto it = std::find(mon.begin(), mon.end(), cur);
+      if (it != mon.end()) {
+        at = (int)(it - mon.begin());
+        break;
+      }
+      chain.push_back(cur);
+      int a = 0;
+      while (cur[a] == 0) ++a;
+      cur[a] -= 1;
+    }
+    for (int c = (int)chain.size() - 1; c >= 0; --c) {
+      // the variable that the parent lacks: the first nonzero entry, as in the descent above
+      int a = 0;
+      while (chain[c][a] == 0) ++a;
+      mon.push_back(chain[c]);
+      parent.push_back({at, a});
+      at = (int)mon.size() - 1;
+    }
+    termMon[t] = (int)(std::find(mon.begin(), mon.end(), e) - mon.begin());
+  }
+  const int NM = (int)mon.size();
+  std::vector<u64> C(T);
+  for (int t = 0; t < T; ++t) C[t] = residue(coef.data()[t], md.p);
+  std::vector<u64> invk(m + 2, 1), fact(m + 1, 1);
+  for (int k = 1; k <= m + 1; ++k) invk[k] = md.inv((u64)k);
+  for (int k = 1; k <= m; ++k) fact[k] = md.mul(fact[k - 1], (u64)k);
+  py::array_t<i64> out({M, R * (m + 1)});
+  i64* Rout = out.mutable_data();
+  {
+    py::gil_scoped_release rel;
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads > 0 ? threads : 1)
+    for (int i = 0; i < M; ++i) {
+      const i64* P = pts.data() + (size_t)i * V;
+      std::vector<u64> ct(T);
+      for (int t = 0; t < T; ++t) {
+        u64 x = C[t];
+        for (int v = 0; v < V && x; ++v) {
+          int e = E[t * V + v];
+          if (e && slot[v] < 0) x = md.mul(x, md.pow(residue(P[v], md.p), (u64)e));
+        }
+        ct[t] = x;
+      }
+      std::vector<std::vector<u64> > X(S, std::vector<u64>(m + 1, 0)), D(S, std::vector<u64>(m, 0));
+      std::vector<std::vector<u64> > ser(NM, std::vector<u64>(m + 1, 0));
+      for (int s = 0; s < S; ++s) X[s][0] = residue(P[states.data()[s]], md.p);
+      ser[0][0] = 1;
+      auto monOrder = [&](int k) {
+        for (int j = 1; j < NM; ++j) {
+          const std::vector<u64>& a = ser[parent[j].first];
+          const std::vector<u64>& b = X[parent[j].second];
+          u64 s = 0;
+          for (int l = 0; l <= k; ++l) s = md.red(s + md.mul(a[l], b[k - l]));
+          ser[j][k] = s;
+        }
+      };
+      auto value = [&](int poly, int k) {
+        u64 s = 0;
+        for (i64 t = O[poly]; t < O[poly + 1]; ++t) s = md.red(s + md.mul(ct[t], ser[termMon[t]][k]));
+        return s;
+      };
+      bool ok = true;
+      std::vector<u64> q(m + 1, 0);
+      for (int k = 0; k < m && ok; ++k) {
+        monOrder(k);
+        q[k] = value(S, k);
+        if (k == 0 && q[0] == 0) ok = false;
+        if (!ok) break;
+        u64 iq = md.inv(q[0]);
+        for (int s = 0; s < S; ++s) {
+          u64 rest = 0;
+          for (int l = 1; l <= k; ++l) rest = md.red(rest + md.mul(q[l], D[s][k - l]));
+          D[s][k] = md.mul(md.sub(value(s, k), rest), iq);
+          X[s][k + 1] = md.mul(D[s][k], invk[k + 1]);
+        }
+      }
+      if (ok) monOrder(m);
+      for (int r = 0; r < R && ok; ++r) {
+        std::vector<u64> y(m + 1, 0);
+        u64 e0 = value(S + 1 + 2 * r + 1, 0);
+        if (e0 == 0) {
+          ok = false;
+          break;
+        }
+        u64 ie = md.inv(e0);
+        for (int k = 0; k <= m; ++k) {
+          u64 rest = 0;
+          for (int l = 1; l <= k; ++l) rest = md.red(rest + md.mul(value(S + 2 + 2 * r, l), y[k - l]));
+          y[k] = md.mul(md.sub(value(S + 1 + 2 * r, k), rest), ie);
+          Rout[(size_t)i * R * (m + 1) + r * (m + 1) + k] = (i64)md.mul(y[k], fact[k]);
+        }
+      }
+      if (!ok)
+        for (int c = 0; c < R * (m + 1); ++c) Rout[(size_t)i * R * (m + 1) + c] = -1;
+    }
+  }
+  return out;
+}
+
 void register_ioproj(py::module_& m) {
+  m.def("io_lie_values", &lie_values, py::arg("exps"), py::arg("coef"), py::arg("off"), py::arg("states"),
+        py::arg("points"), py::arg("m"), py::arg("p"), py::arg("threads") = 1);
   m.def("io_poly_eval", &poly_eval, py::arg("exps"), py::arg("coef"), py::arg("off"), py::arg("points"),
         py::arg("p"), py::arg("threads") = 1);
   m.def("io_kernel", &kernel, py::arg("A"), py::arg("p"), py::arg("threads") = 1);
   m.def("io_mono_matrix", &mono_matrix, py::arg("B"), py::arg("mons"), py::arg("p"), py::arg("threads") = 1);
+  m.def("io_ratrec", &ratrec_columns, py::arg("ts"), py::arg("V"), py::arg("p"), py::arg("threads") = 1);
   m.def("io_series_monomials", &series_monomials, py::arg("S"), py::arg("mons"), py::arg("p"),
         py::arg("threads") = 1);
 }

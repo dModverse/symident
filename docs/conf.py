@@ -70,7 +70,7 @@ html_context = {
         (d, _title(d), _chapters(d) if d in ("guide", "method") else [])
         for d in ("install", "quickstart", "guide", "method", "api")
     ]
-    + [("changelog", "Changelog", [])]
+    + [("changelog", "Changelog", []), ("genindex", "Index", [])]
 }
 
 # citations: numbered in the order cited, in the reference format of IEEE, as on the dMod2 and cppDE sites

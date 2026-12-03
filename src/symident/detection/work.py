@@ -99,17 +99,17 @@ def run(cmd, input=None, text=False, memory=None):
 
 # the work caps of the global analysis; discrete() sets the public ones for one call (caps())
 CAPS = {
-    # nonzero entries of the matrices of the F4 rounds of one call of msolve, and the unknowns and terms of the input
-    "msolve_entries": 4 * 10**8,
+    # the work of the F4 rounds of one call of msolve (f4_work()), and the unknowns and terms of the input
+    "msolve_work": 10**10,
     "msolve_unknowns": 400,
     "msolve_terms": 100000,
     # the same for the short counts: the first count of discrete(), the size of a square subsystem, the check of a
     # resting state
-    "quick_entries": 6 * 10**7,
+    "quick_work": 15 * 10**8,
     "quick_unknowns": 400,
     "quick_terms": 100000,
     # entries of the matrices over GF(p) that the exact search reduces, and the verified functions past it
-    "search_entries": 5 * 10**8,
+    "search_entries": 2 * 10**9,
     "verified_entries": 2 * 10**8,
     # terms of a polynomial of the elimination of the states
     "elimination_terms": 3 * 10**6,
@@ -119,6 +119,9 @@ CAPS = {
     "candidates": 20000,
     # points of the fiber that the reconstruction of the maps solves
     "map_points": 200,
+    # stages of the stage tower, one unit at one order each, and the work of F4 of all calls of msolve of the tower
+    "tower_stages": 2000,
+    "tower_work": 5 * 10**10,
     # products of terms in the Taylor series that the steps of the paths of the monodromy evaluate
     "monodromy_products": 10**9,
     # the terms of the expansion of the equations of a map of the states solved from the Lie derivatives of the outputs
@@ -165,10 +168,10 @@ def local_caps(**kw):
 
 @contextlib.contextmanager
 def quick_msolve():
-    """The short caps of msolve (quick_entries, quick_unknowns, quick_terms) within the block, at most those in
+    """The short caps of msolve (quick_work, quick_unknowns, quick_terms) within the block, at most those in
     force."""
     with local_caps(
-        **{k: min(cap(k), cap("quick" + k[6:])) for k in ("msolve_entries", "msolve_unknowns", "msolve_terms")}
+        **{k: min(cap(k), cap("quick" + k[6:])) for k in ("msolve_work", "msolve_unknowns", "msolve_terms")}
     ):
         yield
 
@@ -194,20 +197,88 @@ def msolve_too_large(names, eqs):
     return None
 
 
-# the matrix of a round of F4 in the output of msolve -v 2, rows x columns and density, written before the linear
-# algebra of the round
+@contextlib.contextmanager
+def shared_work(factor=2, most=None, what=None):
+    """The calls of msolve within the block in this thread spend on one meter of `factor` times the cap msolve_work,
+    or of `most` units, as well, each call within what is left of it and of every meter of an enclosing block: the
+    calls of one count together."""
+    old = getattr(_LOCAL, "shared", None)
+    most = factor * cap("msolve_work") if most is None else most
+    what = what or f"of {_num(most)} units of work of F4 together"
+    _LOCAL.shared = Meter(what, most, "units of work", old)
+    try:
+        yield _LOCAL.shared
+    finally:
+        _LOCAL.shared = old
+
+
+# the pieces of a round of F4 in the output of msolve -v 2, printed as they are reached: the header "degree, pairs
+# selected, pairs" before the symbolic preprocessing, the matrix "rows x columns density%" before the linear algebra,
+# then the new elements; a matrix without header is one of the normal forms
+_F4 = re.compile(
+    rb"(?m)^[ \t]*(\d+)[ \t]+(\d+)[ \t]+(\d+)(?:[ \t]+(\d+) x (\d+)[ \t]+[\d.]+%(?:[ \t]+(\d+) new)?)?"
+    rb"|^[ \t]+(\d+) x (\d+)[ \t]+[\d.]+%"
+)
+
+
+def f4_work(text):
+    """The peak of the work of the F4 rounds in the output `text` of msolve -v 2, in the order the output reaches
+    each piece: a round with s pairs selected, B elements of the basis before it and c columns costs c (s + B) for
+    the preprocessing and the linear algebra, charged at the header with the widest matrix so far and at the matrix
+    with the columns of that matrix, and the update of the pairs after the round the new elements times the pairs of
+    the next header.
+    The peak depends on the output alone, not on when it is read."""
+    work = peak = 0
+    basis = widest = new = 0
+    for m in _F4.finditer(text):
+        if m.group(7):
+            work += int(m.group(7)) * int(m.group(8))
+            peak = max(peak, work)
+            continue
+        sel, pairs = int(m.group(2)), int(m.group(3))
+        peak = max(peak, work + (sel + basis) * widest)
+        if not m.group(5):
+            break
+        cols = int(m.group(5))
+        work += new * pairs + cols * (sel + basis)
+        widest = max(widest, cols)
+        peak = max(peak, work)
+        if not m.group(6):
+            break
+        new = int(m.group(6))
+        basis += new
+    return peak
+
+
+# the matrix of a round of F4 or of the normal forms, rows x columns and density
 _MATRIX = re.compile(rb"(\d+) x (\d+)\s+([\d.]+)%")
 
 
+def f4_entries(text):
+    """The nonzero entries of the matrices in the output `text` of msolve -v 2, rows times columns times density."""
+    return sum(int(m.group(1)) * int(m.group(2)) * float(m.group(3)) / 100 for m in _MATRIX.finditer(text))
+
+
 def run_msolve(cmd, text=True):
-    """work.run() of an msolve command, with the address space MSOLVE_MEMORY. The nonzero entries of the matrices of
-    the F4 rounds (rows times columns times density, from the output of msolve) count against the cap
-    msolve_entries: the process ends at the first matrix past it, before the linear algebra of that matrix, and the
-    result has returncode 1 and `capped` the reason. The count of a finished call decides as well, so the outcome
-    does not depend on when the output is read."""
-    most = cap("msolve_entries")
+    """work.run() of an msolve command, with the address space MSOLVE_MEMORY. The work of the F4 rounds (f4_work())
+    counts against the cap msolve_work, and within shared_work() against what is left of that meter: the process
+    ends at the first piece of the output past it, and the result has returncode 1 and `capped` the reason. The work
+    of the whole output decides, so the outcome does not depend on when the output is read. `work` holds the work,
+    `entries` the nonzero entries of the matrices (f4_entries()), which the searches over GF(p) count."""
+    shared = getattr(_LOCAL, "shared", None)
+    most = cap("msolve_work")
+    m = shared
+    while m is not None:
+        if m.cap - m.spent < most:
+            most, shared_end = m.cap - m.spent, m
+        m = m.parent
+    if most < cap("msolve_work"):
+        if most <= 0:
+            r = subprocess.CompletedProcess(cmd, 1, "" if text else b"", "" if text else b"")
+            r.capped, r.work, r.entries, r.shared = f"the calls of msolve reached the cap {shared_end.what}", 0, 0, True
+            return r
     out = []
-    total, buf, done = 0, b"", 0
+    total, buf = 0, b""
     # leaving the block closes both pipes and waits for the process
     with subprocess.Popen(
         list(cmd) + ["-v", "2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=_limiter(MSOLVE_MEMORY)
@@ -221,9 +292,7 @@ def run_msolve(cmd, text=True):
                 if not chunk:
                     break
                 buf += chunk
-                for m in _MATRIX.finditer(buf, done):
-                    total += int(m.group(1)) * int(m.group(2)) * float(m.group(3)) / 100
-                    done = m.end()
+                total = f4_work(buf)
                 if total > most:
                     proc.kill()
                     break
@@ -235,13 +304,19 @@ def run_msolve(cmd, text=True):
     stdout, stderr = out[0] if out else b"", buf
     if text:
         stdout, stderr = stdout.decode(errors="replace"), stderr.decode(errors="replace")
+    if shared is not None:
+        shared.spend(total)
+    r = subprocess.CompletedProcess(cmd, 1 if total > most else proc.returncode, stdout, stderr)
+    r.capped, r.shared = None, False
     if total > most:
-        r = subprocess.CompletedProcess(cmd, 1, stdout, stderr)
-        r.capped = f"msolve reached the cap msolve_entries of {int(most):,} nonzero entries of the matrices of F4"
-    else:
-        r = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-        r.capped = None
-    r.entries = total
+        # the shared meter ended the call where what was left of it was below the cap of one call
+        r.shared = most < cap("msolve_work")
+        r.capped = (
+            f"the calls of msolve reached the cap {shared_end.what}"
+            if r.shared
+            else f"msolve reached the cap msolve_work of {int(most):,} units of work of F4"
+        )
+    r.work, r.entries = total, f4_entries(buf)
     return r
 
 

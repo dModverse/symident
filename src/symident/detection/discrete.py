@@ -11,10 +11,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
+import flint
 import numpy as np
 import sympy as spy
-from sympy.polys.domains import QQ
-from sympy.polys.rings import ring
 from sympy.utilities.iterables import strongly_connected_components
 
 from .. import _core, session, state
@@ -68,7 +67,9 @@ _CAPPED: set = set()
 _FAILED = {
     "memory": "msolve ran out of memory ({gib:g} GiB of address space per call)",
     "size": "a system past the caps of msolve ({unknowns} unknowns, {terms:,} terms)",
-    "work": "msolve reached the cap msolve_entries of {entries:,} nonzero entries of the matrices of F4",
+    "work": "msolve reached the cap msolve_work of {entries:,} units of work of F4",
+    "shared": "the calls of msolve of one count reached twice the cap msolve_work, {shared:,} units of work of F4 "
+    "together",
     "dimension": "the equations of the fiber have a component of positive dimension up to order {order}, which "
     "the denominators and coordinates do not exclude",
     "quotient": "the quotient of a block has more than {cap} standard monomials",
@@ -81,7 +82,7 @@ def _failed(r=None, kind=None):
     """Records why a call of msolve gave no count: `kind`, or the kind of the failed process `r`. A process ended by
     a signal ran out of the address space: msolve does not check the allocations."""
     if kind is None and getattr(r, "capped", None):
-        kind = "work"
+        kind = "shared" if getattr(r, "shared", False) else "work"
     if kind is None:
         err = (r.stderr or "") if isinstance(r.stderr, str) else ""
         kind = "memory" if r.returncode < 0 or "alloc" in err.lower() or "memory" in err.lower() else "error"
@@ -101,9 +102,10 @@ def no_count_reason(order):
             cap=5000,
             unknowns=cap("msolve_unknowns"),
             terms=cap("msolve_terms"),
-            entries=int(cap("msolve_entries")),
+            entries=int(cap("msolve_work")),
+            shared=int(2 * cap("msolve_work")),
         )
-        for k in ("memory", "work", "size", "dimension", "quotient", "error")
+        for k in ("memory", "work", "shared", "size", "dimension", "quotient", "error")
         if k in _FAILURES
     ]
     return f"msolve found no finite count up to order {order}: " + "; ".join(why)
@@ -207,12 +209,17 @@ def _mul_add(acc, x, y, room):
             for i in range(k + 1):
                 c[k] = _mul_add(c[k], x[i], y[k - i], room - sum(_terms(u) for j, u in enumerate(c) if j != k))
         return _Eps(c)
-    if not isinstance(x, dict) or not isinstance(y, dict) or len(x) * len(y) <= room:
+    if not _is_poly(x) or not _is_poly(y) or len(x) * len(y) <= room:
         acc = acc + x * y
     else:
-        items, step = list(x.items()), max(1, room // max(1, len(y)))
+        items, step = list(x.terms()), max(1, room // max(1, len(y)))
         for s in range(0, len(items), step):
-            acc = acc + x.ring.dtype(items[s : s + step]) * y
+            part = items[s : s + step]
+            if isinstance(x, flint.fmpq_mpoly):
+                part = x.context().from_dict(dict(part))
+            else:
+                part = x.ring.dtype(part)
+            acc = acc + part * y
             if _terms(acc) > room:
                 raise FiberTooLargeError(room)
     if _terms(acc) > room:
@@ -222,13 +229,27 @@ def _mul_add(acc, x, y, room):
 
 def _terms(x):
     """The terms of a sparse polynomial, summed over the coefficients of a series in eps."""
-    return sum(_terms(c) for c in x.c) if isinstance(x, _Eps) else len(x) if isinstance(x, dict) else 1
+    return sum(_terms(c) for c in x.c) if isinstance(x, _Eps) else len(x) if _is_poly(x) else 1
 
 
-def _ser_poly(P, xs, params, n, one, zero, limit=None):
+def _is_poly(x):
+    """Whether x is a polynomial of the FLINT context of the fiber (not a number, a dual or a series in eps)."""
+    return isinstance(x, (flint.fmpq_mpoly, dict))
+
+
+def _scalar(one, c):
+    """The rational number c in the arithmetic of `one`: FLINT polynomials take fmpq, the others Fraction."""
+    base = one.c[0] if isinstance(one, _Eps) else one
+    if isinstance(base, flint.fmpq_mpoly) and isinstance(c, Fraction):
+        return flint.fmpq(c.numerator, c.denominator)
+    return c
+
+
+def _ser_poly(P, xs, params, n, one, zero, limit=None, nodes=None):
     """A polynomial {exponents: coefficient} in states and parameters with the states replaced by the series xs.
     With `limit`, for series of sparse polynomials, FiberTooLargeError where a power, a product or the sum of the
-    series has more terms."""
+    series has more terms. `nodes` maps sorted tuples of state indices to the series of their product (product
+    jets): a monomial of three or more state factors is the node of all but the last factor times the last."""
     out = [zero] * (n + 1)
     cache = {}
 
@@ -244,16 +265,25 @@ def _ser_poly(P, xs, params, n, one, zero, limit=None):
 
     ns = len(xs)
     for m, c in P.items():
-        coef = one * c
+        coef = one * _scalar(one, c)
         for j, e in enumerate(m[ns:]):
             if e:
                 coef = coef * params[j] ** e
-        ser = [coef] + [zero] * n
-        for i, e in enumerate(m[:ns]):
-            if e:
-                ser = _ser_mul(ser, power(i, e), n, zero, limit)
+        fac = _factors(m[:ns])
+        if nodes and len(fac) >= 3 and fac[:-1] in nodes:
+            ser = [coef * t for t in _ser_mul(nodes[fac[:-1]], xs[fac[-1]], n, zero, limit)]
+        else:
+            ser = [coef] + [zero] * n
+            for i, e in enumerate(m[:ns]):
+                if e:
+                    ser = _ser_mul(ser, power(i, e), n, zero, limit)
         out = check([u + v for u, v in zip(out, ser)])
     return out
+
+
+def _factors(exps):
+    """The state indices of a monomial with their multiplicity, sorted: (0, 0, 2) for x0^2 x2."""
+    return tuple(i for i, e in enumerate(exps) for _ in range(e))
 
 
 class _Eps:
@@ -345,10 +375,10 @@ def _coeffs(x):
     return x.c if isinstance(x, _Eps) else [x]
 
 
-def _flow(F, xs, params, order, one, zero, skip=(), meter=None, weight=1):
+def _flow(F, xs, params, order, one, zero, skip=(), meter=None, weight=1, given=None):
     """The Taylor coefficients xs[i][k + 1] from coefficient k of D(x) x' = N(x), with D at the start nonzero; False
-    at a pole. `skip` holds the states whose series is known. Coefficient k spends (k + 1)^2 times `weight` times the
-    terms of F on `meter`; CapError past the cap."""
+    at a pole. `skip` holds the states whose series is known, `given` {(i, k): value} coefficients taken as they are.
+    Coefficient k spends (k + 1)^2 times `weight` times the terms of F on `meter`; CapError past the cap."""
     size = sum(len(N) + len(D) for N, D in F) * weight
     for k in range(order):
         if meter is not None and meter.spend(size * (k + 1) ** 2):
@@ -362,6 +392,8 @@ def _flow(F, xs, params, order, one, zero, skip=(), meter=None, weight=1):
                 return False
             rest = sum((dser[l] * (k + 1 - l) * xs[i][k + 1 - l] for l in range(1, k + 1)), zero)
             xs[i][k + 1] = (nser[k] - rest) / ((k + 1) * dser[0])
+            if given and (i, k + 1) in given:
+                xs[i][k + 1] = given[(i, k + 1)]
     return True
 
 
@@ -383,6 +415,8 @@ class Series:
 
     # the Taylor series of jacobian() spend on `meter`; `capped` holds the order not formed within the cap
     meter = capped = None
+    # {(state, k): value} Taylor coefficients of the first condition taken as given in _outputs()
+    given = None
 
     def __init__(self, parts, coords, positive=True):
         self.coords = list(coords)
@@ -649,6 +683,7 @@ class Series:
         out = []
         for pi, part in enumerate(self.parts):
             xs = None
+            given = self.given if pi == 0 else None
             for j, seg in enumerate(part["segs"]):
                 if j == 0:
                     kser = self._known_series(pi, order)
@@ -672,6 +707,9 @@ class Series:
                         if d == 0:
                             return None
                         xs.append([_eval(num, cvals, zero) / d] + [zero] * order)
+                    for (i, k), v in (given or {}).items():
+                        if k == 0:
+                            xs[i][0] = v
                     if seg["on"] is not None:
                         i, A, B = seg["on"][:3]
                         start = [x[0] for x in xs]
@@ -714,11 +752,12 @@ class Series:
                 if (
                     sp is None
                     and (j == 0 or seg["off"] is None)
-                    and not _flow(seg["F"], xs, params, order, o, z, kser, meter, weight)
+                    and not _flow(seg["F"], xs, params, order, o, z, kser, meter, weight, given if j == 0 else None)
                 ):
                     return None
                 if pi == 0 and j == 0:
-                    # the series of the states at the start of the first condition, for the exact count
+                    # the series of the states at the start of the first condition, for the exact count and the
+                    # stage tower
                     self.states0 = xs
                 for M, E in seg["G"]:
                     mser = _ser_poly(M, xs, params, order, o, z)
@@ -905,6 +944,51 @@ class Series:
                 return orders
         return "short"
 
+    def _needs(self, pi, orders, order):
+        """Per state of part `pi` the highest jet the observables at `orders` read, directly or through the
+        equations of the jets they read; None for a part with events, a free power at the start or inputs."""
+        part = self.parts[pi]
+        if len(part["segs"]) > 1 or part.get("spow") is not None or self.inputs:
+            return None
+        seg = part["segs"][0]
+        ns = len(part["st"])
+        row0 = sum(len(s["labels"]) for p_ in self.parts[:pi] for s in p_["segs"])
+
+        def states(*polys):
+            return {i for P in polys for m in P for i in range(ns) if m[i]}
+
+        need = [0] * ns
+        for (M, E), n in zip(seg["G"], orders[row0 : row0 + len(seg["G"])]):
+            for i in states(M, E):
+                need[i] = max(need[i], n)
+        reads = [states(N, D) for N, D in seg["F"]]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(ns):
+                for j in reads[i]:
+                    if need[i] - 1 > need[j]:
+                        need[j], changed = need[i] - 1, True
+        return [min(n, order) for n in need]
+
+    def _product_nodes(self, pi, orders, need):
+        """{factors: order} of the product jets of part `pi`: every proper prefix of two or more factors of a
+        monomial of three or more state factors, up to the highest order at which a right-hand side or an
+        observable reads the monomial."""
+        seg = self.parts[pi]["segs"][0]
+        ns = len(self.parts[pi]["st"])
+        row0 = sum(len(s["labels"]) for p_ in self.parts[:pi] for s in p_["segs"])
+        uses = [(polys, need[i] - 1) for i, polys in enumerate(seg["F"]) if need[i] >= 1]
+        uses += list(zip(seg["G"], orders[row0 : row0 + len(seg["G"])]))
+        nodes = {}
+        for polys, o in uses:
+            for P in polys:
+                for m in P:
+                    fac = _factors(m[:ns])
+                    for L in range(2, len(fac)):
+                        nodes[fac[:L]] = max(nodes.get(fac[:L], 0), o)
+        return nodes
+
     def _jet_names(self, orders, order, gap):
         """{key: name} of the jet variables of the prolonged model; sets the orders `need` of a free power of a state
         at 0."""
@@ -920,6 +1004,7 @@ class Series:
                 )
                 jets.update(self._spow_jets(pi, order, kser))
                 continue
+            need = self._needs(pi, orders, order) or [order] * len(part["st"])
             for j, seg in enumerate(part["segs"]):
                 for i in range(len(part["st"])):
                     if j == 0:
@@ -927,7 +1012,7 @@ class Series:
                             continue
                         v = seg["x0"][i][0]
                         lo = 0 if v is None or (not (v.is_Symbol and v in self.cs) and not v.is_number) else 1
-                        for k in range(lo, order + 1):
+                        for k in range(lo, need[i] + 1):
                             jets[(pi, j, i, k, 0)] = f"si_j{pi}_{j}_{i}_{k}"
                     else:
                         # the start after an event is a separate jet where the event divides by the states, and
@@ -954,16 +1039,32 @@ class Series:
 
             zero_in = unread_jets(self, orders)
             jets = {key: v for key, v in jets.items() if (key[0], key[2]) not in zero_in or key[3] > 0}
+        # product jets: a product of three or more state factors as a chain of products of two series
+        nodes = {}
+        for pi in range(len(self.parts)):
+            need = self._needs(pi, orders, order)
+            if need is not None:
+                nodes[pi] = sorted(self._product_nodes(pi, orders, need).items(), key=lambda kv: (len(kv[0]), kv[0]))
+                for idx, (_, o) in enumerate(nodes[pi]):
+                    jets.update({("q", pi, idx, k): f"si_q{pi}_{idx}_{k}" for k in range(o + 1)})
         if len(names) + len(jets) > _FIBER_UNKNOWNS:
             raise FiberTooLargeError(len(names) + len(jets), "unknowns")
-        R, *gens = ring(",".join(names + list(jets.values())), QQ)
+        R = flint.fmpq_mpoly_ctx.get(tuple(names + list(jets.values())), "degrevlex")
+        gens = list(R.gens())
         g = dict(zip(names + list(jets.values()), gens))
+        one_, zero_ = R.constant(1), R.from_dict({})
         cof = {str(c): g[str(c)] for c in self.cs}
         params = [g[str(p)] for p in self.params]
         pad = (0,) * len(jets)
 
         def in_ring(P):
-            return R.from_dict({mm + pad: c for mm, c in P.items()}) if P else R.zero
+            return (
+                R.from_dict({mm + pad: flint.fmpq(c.numerator, c.denominator) for mm, c in P.items()}) if P else zero_
+            )
+
+        def number(v):
+            v = spy.Rational(v)
+            return R.constant(flint.fmpq(int(v.p), int(v.q)))
 
         eqs, outs = [], []
         sat = [cof[str(c)] for c in self.cs]
@@ -980,7 +1081,7 @@ class Series:
 
         def add_sat(e):
             e = _lead(e)
-            if not e.is_ground:
+            if not e.is_constant():
                 sat.append(e)
 
         row = 0
@@ -988,43 +1089,47 @@ class Series:
             kser = self._known_series(pi, order)
             xs = None
             sp = part.get("spow")
+            # the jets each state needs: the observables at `orders` determine the others by the equations alone
+            need = self._needs(pi, orders, order) or [order] * len(part["st"])
             for j, seg in enumerate(part["segs"]):
                 if j == 0:
                     xs = []
                     for i in range(len(part["st"])):
                         v, num, den = seg["x0"][i]
                         if i in kser:
-                            xs.append([R(spy.Rational(c.numerator, c.denominator)) for c in kser[i]])
+                            xs.append([number(spy.Rational(c.numerator, c.denominator)) for c in kser[i]])
                             continue
                         if sp is not None and i == sp["N"]:
                             xs.append(None)
                             continue
                         if (pi, i) in zero_in:
-                            a0 = R.zero
+                            a0 = zero_
                         elif v is None:
                             # a free start: a variable without an equation
                             a0 = g[jets[(pi, 0, i, 0, 0)]]
                         elif (pi, 0, i, 0, 0) in jets:
                             a0 = g[jets[(pi, 0, i, 0, 0)]]
-                            # the start is a polynomial in the coordinates; the jet variables follow them in R
+                            # the start is a rational function of the coordinates; the jet variables follow them in R,
+                            # and the denominator of the start joins the saturation
                             add_eq(in_ring(den) * a0 - in_ring(num))
+                            add_sat(in_ring(den))
                         elif v.is_number:
-                            a0 = R(spy.Rational(v))
+                            a0 = number(v)
                         else:
                             a0 = cof[str(v)]
                         if sp is not None:
                             xs.append([a0] + [None] * order)
                             continue
-                        xs.append([a0] + [g[jets[(pi, 0, i, k, 0)]] for k in range(1, order + 1)])
+                        xs.append([a0] + [g[jets[(pi, 0, i, k, 0)]] for k in range(1, need[i] + 1)])
                     if seg["on"] is not None:
                         N, D = seg["on"][3:]
                         start = [x[0] for x in xs]
-                        add_eq(_value(N, start, params, R.one, R.zero))
-                        add_sat(_value(D, start, params, R.one, R.zero))
-                    o, z = R.one, R.zero
+                        add_eq(_value(N, start, params, one_, zero_))
+                        add_sat(_value(D, start, params, one_, zero_))
+                    o, z = one_, zero_
                 else:
-                    o, z = _Eps([R.one] + [R.zero] * gap), _Eps([R.zero] * (gap + 1))
-                    pre = [_at_gap(x, in_ring(seg["dt"]), gap, R.one, R.zero) for x in xs]
+                    o, z = _Eps([one_] + [zero_] * gap), _Eps([zero_] * (gap + 1))
+                    pre = [_at_gap(x, in_ring(seg["dt"]), gap, one_, zero_) for x in xs]
                     xs = []
                     for i in range(len(part["st"])):
 
@@ -1036,11 +1141,7 @@ class Series:
                         if (pi, j, i, 0, 0) in jets:
                             w0 = jet(0)
                         # the state at the event: the series at the anchor where the start holds coordinates
-                        at = (
-                            _at_gap([w0] + ws, in_ring(seg["off"]), gap, R.one, R.zero)
-                            if seg["off"] is not None
-                            else w0
-                        )
+                        at = _at_gap([w0] + ws, in_ring(seg["off"]), gap, one_, zero_) if seg["off"] is not None else w0
                         if i in seg["event"]:
                             N, D = seg["event"][i]
                             nv, dv = _value(N, pre, params, o, z), _value(D, pre, params, o, z)
@@ -1049,17 +1150,17 @@ class Series:
                                 add_sat(dv)
                             else:
                                 c = next(iter(D.values()))
-                                w0 = nv * R(spy.Rational(c.denominator, c.numerator))
+                                w0 = nv * number(spy.Rational(c.denominator, c.numerator))
                         elif seg["off"] is not None:
                             add_eq(at - pre[i])
                         xs.append([w0] + ws)
                 if sp is not None:
                     # the layers of each index: jets where a term can be other than 0
                     L = order // sp["k"] + 1
-                    o, z = _Eps([R.one] + [R.zero] * (L - 1)), _Eps([R.zero] * L)
+                    o, z = _Eps([one_] + [zero_] * (L - 1)), _Eps([zero_] * L)
 
                     def layers(key):
-                        return _Eps([g[jets[key + (m,)]] if key + (m,) in jets else R.zero for m in range(L)])
+                        return _Eps([g[jets[key + (m,)]] if key + (m,) in jets else zero_ for m in range(L)])
 
                     for i in range(len(xs)):
                         if i == sp["N"]:
@@ -1084,19 +1185,31 @@ class Series:
                         add_sat,
                         _fiber_terms(),
                     )
+                pn = None
+                if j == 0 and pi in nodes:
+                    # each product jet is the product of a shorter one (or a state) and one state, order by order
+                    pn = {}
+                    for idx, (key, top) in enumerate(nodes[pi]):
+                        A = pn[key[:-1]] if len(key) > 2 else xs[key[0]]
+                        B = xs[key[-1]]
+                        q = [g[jets[("q", pi, idx, k)]] for k in range(top + 1)]
+                        for k in range(top + 1):
+                            add_eq(q[k] - sum((A[l] * B[k - l] for l in range(k + 1)), z))
+                        pn[key] = q
                 for i, (N, D) in enumerate(seg["F"]):
                     if (j == 0 and i in kser) or sp is not None:
                         continue
-                    nser = _ser_poly(N, xs, params, order - 1, o, z, _fiber_terms()) if order else []
-                    dser = _ser_poly(D, xs, params, order - 1, o, z, _fiber_terms()) if order else []
-                    for k in range(order):
+                    top = need[i] if j == 0 else order
+                    nser = _ser_poly(N, xs, params, top - 1, o, z, _fiber_terms(), pn) if top else []
+                    dser = _ser_poly(D, xs, params, top - 1, o, z, _fiber_terms(), pn) if top else []
+                    for k in range(top):
                         add_eq(sum((dser[l] * (k + 1 - l) * xs[i][k + 1 - l] for l in range(0, k + 1)), z) - nser[k])
                     add_sat(_ser_poly(D, xs, params, 0, o, z, _fiber_terms())[0])
                 for M, E in seg["G"]:
                     n = orders[row]
                     row += 1
-                    mser = _ser_poly(M, xs, params, n, o, z, _fiber_terms())
-                    eser = _ser_poly(E, xs, params, n, o, z, _fiber_terms())
+                    mser = _ser_poly(M, xs, params, n, o, z, _fiber_terms(), pn)
+                    eser = _ser_poly(E, xs, params, n, o, z, _fiber_terms(), pn)
                     add_sat(eser[0])
                     outs.append(
                         (
@@ -1128,7 +1241,7 @@ def _sparse_ring(syms):
 
 def _rdict(P):
     """A ring element as {exponents: Fraction}."""
-    return {m: Fraction(int(c.numerator), int(c.denominator)) for m, c in P.terms()}
+    return {tuple(int(e) for e in m): Fraction(int(c.numerator), int(c.denominator)) for m, c in P.terms()}
 
 
 def _clear(P, p=0):
@@ -1664,14 +1777,15 @@ def complex_count(fib, point, p, exact=False, dims=None):
     if sysd is None:
         return None
     n = 1
-    for block in sysd["blocks"]:
-        if exact:
-            k = _gb_count(block["names"], p, block["eqs"], block["proj"], exact=exact, dims=dims)
-        else:
-            k = _staged_count(fib, block["idx"], block["polys"], block["sat"], p)
-        if not k:
-            return None
-        n *= k
+    with work.shared_work():
+        for block in sysd["blocks"]:
+            if exact:
+                k = _gb_count(block["names"], p, block["eqs"], block["proj"], exact=exact, dims=dims)
+            else:
+                k = _staged_count(fib, block["idx"], block["polys"], block["sat"], p)
+            if not k:
+                return None
+            n *= k
     return n
 
 
@@ -1825,14 +1939,14 @@ def _rational_points(par, lin, vnames, at):
 def _staged_count(fib, idx, polys, sat, p):
     """The count of a block modulo p (p = 0: over Q), as _block_count(), stage by stage: the points of a closed
     stage (_first_stage()) are found, each substituted into the other equations, and the counts of the rest add up
-    over the points. The block is first counted at once within an eighth of the cap msolve_entries of
+    over the points. The block is first counted at once within an eighth of the cap msolve_work of
     work.CAPS; without a stage, or where a stage fails, it is counted at once within the whole cap."""
     m = len(fib.names)
     A = _first_stage(polys, idx)
-    cap = work.cap("msolve_entries")
+    cap = work.cap("msolve_work")
     if A is not None:
         # the block at once first: what is left after a stage is often small
-        with work.local_caps(msolve_entries=cap / 8):
+        with work.local_caps(msolve_work=cap / 8):
             k = _block_count(fib, idx, polys, sat, p)
         if k is not None:
             return k
@@ -1841,7 +1955,7 @@ def _staged_count(fib, idx, polys, sat, p):
         # over Q a stage first runs modulo a prime: rational points reduce to points in GF(p), so where the stage
         # has a point outside GF(p), the stage over Q is skipped
         if not p:
-            with work.local_caps(msolve_entries=cap / 16):
+            with work.local_caps(msolve_work=cap / 16):
                 if _stage_points(fib, A, inA, satA, PRIMES[0]) is None:
                     A = None
     if A is not None:
@@ -2760,8 +2874,8 @@ def candidates(series, order, gap, p, meter=None):
     rng = session.current().rng("discrete candidates", tuple(series.coords))
     pt = [rng.randint(2, p - 1) for _ in series.cs]
 
-    def vals(v):
-        out = series.numeric(dict(zip(series.cs, v)), order, gap, p)
+    def vals(v, n):
+        out = series.numeric(dict(zip(series.cs, v)), n, gap, p)
         return None if out is None else [r for k, r in enumerate(out) if k not in series.free_rows]
 
     def swapped(pairs):
@@ -2770,21 +2884,29 @@ def candidates(series, order, gap, p, meter=None):
             v[i], v[j] = v[j], v[i]
         return v
 
-    base = vals(pt)
-    if base is None:
+    # the coefficients up to an order are those of every higher order: a permutation is rejected at the least of the
+    # doubling orders where they differ
+    steps = [] if series.start_powers else [2**e for e in range(order.bit_length()) if 2**e < order]
+    steps.append(order)
+    bases = [vals(pt, n) for n in steps]
+    if bases[-1] is None:
         return []
+
+    def keeps(v):
+        return all(vals(v, n) == b for n, b in zip(steps, bases))
+
     found, failed = [], []
     for idx in groups.values():
         for i, j in itertools.combinations(idx, 2):
             if meter.spend():
                 return _as_maps(series, found)
-            (found if vals(swapped([(i, j)])) == base else failed).append([(i, j)])
+            (found if keeps(swapped([(i, j)])) else failed).append([(i, j)])
     for a, b in itertools.combinations(failed, 2):
         if {*a[0]} & {*b[0]} or any(pats[a[0][0]] == pats[x] for x in b[0]):
             continue
         if meter.spend():
             break
-        if vals(swapped(a + b)) == base:
+        if keeps(swapped(a + b)):
             found.append(a + b)
     return _as_maps(series, found)
 
@@ -3082,19 +3204,18 @@ def fundamental_domain(coords, states, maps):
     return list(dict.fromkeys(out))
 
 
-def choose_order(series, positive, start, cap, floor=1, proj=None, lowest=False, raises=None):
+def choose_order(series, positive, start, cap, floor=1, proj=None, lowest=True, raises=None):
     """(fiber, stable, count): the fiber at the orders of the observables that SIAN's rank criterion gives (else
     `start` for each), raised together by one until the count over the algebraic closure equals the count one step
     higher, at most to `cap` and at most `raises` times (_ORDER_RAISES by default). A fiber past the caps of msolve
     ends the search: a higher order has more terms. A count equal to `floor`, the size of an orbit of proven maps,
     ends it as well: a higher order only removes points, and the orbit stays. With `proj`, the counts are those of
-    the values of the first `proj` coordinates; with `lowest`, each observable starts one order above the order of
-    that observable in the rank criterion."""
+    the values of the first `proj` coordinates. Each observable starts one order above the order of that observable
+    in the rank criterion; without `lowest`, every observable starts one above the highest of these orders."""
     raises = _ORDER_RAISES if raises is None else raises
     crit = series.output_orders(cap, PRIMES[0])
     # at the orders of the rank criterion the system is square and has extra solutions; one order higher it is
-    # smaller in count and faster to solve. Every observable starts at the highest of these orders: an observable
-    # whose next coefficient adds no rank in the coordinates can still remove points, where the start is given
+    # smaller in count and faster to solve, and an observable one order higher adds equations of more jets
     base = (
         ([c + 1 for c in crit] if lowest else [max(crit) + 1] * len(crit))
         if crit
@@ -3304,9 +3425,10 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
     cgrp = group(proven, syms) if proven else None
     # the exact count first, with the group of the proven candidates: where it holds, the fiber is the orbit and
     # neither the count nor the reconstruction is needed
-    from .fieldproof import exact_fiber
+    from . import fieldproof
+    from .fieldproof import ExactSearch, exact_fiber
 
-    proof, tried = None, None
+    proof, tried, early = None, None, None
     # the constants of the model that are no coordinates enter the exact count as known symbols, in the base field
     consts = sorted(str(x) for x in series.known)
     ex = Series(parts, coords + consts, positive) if consts and not spow else series
@@ -3328,7 +3450,26 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
         if crit is not None and not spow and (quick[2] is None or quick[2] == floor) and not series.inputs:
             t3 = time.monotonic()
             tried = cgrp or [{s: s for s in syms}]
-            proof = exact_fiber(ex, [max(crit) + 3] * len(crit), tried, ex_syms, inputs, consts)
+            args = (ex, [max(crit) + 3] * len(crit), tried, ex_syms, inputs, consts)
+            race = quick[2] == floor and fieldproof.exact_fiber is fieldproof.EXACT_FIBER
+            threads = max(1, int(msolve._MSOLVE_THREADS))
+            # in the race the search and the count over Q share the threads
+            with msolve.msolve_threads(max(1, threads // 2) if race else threads):
+                # a replaced exact_fiber() runs as it is, without the race
+                search = ExactSearch(*args) if fieldproof.exact_fiber is fieldproof.EXACT_FIBER else None
+            if search is None:
+                proof = fieldproof.exact_fiber(*args)
+            elif race:
+                # the count over Q while the exact search runs: an exact result is kept, and where the search ends
+                # without one, the count is already there
+                t4 = time.monotonic()
+                with msolve.msolve_threads(max(1, threads - threads // 2)):
+                    cb0 = count_certificate(quick[0], quick[2], crit)
+                timing["verified"] = round(time.monotonic() - t4, 2)
+                if cb0["bound"] is not None:
+                    early = cb0
+            if search is not None:
+                proof = search.result()
             timing["exact"] = round(time.monotonic() - t3, 2)
     pinned = verified = None
     if proof is not None and not proof["exact"]:
@@ -3348,6 +3489,7 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
             timing["pinned"] = round(time.monotonic() - t3, 2)
             _add_relation_bound(pinned, verified)
     certified = pinned is not None and pinned["cert"] is not None and pinned["cert"]["bound"] is not None
+    tw, staged = None, False
     if proof is not None and proof["exact"]:
         fib, stable = Fiber(series, [max(crit) + 1] * len(crit), positive), None
     elif certified:
@@ -3356,6 +3498,9 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
         fib, stable = Fiber(series, int(order), positive, gap=int(order)), None
     elif quick is not None and quick[2] is not None:
         fib, stable, cc = quick
+    elif (tw := _tower(parts, coords, series, positive, cand, limits, timing)) is not None and tw["complete"]:
+        # every coordinate pinned by the stages: the fiber at a generic point is the point
+        fib, stable, cc, staged = Fiber(series, 1, positive), None, 1, True
     else:
         if me is None and experiments is not False:
             # one experiment gave no short count: several experiments come first
@@ -3381,6 +3526,9 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
     elif certified:
         # below twice the orbit of the proven candidates, which divides the size of the fiber
         k, maps = floor, []
+        timing["maps"] = 0.0
+    elif staged:
+        k, maps = 1, []
         timing["maps"] = 0.0
     elif me is not None and me.get("used"):
         # one experiment gave no count: the maps of the fiber of one are not reconstructed
@@ -3481,6 +3629,7 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
         and (tried is None or len(grp) != len(tried))
         and not (route is not None and complete)
         and not series.inputs
+        and not staged
     ):
         t3 = time.monotonic()
         # the functions the first search proved in the field of the outputs hold for any group
@@ -3500,6 +3649,8 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
     cb = None
     if certified:
         cb = pinned["cert"]
+    elif staged:
+        cb = {"bound": tw["bound"], "why": tw["why"], "bits": tw["bits"], "count": 1, "bezout": None}
     elif k is not None and not (proof and proof["exact"]):
         t4 = time.monotonic()
         if route is not None:
@@ -3512,9 +3663,28 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
                 one = count_certificate(fib, k, series.output_orders(2 * len(coords), PRIMES[0]))
                 if one["bound"] is not None:
                     route, cb = None, one
+        elif early is not None and quick is not None and fib is quick[0]:
+            # the count over Q of the race with the exact search
+            cb = early
         else:
             cb = count_certificate(fib, k, series.output_orders(2 * len(coords), PRIMES[0]))
-        timing["verified"] = round(time.monotonic() - t4, 2)
+        timing["verified"] = round(timing.get("verified", 0.0) + time.monotonic() - t4, 2)
+        if cb["bound"] is None and k == 1 and route is None and str(cb.get("why")).startswith("no finite count over Q"):
+            # a count of one modulo the prime without a count over Q: once more with ten times the cap of msolve
+            t5 = time.monotonic()
+            with work.caps(msolve_work=10 * work.CAPS["msolve_work"]):
+                wide = count_certificate(fib, k, series.output_orders(2 * len(coords), PRIMES[0]))
+            timing["verified_wide"] = round(time.monotonic() - t5, 2)
+            if wide["bound"] is not None:
+                cb = wide
+            else:
+                limits.append(f"the count over Q with ten times the cap msolve_work: {wide['why']}")
+        if cb["bound"] is None and k == 1 and tw is None:
+            # a count of one modulo the prime that the count over Q does not verify: the stages may
+            tw = _tower(parts, coords, series, positive, cand, limits, timing)
+            if tw is not None and tw["complete"] and tw["bound"] is not None:
+                route, staged = None, True
+                cb = {"bound": tw["bound"], "why": tw["why"], "bits": tw["bits"], "count": 1, "bezout": None}
     if k is not None and orbit is not None and orbit < k:
         for c, g in power_coordinates(series).items():
             limits.append(
@@ -3553,8 +3723,21 @@ def analyze(parts, coords, positive, states, order=None, start=None, points=_POI
         "candidates": cinfo,
         "timing": timing,
         "monodromy": mono,
-        "certificate": certificate(out, orbit, k, counts, complete, cb, proof, route, _pinned_info(pinned)),
+        "certificate": certificate(
+            out, orbit, k, counts, complete, cb, proof, route, _pinned_info(pinned), _tower_info(tw) if staged else None
+        ),
     }
+    if tw is not None:
+        info["tower"] = _tower_info(tw)
+    if staged and tw.get("jumps"):
+        info["certificate"].setdefault("proven", []).append(
+            "the event times "
+            + ", ".join(tw["jumps"])
+            + " take one value on the fiber: an output coefficient at the start differs before and after the "
+            "event, so the output is not analytic exactly at the event time (the lemma of the time of an event)"
+        )
+    if staged and tw.get("premise"):
+        add_premise(info["certificate"], "generic_event_state", _EVENT_PREMISE)
     if me is not None:
         info["experiments"] = _route_info(me)
     if spow:
@@ -3615,11 +3798,8 @@ def _start_power_info(info, spow):
         "the series of " + ", ".join(f"{sp['state']}^{sp['alpha']}" for sp in spow) + " are in t and in the "
         "layers (t^k)^(m alpha), with the normalized power (x/c_x)^alpha (info['discrete']['start_powers'])"
     )
-    if premises:
-        cert["premise"] = "; ".join(premises)
-        if cert.get("complete") in ("exact", "verified"):
-            cert["complete"] = "axiom"
-            cert["axiom"] = cert["premise"]
+    for text in premises:
+        add_premise(cert, "start_power", text)
 
 
 def _experiments(parts, coords, series, positive, floor, experiments, timing):
@@ -3699,6 +3879,63 @@ def _pinned_info(pinned):
             count_bound_q=cb.get("count_bound", cb.get("bound")),
         )
     return out
+
+
+def _tower(parts, coords, series, positive, cand, limits, timing):
+    """The result of tower.run() for a model without candidates within the hypotheses of the stage tower, with
+    "complete" where the stages modulo p pin every coordinate; None where it does not run."""
+    from . import tower
+
+    if cand or series.inputs:
+        return None
+    t = time.monotonic()
+    # one unit per segment: the coefficients at the start of a condition, and after an event at a known time
+    # with the starts not known as new coordinates; a unit outside the hypotheses is left out
+    units, ext, exact = tower.segment_units(parts, coords, positive)
+    keep = [u for u in units if tower.applies(u) is None]
+    if not keep:
+        return None
+    out = tower.run(keep, ext, positive, limits, need=range(len(coords)), exact=exact)
+    out["complete"] = set(range(len(coords))) <= set(out["pinned"])
+    out["jumps"] = [coords[i] for i in exact]
+    timing["tower"] = round(time.monotonic() - t, 2)
+    return out
+
+
+# a stage after an event draws the states there that are not known with the coordinates
+def add_premise(cert, kind, text):
+    """Adds the premise {"kind", "text"} to certificate["premises"]: the count holds at the stated level where the
+    premise holds."""
+    premises = cert.setdefault("premises", [])
+    if not any(p["kind"] == kind and p["text"] == text for p in premises):
+        premises.append({"kind": kind, "text": text})
+
+
+_EVENT_PREMISE = (
+    "the states at an event that the stages after it read and do not know are a generic point for those "
+    "stages: the test over Q draws them with the coordinates, the model starts from their values"
+)
+
+
+def _tower_info(tw):
+    """The part of the result of tower.run() that the certificate reports."""
+    if tw is None:
+        return None
+    claims = tw["claims"]
+    return {
+        "stages": len(claims),
+        "orders": sorted({c["order"] for c in claims}),
+        "pinned_modp": len(tw["pinned"]),
+        "accepted": len(tw["accepted"]),
+        "bits": tw["bits"],
+        "count_bound": tw["bound"],
+        "largest_system": max((c.get("largest", 0) for c in claims), default=0),
+        "free_jets": max(((c.get("structure") or {}).get("free_jets", 0) for c in claims), default=0),
+        "seconds": tw.get("seconds"),
+        "why": tw["why"],
+        "jumps": tw.get("jumps") or [],
+        "premise": bool(tw.get("premise")),
+    }
 
 
 def _route_info(me):
@@ -4019,11 +4256,12 @@ def count_certificate(fib, k, crit, within=None):
     return out
 
 
-def certificate(entries, orbit, k, counts, complete, cb=None, exact=None, route=None, pinned=None):
+def certificate(entries, orbit, k, counts, complete, cb=None, exact=None, route=None, pinned=None, tower=None):
     """What the result rests on: the invariance proven per map, the size of the orbit, and the count: exact by the
     field of the outputs (`exact`, of fieldproof.exact_fiber), verified with the error bound `cb` of
-    count_certificate(), or under the axiom of the count. With `route`, of multiexp.count(), the count is that of
-    several experiments, which bounds the fiber of one where no rational first integral exists. With `pinned`, of
+    count_certificate(), or checked: the count modulo the prime without an error bound. With `route`, of
+    multiexp.count(), the count is that of several experiments, which bounds the fiber of one where no rational first
+    integral exists. With `pinned`, of
     _pinned_info(), the count is that of the fiber of the functions proven in the field of the outputs and the output
     coefficients at low orders."""
     # a point of the domain whose fiber is read from the orbit has no count over the algebraic closure
@@ -4062,6 +4300,13 @@ def certificate(entries, orbit, k, counts, complete, cb=None, exact=None, route=
         return out
     if pinned is not None:
         out["pinned"] = pinned
+    if tower is not None:
+        out["tower"] = tower
+        out["proven"].append(
+            "a coordinate with one value on the points of a system formed from the equations of one condition, the "
+            "pins of the stages before and a cut at rational values, all in the field of the output coefficients, "
+            "lies in that field and takes one value on the fiber (the pin by descent of the stage tower)"
+        )
     used = pinned is not None and pinned["count_bound"] is not None and route is None
     if used:
         out["proven"].append(
@@ -4098,8 +4343,8 @@ def certificate(entries, orbit, k, counts, complete, cb=None, exact=None, route=
                 f"fiber, and a count below {2 * orbit} leaves the orbit"
             )
     if bound is None:
-        out["axiom"] = (
-            "the number of solutions modulo the prime at a random point equals the number over the "
+        out["unbounded"] = (
+            "the number of solutions modulo the prime at a random point stands for the number over the "
             "complex numbers at a generic point; no error bound is proven"
         )
         why = [w for w in (exact.get("why"), cb.get("why")) if w]
@@ -4117,6 +4362,12 @@ def certificate(entries, orbit, k, counts, complete, cb=None, exact=None, route=
                 else ""
             )
         )
+    elif tower is not None:
+        out["bounded"] = (
+            f"the {tower['stages']} stages modulo the prime pin every coordinate, and the test over Q at a random "
+            f"integer point of {tower['bits']} bits accepts every claim, so the fiber at a generic point is the point, "
+            f"except with probability at most {bound:.3g} (the verified pin of the stage tower)"
+        )
     elif route is not None:
         n = cb["count"]
         out["bounded"] = (
@@ -4131,7 +4382,7 @@ def certificate(entries, orbit, k, counts, complete, cb=None, exact=None, route=
             f"{bound:.3g} (the count over Q at a random integer point)"
         )
     out["complete"] = (
-        ("verified" if bound is not None else "axiom")
+        ("verified" if bound is not None else "checked")
         if complete
         else ("no" if k is not None and orbit is not None and orbit < k else "open")
     )
@@ -4150,6 +4401,34 @@ def observed_states(f, g, events=()):
         seen.add(x)
         todo |= (reads.get(x, set()) & set(f)) - seen
     return [x for x in f if x in seen]
+
+
+def resting_exchange(f, ic, inputs, coords, chart, fixed=(), positive=True):
+    """{state: resting value} of a condition at rest where the balances have no closed form: the resting values
+    become coordinates, and coordinates entering the balances linearly are solved in exchange (restchart.
+    rest_exchange). `chart` is shared by the conditions and filled by the first; a condition with other balances
+    at rest raises a ValueError."""
+    from .restchart import rest_exchange
+
+    zero = {spy.Symbol(u): spy.Integer(0) for u in inputs}
+    rhs = {spy.Symbol(x): model_sympify(str(e)).xreplace(zero) for x, e in f.items()}
+    start = {}
+    for x, e in rhs.items():
+        if str(x) in inputs:
+            start[x] = spy.Integer(0)
+        elif str(x) in coords:
+            start[x] = x
+        elif e == 0:
+            start[x] = model_sympify(str(ic.get(str(x), x)))
+    key = {str(x): str(e) for x, e in rhs.items() if x not in start}
+    if not chart:
+        R, exch = rest_exchange(rhs, start, sorted(coords), fixed, positive)
+        chart.update({"balances": key, "rest": R, "exchanged": exch})
+    elif chart["balances"] != key:
+        raise ValueError("discrete() under equilibrate exchanges coordinates only where the conditions rest alike")
+    out = {str(x): str(v) for x, v in start.items()}
+    out.update({str(x): str(r) for x, r in chart["rest"].items()})
+    return out
 
 
 def resting_start(f, ic, inputs, coords):
@@ -4182,6 +4461,10 @@ def resting_start(f, ic, inputs, coords):
             "discrete() under equilibrate needs a resting state with one rational closed form in "
             f"the coordinates; the balances of {', '.join(odd)} are not rational in the states"
         )
+    lin = _linear_rest(bal, U)
+    if lin is not None:
+        out.update({str(x): str(v) for x, v in lin.items()})
+        return out
     cap = work.CAPS["rest_bezout"]
     bezout = math.prod(max(1, spy.Poly(e, *U).total_degree()) for e in bal if e != 0)
     if bezout > cap:
@@ -4216,6 +4499,30 @@ def resting_start(f, ic, inputs, coords):
         )
     out.update({str(x): str(spy.cancel(sols[0][x])) for x in U})
     return out
+
+
+def _linear_rest(bal, U):
+    """{state: resting value} where every balance has degree at most one in the states `U` and the linear system has
+    one solution over Q(theta), solved by elimination over that field; None otherwise."""
+    from sympy.polys.matrices import DomainMatrix
+
+    polys = [spy.Poly(e, *U) for e in bal]
+    if len(polys) != len(U) or any(P.total_degree() > 1 for P in polys):
+        return None
+    unit = [tuple(int(i == j) for i in range(len(U))) for j in range(len(U))]
+    A = [[P.coeff_monomial(m) for m in unit] for P in polys]
+    b = [-P.coeff_monomial((0,) * len(U)) for P in polys]
+    others = sorted(set().union(*[e.free_symbols for e in bal]) - set(U), key=str)
+    # a nonzero determinant at one integer point shows it nonzero over Q(theta); a zero there leaves the solver
+    rng = session.current().rng("linear rest", tuple(map(str, others)))
+    at = {s: spy.Integer(rng.randint(2, 10**6)) for s in others}
+    if spy.Matrix(A).xreplace(at).rank() < len(U):
+        return None
+    dom = spy.QQ[tuple(others)] if others else spy.QQ
+    M = DomainMatrix.from_Matrix(spy.Matrix(A)).convert_to(dom)
+    num, den = M.solve_den(DomainMatrix.from_Matrix(spy.Matrix(b)).convert_to(dom))
+    num, den = num.to_Matrix(), dom.to_sympy(den)
+    return {u: spy.cancel(num[i, 0] / den) for i, u in enumerate(U)}
 
 
 def _largest_block(bal, U):

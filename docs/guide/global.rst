@@ -15,9 +15,9 @@ second step on a result of a local detection. ``global_options`` passes the argu
 :meth:`~symident.Symmetries.discrete`: ``order``, the highest Taylor coefficient of the
 observables, ``points``, the number of random points of the count in the domain, ``memory``, the
 address space of one call of msolve, ``experiments``, the count of several experiments, and the
-work limits ``msolve_entries`` (nonzero entries of the F4 matrices of one msolve call, 4e8),
+work limits ``msolve_work`` (the work of the F4 rounds of one msolve call, 1e10),
 ``msolve_terms`` (terms of one system given to msolve, 1e5), ``search_entries`` (entries of the
-matrices over :math:`\mathbb{F}_p` the exact search reduces, 5e8) and ``elimination_terms`` (terms
+matrices over :math:`\mathbb{F}_p` the exact search reduces, 2e9) and ``elimination_terms`` (terms
 of a polynomial of the elimination, 3e6). There are no time limits: a stage that reaches a work
 limit ends with a result that names it. The analysis needs msolve (:doc:`../install`).
 
@@ -99,8 +99,12 @@ The result
    inequalities that keep one point of each orbit;
 ``certificate``
    what the count rests on, summed up in ``complete``;
-``reduced``, ``rewrites``, ``relaxed``, ``start_powers``, ``experiments``
+``reduced``, ``rewrites``, ``relaxed``, ``rest_exchange``, ``start_powers``, ``experiments``
    the reduction the analysis ran on, and the rewrites into rational form;
+``tower``
+   the stage tower, where it ran: the stages, the orders, the coordinates pinned modulo a prime
+   and accepted over :math:`\mathbb{Q}`, the bits of the point of the test, ``count_bound``, the
+   event times pinned by a jump, and whether a claim rests on a state at an event (``premise``);
 ``eliminated``
    for a result detected with ``reduce_cq``, the species solved through the conserved totals: the
    count is on the level sets of the totals, which are coordinates or set by the ``trafo``;
@@ -117,18 +121,22 @@ The certificate
    without random points; ``certificate["exact"]`` lists the functions of the coordinates shown to
    be rational in the output coefficients.
 ``"verified"``
-   a count over :math:`\mathbb{Q}` at a random integer point equals the orbit; ``count_bound``
-   is the probability that a generic point has more points, ``count_bits`` and ``bezout`` the
-   numbers it rests on.
-``"axiom"``
-   the count holds under the named axiom that the count modulo a prime at a random point is the
-   count at a generic point, or under a premise in ``certificate["premise"]``;
-   ``count_bound_why`` says why no bound applies.
+   a count over :math:`\mathbb{Q}` at a random integer point equals the orbit, or the stage
+   tower shows every coordinate to take one value on the fiber; ``count_bound`` is the
+   probability that a generic point has more points, ``count_bits`` and ``bezout`` the numbers
+   it rests on.
+``"checked"``
+   the count modulo a prime at a random point, taken for the count at a generic point without an
+   error bound; ``count_bound_why`` says why no bound applies.
 ``"no"``
    the count exceeds the orbit of the exact maps: there are further values whose maps are not
    proven.
 ``"open"``
    no count or no orbit was reached.
+
+A count that rests on a property of the model which the analysis does not show lists it under
+``certificate["premises"]``, each with ``kind`` and ``text``, such as a generic state at an event.
+The level is that of the count; it holds where the premises hold.
 
 Unsupported models and open results
 -----------------------------------
@@ -141,13 +149,16 @@ A model that the global analysis does not handle gets the reason in
 - unknown inputs together with events, switches or more than one condition;
 - switches together with events, under ``equilibrate`` or on the parameters alone, and root
   events;
-- under ``equilibrate``, a resting state without one rational closed form in the coordinates, or
-  resting balances of a Bezout number past 4 or with more than 8 states coupled;
+- under ``equilibrate``, resting balances with no rational closed form and no coordinates that
+  enter them linearly, or conditions that rest at different balances;
 - a term the rewrites do not bring into rational form, such as a root of a state.
 
-A result is ``open`` or ``axiom`` where the count over the algebraic closure or over
+A result is ``open`` or ``checked`` where the count over the algebraic closure or over
 :math:`\mathbb{Q}` exceeds the work limits of msolve, where the maps are not rational functions
-of the coordinates, or where the search of the exact count does not reach every coordinate.
+of the coordinates, or where neither the search of the exact count nor the stage tower reaches
+every coordinate. Where the fiber is too large to count, the stage tower takes one segment of a
+condition at a time, at rising orders, and shows one coordinate after another to take one value on
+the fiber (:ref:`stage-tower`).
 ``limits`` names the step. The counts in the domain hold at the sample points only, since the
 number of points in the domain changes across the hypersurfaces where two points meet or a point
 leaves the domain. ``res.solution_count()`` gives the count over the algebraic closure at one

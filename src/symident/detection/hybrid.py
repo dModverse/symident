@@ -176,7 +176,7 @@ class _Setup:
         if shared:
             raise HybridError(
                 f"the unknown input {shared[0]} enters several conditions; with switches each "
-                "condition needs an input of its own, renamed in `conditions`"
+                "condition needs a separate input, renamed in `conditions`"
             )
 
     def _conditions(self):

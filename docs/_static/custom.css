@@ -26,6 +26,11 @@ html {
   max-width: 100ch;
 }
 
+/* Tables start at the left edge of the text, as the prose does. */
+.bd-article table {
+  margin-left: 0;
+}
+
 /* Justified and hyphenated prose only where the column is wide enough for it. */
 @media (min-width: 768px) {
   .bd-article p, .bd-article li, .bd-article dd {

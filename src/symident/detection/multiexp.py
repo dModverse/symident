@@ -18,24 +18,29 @@ def eligible(series):
     """(starts, why): per state with an unknown series the coordinate it starts from, or None and the reason where
     the route does not apply: one condition without events and switches, every state starting from a coordinate
     that nothing else reads, and no clock read."""
+    # a switch or a fixed start excludes the route whatever the number of conditions, so it is named first
+    for part in series.parts:
+        seg = part["segs"][0]
+        if seg.get("free") or seg.get("on") is not None:
+            return None, "the route takes a model without switches"
+        for i, x in enumerate(part["st"]):
+            v = seg["x0"][i][0]
+            if i not in set(part["known"]) and (v is None or not v.is_Symbol or v not in series.cs):
+                return None, f"the start of {x} is fixed ({v}): the flow from a later start leaves the family of starts"
     if len(series.parts) != 1:
         return None, "the route takes a model with one condition"
     part = series.parts[0]
     if len(part["segs"]) != 1 or series.has_events:
         return None, "the route takes a model without events"
     seg = part["segs"][0]
-    if seg.get("free") or seg.get("on") is not None:
-        return None, "the route takes a model without switches"
     st = part["st"]
     ns, known = len(st), set(part["known"])
     params = list(series.params)
     starts = {}
-    for i, x in enumerate(st):
+    for i in range(len(st)):
         if i in known:
             continue
         v = seg["x0"][i][0]
-        if v is None or not v.is_Symbol or v not in series.cs:
-            return None, f"the start of {x} is fixed ({v}): the flow from a later start leaves the family of starts"
         if v in starts.values():
             return None, f"two states start from the coordinate {v}"
         starts[i] = v
@@ -59,6 +64,64 @@ def eligible(series):
     if reads & clocks:
         return None, "the model reads the clock"
     return starts, None
+
+
+def absorbed_starts(parts, coords):
+    """({state: (new state, coordinate)}, parts): each state x with a fixed start s that enters, with a coordinate c,
+    only as c x (then Z = c x / s) or as c + x (then Z = x + c - s) becomes the state Z with the start c, and c leaves
+    the right-hand sides and the observables; the map of the states is invertible for c != 0, so the new model has the
+    same fiber. ({}, parts) where no state is so."""
+    from ..sym.parse import model_sympify
+    from .rationalize import _str
+
+    if len(parts) != 1 or len(parts[0]["segments"]) != 1:
+        return {}, parts
+    seg = parts[0]["segments"][0]
+    f = {x: model_sympify(str(e)) for x, e in seg["f"].items()}
+    g = {y: model_sympify(str(e)) for y, e in seg["g"].items()}
+    ic = {x: model_sympify(str(e)) for x, e in seg["ic"].items()}
+    taken = set(coords) | set(f) | {str(s_) for e in list(f.values()) + list(g.values()) for s_ in e.free_symbols}
+    starts = {s_ for e in ic.values() for s_ in e.free_symbols}
+    out, used = {}, set()
+    for x in list(f):
+        s0 = ic.get(x)
+        if s0 is None or not s0.is_number:
+            continue
+        X = spy.Symbol(x)
+        near = set().union(*[e.free_symbols for e in list(f.values()) + list(g.values()) if X in e.free_symbols])
+        for c in sorted((spy.Symbol(c_) for c_ in coords), key=str):
+            if c not in near or c in starts or str(c) in used:
+                continue
+            k = 1
+            while f"si_Z{k}" in taken:
+                k += 1
+            Z = spy.Symbol(f"si_Z{k}")
+            forms = [(s0 * Z / c, c / s0)] if s0 != 0 else []
+            forms.append((Z - c + s0, spy.Integer(1)))
+            for sub, rate in forms:
+                f2 = {y: spy.cancel(e.subs(X, sub)) for y, e in f.items() if y != x}
+                f2[str(Z)] = spy.cancel(rate * f[x].subs(X, sub))
+                g2 = {y: spy.cancel(e.subs(X, sub)) for y, e in g.items()}
+                if all(c not in e.free_symbols for e in list(f2.values()) + list(g2.values())):
+                    break
+            else:
+                continue
+            f = {y: f2[y] for y in [y_ if y_ != x else str(Z) for y_ in f]}
+            g = g2
+            ic = {(str(Z) if y == x else y): (c if y == x else e) for y, e in ic.items()}
+            out[x] = (str(Z), str(c))
+            used.add(str(c))
+            taken.add(str(Z))
+            break
+    if not out:
+        return {}, parts
+    seg2 = dict(
+        seg,
+        f={y: _str(e) for y, e in f.items()},
+        g={y: _str(e) for y, e in g.items()},
+        ic={y: _str(e) for y, e in ic.items()},
+    )
+    return out, [dict(parts[0], segments=[seg2])]
 
 
 def conservation_laws(seg, states):
@@ -168,6 +231,18 @@ def count(parts, coords, series, positive, floor, experiments=None):
 
     t0 = time.monotonic()
     starts, why = eligible(series)
+    absorbed = {}
+    if why is not None and "is fixed" in why:
+        # a fixed start next to a coordinate that enters only with that state: the coordinate is the start
+        absorbed, new = absorbed_starts(parts, coords)
+        if absorbed:
+            from .discrete import Series
+
+            series2 = Series(new, coords, positive)
+            series2.pins = series.pins
+            starts, why = eligible(series2)
+            if why is None:
+                parts, series = new, series2
     if why is not None:
         return {"why": why}
     st = [str(x) for x in series.parts[0]["st"]]
@@ -199,6 +274,7 @@ def count(parts, coords, series, positive, floor, experiments=None):
         "fiber": fib,
         "crit": crit,
         "series": sk,
+        "absorbed": absorbed,
         "seconds": round(time.monotonic() - t0, 2),
     }
     if cc is None:

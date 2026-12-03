@@ -157,6 +157,7 @@ class Analysis:
         self.rank_cap = self.nz
         self.scal_ws = None
         self.stacked_first = self.stacked_quick = False
+        self.stack_order = None
         self.static_rows = None
 
     # ---- kernels ----------------------------------------------------------------------
@@ -396,6 +397,10 @@ class Analysis:
         levels = sorted(set(cap0), reverse=True)
         if ref is None or len(levels) < 2:
             return False
+        if self.stack_order is not None:
+            run.nt_cap = [min(c, self.stack_order) for c in cap0]
+            if cap_rank() == ref:
+                return True
         lo, hi = 0, len(levels) - 1
         while lo < hi:
             mid = (lo + hi + 1) // 2
@@ -517,7 +522,8 @@ class Analysis:
             rank_cap=self.rank_cap,
             block_profile=block_profile,
             set_caps=self._sat_caps,
-            checks=not (self.stacked_first and (not self.stacked_quick or run.ss_constraint)),
+            # at rest the stacked pass may end certified: it runs the checks of the block pass
+            checks=self.joint or not (self.stacked_first and (not self.stacked_quick or run.ss_constraint)),
             longest_first=run.has_gaps and not self.joint,
             stacked_profile=sys.stacked_profile() if self.stacked_first else None,
         )
@@ -652,8 +658,13 @@ class Analysis:
             sc["order_draws"] = hint.get("order_draws")
         # a power of a state at 0 has no rows of D_k at the start (method: series at a singular start)
         start_pow = any(10 in list(t["op"]) for t in self.multi["tapes"])
-        if not sc["certified"] and not self.stacked_first and not run.nuis_cols and not start_pow:
+        if not sc["certified"] and not run.nuis_cols and not start_pow and (self.joint or not self.stacked_first):
+            if self.stacked_first:
+                self.stack_order = int(sc["nt_used"])
             self._certificate(sc)
+            if self.stacked_first and sc.get("certified"):
+                # the certified orders replace the block scans: the pass goes on as a block pass
+                self.stacked_first = self.stacked_quick = False
         nb = self.sys.kc if self.joint else (len(run.chain_groups) if run.chain_groups else -1)
         if (
             run.has_gaps
@@ -820,11 +831,17 @@ class Analysis:
             )
             ordv = [bo[i] + _plateau() if o is None else int(o) for i, o in enumerate(orders)]
             need = max([1, *ordv])
+            caps = run.nt_cap
+            if self.joint and run.has_gaps and len(ordv) == self.sys.kc:
+                # each block at the certified order of the block
+                run.nt_cap = list(ordv)
             try:
                 rc = self.kcall4(sc["point0"], P1, need, sc.get("mtot_used") or 0)
             except Exception as exc:
                 swallow(exc, "certified kernel")
                 rc = None
+            if not ok(rc) or rank_of(rc) < rank_of(sc["ref"]):
+                run.nt_cap = caps
             if ok(rc) and rank_of(rc) < rank_of(sc["ref"]):
                 # an order below the one the scan needed cannot be sufficient
                 session.note(

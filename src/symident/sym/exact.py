@@ -362,7 +362,7 @@ def line_event_identities(events, field_from, field_to, states, others=(), skip=
     """(label, expression) of DE Y_from = nu Y_to + sum nu_j Z_j at E(x), E the event group; or None.
 
     Under [Y, F] = lam Y + ..., the flow moves the start along Y up to a factor and the fields `others`,
-    so an event keeps the argument where its derivative maps Y into the span after it."""
+    so an event keeps the argument where the derivative of the argument maps Y into the span after it."""
     Yf, Yt = _Field(field_from), _Field(field_to)
     Zs = [_Field(z) for z in others]
     E = {}

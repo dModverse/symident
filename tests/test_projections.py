@@ -73,6 +73,26 @@ def test_rational_reconstruction_of_one_variable_finds_unbalanced_degrees():
     assert ioproj.ratrec1(ts[:12], [ev(N, t) * pow(ev(D, t), -1, p) % p for t in ts[:12]], p) is None
 
 
+def test_rational_reconstruction_per_column_is_that_of_one_variable():
+    p = all_primes()[0]
+    rng = random.Random(3)
+    ts = list(range(1, 21))
+
+    def ev(c, t):
+        return sum(x * pow(t, k, p) for k, x in enumerate(c)) % p
+
+    cols = []
+    for dn, dd in [(3, 2), (0, 0), (12, 9), (5, 0), (0, 4)]:
+        N = [rng.randrange(1, p) for _ in range(dn + 1)]
+        D = [rng.randrange(1, p) for _ in range(dd)] + [1]
+        cols.append([ev(N, t) * pow(ev(D, t), -1, p) % p for t in ts])
+    cols.append([0] * len(ts))
+    V = np.array(cols, dtype=np.int64).T
+    got = [None if g is None else (list(g[0]), list(g[1])) for g in ioproj.ratrec_columns(ts, V, p)]
+    assert got == [ioproj.ratrec1(ts, [int(x) for x in V[:, e]], p) for e in range(V.shape[1])]
+    assert got[2] is None and got[5] == ([], [1])
+
+
 def test_sparse_numerators_find_the_terms_of_a_polynomial():
     q = all_primes()[0]
     terms = {(1, 0, 2, 0): 3, (0, 1, 0, 1): 5, (2, 2, 0, 0): 7, (0, 0, 0, 0): 11}
@@ -388,3 +408,72 @@ def test_the_exact_search_ends_at_its_cap_on_entries_with_the_cap_named(monkeypa
     assert out["why"].endswith(
         "before the end of the search: the search reached the cap search_entries of 0 entries of the matrices reduced"
     )
+
+
+def test_the_base_functions_at_a_point_are_those_of_the_symbolic_jets(monkeypatch):
+    # rational right-hand sides and observables: the Taylor coefficients of the trajectory from the point give the
+    # derivatives along the flow that the jets give as quotients
+    m = si.Model({"x": "(a - b*x)/(1 + z)", "z": "-c*z*x"}, {"y": "x/(1 + z)", "w": "z"}, trafo={"x": "x0", "z": "z0"})
+    args, _ = _captured(m, monkeypatch)
+    series, syms = args[0], args[3]
+    fieldproof._REL.clear()
+    rel = fieldproof._relations(series, syms)
+    p = all_primes()[0]
+    rng = random.Random(3)
+    base = ioproj.Base(rel, [3, 2])
+    pts = np.array([[rng.randrange(1, p) for _ in rel.names] for _ in range(5)], dtype=np.int64)
+    ok, got = base.values(pts, p)
+    funcs, J = base.funcs, base.J
+    num = ioproj._Polys([q.numer for q in funcs] + list(J.fac), len(rel.names))(pts, p)
+    want = []
+    for row in num[ok]:
+        vals = []
+        for v, q in enumerate(funcs):
+            den = 1
+            for k, e in q.exps:
+                den = den * pow(int(row[len(funcs) + k]), e, p) % p
+            vals.append(int(row[v]) * pow(den, -1, p) % p)
+        want.append(vals)
+    assert ok.all() and base.nb == len(funcs) == 7 and got.tolist() == want
+
+
+def test_a_substitution_of_the_elimination_is_the_polynomial_over_a_power_of_the_denominator():
+    import flint
+
+    from symident.detection.elim import _subst
+
+    ctx = flint.fmpz_mpoly_ctx.get(("x", "a", "b"), "lex")
+    x, a, b = ctx.gens()
+    P = 3 * x**2 + a * x + b
+    # x -> (a x - b) / a, times a^2
+    assert _subst(P, 0, a * x - b, a) == 3 * (a * x - b) ** 2 + a * (a * x - b) * a + b * a**2
+
+
+def _input_model(**kw):
+    return si.Model({"x1": "-a*x1 + x2*u", "x2": "-c*x2"}, {"y": "x1"}, known_inputs=["u"], **kw)
+
+
+def test_the_saturation_adds_the_input_coefficient_of_a_lie_derivative(monkeypatch):
+    import sympy as spy
+
+    args, _ = _captured(_input_model(), monkeypatch)
+    fieldproof._REL.clear()
+    rel = fieldproof._relations(args[0], args[3])
+    new = fieldproof.saturated(rel)
+    x2 = spy.Symbol("x2")
+    extra = [spy.sympify(str(q.as_expr())) for q in new.y[len(rel.y) :]]
+    assert any(spy.cancel(e / x2).is_number for e in extra)
+
+
+def test_the_saturation_leaves_a_fixed_start_alone(monkeypatch):
+    args, _ = _captured(_input_model(trafo={"x2": "1"}), monkeypatch)
+    fieldproof._REL.clear()
+    rel = fieldproof._relations(args[0], args[3])
+    assert fieldproof.saturated(rel) is rel
+
+
+def test_the_saturation_leaves_a_start_that_enters_the_equations_alone(monkeypatch):
+    args, _ = _captured(_input_model(trafo={"x2": "c"}), monkeypatch)
+    fieldproof._REL.clear()
+    rel = fieldproof._relations(args[0], args[3])
+    assert fieldproof.saturated(rel) is rel

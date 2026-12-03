@@ -99,10 +99,10 @@ def pre_state_name(sym):
 
 def _series_events(S, ic, ev, chain_of, ln):
     """`ev` with the states before an event as pre_state() symbols, so that plain names in a value are initial
-    values as in `ic`, and every exp, log, non-integer power, sin, cos and tan of them as its value at zero gaps
-    times or plus a series in the _SERIES functions; or {'why': ...}. The value at zero gaps composes the events
+    values as in `ic`, and every exp, log, non-integer power, sin, cos and tan of them as the value of the term at zero
+    gaps times or plus a series in the _SERIES functions; or {'why': ...}. The value at zero gaps composes the events
     from the start of the chain; `ln(r)` is the logarithm of a positive number r. Values marked before stay, and
-    an event flagged `t0` takes its value at zero gaps. `plain` keeps the value as given, for the symbolic checks."""
+    an event flagged `t0` takes the value at zero gaps. `plain` keeps the value as given, for the symbolic checks."""
     states = set(S)
     sym_of = {str(x): x for x in S}
     out = [list(evs) for evs in ev]
@@ -1287,7 +1287,7 @@ def _apply_func_recast(S, per_cond, ev_per, tm_per, taken, chain_of=None, at_res
                 ic_sub = {s: ic[c][str(s)] for s in _func_arg(a).free_symbols & states}
                 u0 = _func_arg(a).xreplace(ic_sub)
                 if isinstance(a, (spy.Pow, spy.log)) and u0.is_number and u0.is_positive is not True:
-                    # the auxiliary state of a power or logarithm divides by its argument, which must not
+                    # the auxiliary state of a power or logarithm divides by the argument, which must not
                     # start at zero or below
                     return {
                         "why": "the argument of %s starts at %s, but a logarithm, fractional power or "

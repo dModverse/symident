@@ -4,7 +4,7 @@
 set -eu
 
 CACHE=${SYMIDENT_LIBS_CACHE:?}
-MSOLVE=${SYMIDENT_MSOLVE_VERSION:-0.10.1}
+MSOLVE=${SYMIDENT_MSOLVE_VERSION:-0.11.0}
 GMP=${SYMIDENT_GMP_VERSION:-6.3.0}
 MPFR=${SYMIDENT_MPFR_VERSION:-4.2.1}
 FLINT=${SYMIDENT_FLINT_VERSION:-3.3.1}
@@ -55,7 +55,23 @@ cat > config.h <<EOF
 #define HAVE_FLINT_NMOD_H 1
 #define HAVE_TIMESPEC_GET 1
 EOF
+# the version header that configure writes from the template since msolve 0.11
+if [ -f src/msolve/msolve-version.h.in ]; then
+  MINPAT=${MSOLVE#*.}
+  sed -e "s/@MSOLVE_VERSION_MAJOR@/${MSOLVE%%.*}/" -e "s/@MSOLVE_VERSION_MINOR@/${MINPAT%%.*}/" \
+      -e "s/@MSOLVE_VERSION_PATCH@/${MINPAT#*.}/" -e "s/@PACKAGE_VERSION@/$MSOLVE/" \
+      src/msolve/msolve-version.h.in > src/msolve/msolve-version.h
+fi
 mkdir -p ompstub obj
+# OpenMP where the compiler has it, so that msolve -t runs threads; else a stub of one thread
+printf '#include <omp.h>\nint main(void) { return omp_get_max_threads() > 0 ? 0 : 1; }\n' > omptest.c
+if $CC -fopenmp omptest.c -o omptest >/dev/null 2>&1 && ./omptest; then
+  OMP=-fopenmp
+  LOMP=-fopenmp
+else
+  OMP=-Iompstub
+  LOMP=
+fi
 cat > ompstub/omp.h <<'EOF'
 #ifndef SYMIDENT_OMP_STUB_H
 #define SYMIDENT_OMP_STUB_H
@@ -70,11 +86,11 @@ static inline double omp_get_wtime(void) {
 EOF
 # one translation unit per library; main.c includes libmsolve.c
 for u in src/usolve/usolve.c src/fglm/fglm_core.c src/neogb/gb.c src/msolve/main.c; do
-  $CC -O2 -DHAVE_CONFIG_H -I. -Isrc -Iompstub -I"$PREFIX/include" -w \
+  $CC -O2 $OMP -DHAVE_CONFIG_H -I. -Isrc -I"$PREFIX/include" -w \
     -c "$u" -o "obj/$(basename "$u" .c).o"
 done
 # the thread pool of FLINT needs pthread, a library of its own before glibc 2.34
-$CC -pthread obj/main.o obj/gb.o obj/fglm_core.o obj/usolve.o -o "$PREFIX/bin/msolve" \
+$CC -pthread $LOMP obj/main.o obj/gb.o obj/fglm_core.o obj/usolve.o -o "$PREFIX/bin/msolve" \
   "$PREFIX/lib/libflint.a" "$PREFIX/lib/libmpfr.a" "$PREFIX/lib/libgmp.a" -lm
 strip "$PREFIX/bin/msolve" 2>/dev/null || true
 

@@ -938,9 +938,9 @@ def event_space(V, evi, evm, fixed, n_states, p):
 
 def _sz_term(deg, n_cols, K, draws=None, rest=1):
     """Schwartz-Zippel numerator of a block: per segment the closure stop and a maximal minor per order up to K, each
-    composed with the start of degree d0, times the Bezout number of a resting variety, plus the parameters off its
-    component; each term times the points drawn for its random point, `draws` per segment stop and generic point,
-    `rest` for the resting point. None without degrees."""
+    composed with the start of degree d0, times the Bezout number of a resting variety, plus the parameters off the
+    component; each term times the points drawn for the random point of the term, `draws` per segment stop and
+    generic point, `rest` for the resting point. None without degrees."""
     if deg is None:
         return None
     if not isinstance(deg, dict):
@@ -1091,7 +1091,7 @@ def lie_certificate(
                     break
                 V = np.asarray(rr["R"], dtype=np.int64).reshape(int(rr["rank"]), n_states)
             Vs.append(V.copy())
-            # the point that ends U is the accepted one of its draws
+            # the point that ends U is the accepted one of the draws of U
             stops.append(n_drawn)
         # a uniform point of the set: random coordinates, and per segment a random shift of the start
         lv_g, Qg, n_gen = values()

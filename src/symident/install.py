@@ -11,8 +11,8 @@ from importlib import resources
 
 from . import state
 
-MSOLVE_VERSION = "0.10.1"
-_TESTED = "0.10."
+MSOLVE_VERSION = "0.11.0"
+_TESTED = "0.11."
 _EXE = "msolve.exe" if sys.platform == "win32" else "msolve"
 
 

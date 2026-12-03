@@ -1,5 +1,5 @@
-Reconstruction and proofs
-=========================
+Reconstruction and certificates
+===============================
 
 The kernel at a point gives the non-identifiable directions as numbers. To read them as
 generators, and to reduce the model, symident reconstructs them in closed form and then tries to
@@ -9,6 +9,8 @@ prove them over :math:`\mathbb{Q}`.
 
 Scalings
 --------
+
+.. index:: scaling, homogeneous, integer kernel
 
 A *scaling* is a symmetry :math:`\Phi_\lambda(\theta)_i = e^{\alpha_i \lambda}\, \theta_i` with
 integer *weights* :math:`\alpha_i`, so :math:`\xi_i = \alpha_i \theta_i`. A function is
@@ -30,6 +32,8 @@ Equation :eq:`eq-example` is exact, with weights :math:`(0, 0, -1, 1, 1)`.
 General directions
 ------------------
 
+.. index:: general directions
+
 The other non-identifiable directions are *general directions*. The coordinates are ordered with
 the initial values of the free states first, followed by the parameters in a fixed sorted order.
 Gauss-Jordan elimination of the rows takes the pivot columns from left to right, and a *free
@@ -47,6 +51,8 @@ restrict it to the support of one direction, and ``homotopy fit`` fits Padé for
 the base point, also in parameters and resting states (the state :math:`x` of condition :math:`c`
 named ``x_c<c>``).
 
+.. index:: kernel check
+
 Before it is reported, every closed form is checked at seeded points uniform modulo the
 verification prime, the *kernel check* of :ref:`kernel-check`.
 
@@ -58,7 +64,9 @@ Orbit geometry
 Each direction with a closed form is classified by the geometry of the orbits, ``Symmetry.kind``,
 up to a common factor :math:`c(\theta)` of the components:
 
-- a *scaling*, :math:`\xi_i = c\, w_i \theta_i` with numbers :math:`w_i`, has lines in logarithmic
+- .. index:: translation, curved
+
+  a *scaling*, :math:`\xi_i = c\, w_i \theta_i` with numbers :math:`w_i`, has lines in logarithmic
   coordinates as orbits and monomial invariants; a pin :math:`\theta_i = 1` meets every orbit once;
 - a *translation*, :math:`\xi_i = c\, v_i` with numbers :math:`v_i`, has lines as orbits and linear
   invariants. It is proven like a scaling, from the linear structure of the model. In the positive
@@ -74,6 +82,8 @@ translations and the curved directions.
 
 Invariant fields and gauge
 --------------------------
+
+.. index:: global symmetry, static subsystem, invariant fields
 
 Some directions follow from the model equations without sampling: a *global symmetry*, a field of
 one regime with free initial values that lies in the kernel, and a *static subsystem*, a set of
@@ -99,8 +109,8 @@ field :math:`Y = \xi_\theta\, \partial_\theta + \xi_x\, \partial_x` on parameter
 proves the conditions below over :math:`\mathbb{Q}` for every regime of a condition, with event maps
 :math:`E_e` between the regimes. They are stated for fields :math:`X_1, \dots, X_m` per regime and
 the unit directions :math:`\partial_u` of parameters :math:`u` that enter no regime, whose span is
-:math:`\mathcal{D}`; :math:`X'_l` are the fields of the regime after an event, and :math:`v` is the
-direction lifted onto the start :math:`z_0`.
+:math:`\mathcal{D}`; :math:`\tilde X_l` are the fields of the regime after an event, and :math:`v`
+is the direction lifted onto the start :math:`z_0`.
 
 .. math::
    :label: eq-fields
@@ -108,34 +118,19 @@ direction lifted onto the start :math:`z_0`.
    \begin{aligned}
    &\text{(A)} \quad X_l(h) = 0 \ \text{for every output } h, \\
    &\text{(B)} \quad [F, X_l] = \textstyle\sum_k c_{lk}\, X_k + \sum_u c_{lu}\, \partial_u, \\
-   &\text{(C)} \quad \mathrm{D}E_e\, X_l = \textstyle\sum_k c'_{lk}\, X'_k \circ E_e + \sum_u c'_{lu}\, \partial_u, \\
-   &\text{(D)} \quad v = \textstyle\sum_l a_l\, X_l(z_0) + \sum_u a_u\, \partial_u,
-   \ \text{the } X_l \text{ regular at } z_0, \text{ and } v(\tau_e) = 0 \text{ for every event time } \tau_e,
-   \end{aligned}
+   &\text{(C)} \quad \mathrm{D}E_e\, X_l = \textstyle\sum_k \tilde c_{lk}\, \tilde X_k \circ E_e +
+   \sum_u \tilde c_{lu}\, \partial_u, \\ &\text{(D)} \quad v = \textstyle\sum_l a_l\, X_l(z_0) +
+   \sum_u a_u\, \partial_u, \ \text{the } X_l \text{ regular at } z_0, \text{ and } v(\tau_e) = 0
+   \text{ for every event time } \tau_e, \end{aligned}
 
-with :math:`a` numbers and :math:`c, c'` rational functions of states and parameters, which may
-have poles. The fields are the lift alone, with :math:`[F, Y] = 0`, or the lift together with the
-lifts proven before, with coefficients solved at a random point and checked over :math:`\mathbb{Q}`.
-With unknown inputs the jets take no identity, since the prolongation of the input component makes
-(B) hold there.
+with :math:`a` numbers and :math:`c, \tilde c` rational functions of states and parameters, which
+may have poles. The fields are the lift alone, with :math:`[F, Y] = 0`, or the lift together with
+the lifts proven before, with coefficients solved at a random point and checked over
+:math:`\mathbb{Q}`. With unknown inputs the jets take no identity, since the prolongation of the
+input component makes (B) hold there.
 
 **Proposition.** Under (A) to (D) the direction lies in the kernel at every Lie order and every
 gap length.
-
-*Proof.* Let :math:`\mathcal{A}` be the rational functions :math:`\varphi` of a regime with
-:math:`X_l(\varphi) = 0` and :math:`\partial_u \varphi = 0` for all :math:`l, u`. By (A),
-:math:`h \in \mathcal{A}`. By (B), :math:`X_l(F \varphi) = F(X_l \varphi) - [F, X_l](\varphi) = 0`,
-so :math:`F` maps :math:`\mathcal{A}` into itself; by (C), :math:`\varphi \circ E_e \in \mathcal{A}`
-for :math:`\varphi` in :math:`\mathcal{A}` of the next regime. Let :math:`\mathcal{A}_k` be the
-functions of segment :math:`k` built from the outputs and from :math:`\varphi \circ E_e`,
-:math:`\varphi \in \mathcal{A}_{k+1}`, by Lie derivatives along :math:`F`; they are analytic along
-the trajectory. The claim is that the derivative of :math:`\chi(z^{(k)})` along :math:`v` vanishes
-for every :math:`\chi \in \mathcal{A}_k`, :math:`z^{(k)}` the start of segment :math:`k`. For
-:math:`k = 1` this is (D). If it holds for :math:`k`, the derivative of
-:math:`\chi(\varphi_t(z^{(k)}))` along :math:`v` is analytic in :math:`t` with vanishing
-derivatives :math:`L_F^j \chi` at :math:`t = 0`, so it vanishes on the segment; with :math:`\chi` an
-output this is the kernel of every row, with :math:`\chi = \varphi \circ E_e` at the event time,
-which :math:`v` does not move, the claim for :math:`k + 1`. :math:`\square`
 
 The proof needs (B) and (C) as identities of rational functions only. The flow need not keep the
 span :math:`\mathcal{D}`: for :math:`X = x^2\, \partial_y` and :math:`F = \partial_x`, :math:`[F, X]
@@ -166,6 +161,8 @@ in ``info["limits"]``.
 Error probability of a closed form
 ----------------------------------
 
+.. index:: kernel identity
+
 **The kernel check.** A closed form :math:`v` passes the check at a point if it lies in the
 kernel there. A point where the kernel is not defined, at a pole or without a resting state, is
 skipped. A wrong closed form gives a nonzero *kernel identity*
@@ -188,14 +185,14 @@ orders used. It covers the closed forms of the routes checked at points uniform 
 route, such as a static subsystem or the forward fit, is checked at particular points only and
 stays ``checked``.
 
+.. index:: Bezout number
+
 **The bound at rest.** Under ``equilibrate`` a check point draws the coordinates uniformly modulo
 :math:`p` and solves the balances :math:`f_i` of each condition there. The resting states are
 algebraic in the coordinates, so the Schwartz-Zippel lemma (:ref:`order-bound`) is applied on the
-resting variety. Let :math:`Z` be an irreducible component of the resting variety and :math:`P` a
-polynomial of degree :math:`D` that does not vanish on :math:`Z`. Then :math:`Z \cap V(P)` has
-degree at most :math:`D \deg Z \le D \prod_i \deg f_i`, the *Bezout number* of the balances
-:cite:p:`Heintz1983`, the projection to the coordinates lies in a hypersurface of at most that
-degree, and therefore
+resting variety: for an irreducible component :math:`Z` of the resting variety, of degree at most
+the *Bezout number* :math:`\prod_i \deg f_i` of the balances :cite:p:`Heintz1983`, and a polynomial
+:math:`P` of degree :math:`D` that does not vanish on :math:`Z`,
 
 .. math::
    :label: eq-rest-bound
@@ -219,18 +216,14 @@ taken lies on one component over :math:`\mathbb{Q}(\theta)` (``info["branches"]`
 with a power or exponential in the balances, a direction that the proof leaves open is ``checked``,
 and ``info["bound"]`` gives the reason.
 
+.. index:: curve samples
+
 **The bound on curves.** On a curve sample (:doc:`conditions`, *Curve samples*) the check point
 :math:`\theta^\ast` is still uniform modulo :math:`p`, and the resting states lie on the component
 through the seed. Where the Padé form of every kernel entry is the entry itself, the check is the
-check at a resting point and Equation :eq:`eq-rest-bound` applies unchanged. A Padé form from
-:math:`n` coefficients is unique up to total degree :math:`(n - 3)/2`, so a wrong value at
-:math:`\varepsilon = 1` needs an entry of higher degree whose coefficient at
-:math:`\varepsilon^{n-1}` agrees with the form. The coefficient at :math:`\varepsilon^k` of the
-lifted states is a polynomial in the seed and :math:`\zeta = \theta^\ast - \hat\theta` of degree
-at most :math:`1 + 2k (d - 1)`, :math:`d = \max_i \deg f_i`, since each Newton step multiplies
-by :math:`\operatorname{adj}(J_x)` over :math:`\det J_x` at the seed. For kernel entries of degree
-:math:`\delta` in the states and coordinates, the agreement is a nonzero polynomial of degree at
-most :math:`\delta (1 + 2 (n - 1)(d - 1))` in the drawn values, and
+check at a resting point and Equation :eq:`eq-rest-bound` applies unchanged. Otherwise, for Padé
+forms from :math:`n` coefficients, kernel entries of degree :math:`\delta` in the states and
+coordinates and :math:`d = \max_i \deg f_i`,
 
 .. math::
    :label: eq-curve-bound

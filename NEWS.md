@@ -1,3 +1,135 @@
+# symident 0.18.3
+
+## Global analysis
+
+* The level `"axiom"` of `certificate["complete"]` is gone. A count modulo the prime without an
+  error bound is `"checked"`, with the statement it rests on under `unbounded`. A property of the
+  model that the count rests on is listed under `certificate["premises"]`, each `{"kind", "text"}`
+  (`"independent_starts"`, `"start_power"`, `"generic_event_state"`), and no longer lowers the
+  level: the count holds at the stated level where the premises hold. `certificate["premise"]` and
+  `certificate["axiom"]` are removed.
+* The default of `search_entries` is 2 * 10^9 instead of 5 * 10^8.
+* A count of one modulo the prime without a count over Q is taken over Q once more with ten times
+  the cap `msolve_work` before the stage tower.
+* A switch on the clock alone, piecewise in `time` against a number or a coordinate declared
+  positive, is an indicator state that an event at the time of the switch sets from 0 to 1, so
+  `discrete()` takes it as a model with events.
+* A start that holds the square root of a polynomial of the coordinates, as closed-form steady
+  states of a quadratic balance do, is a coordinate in exchange for one coordinate solved from it,
+  as in the resting chart: a count of one in this chart is one for the model
+  (`info["discrete"]["rest_exchange"]` with `kind` `"root"`).
+* The stage tower pins the coordinates one condition at a time where the exact search and the
+  short count find no orbit and no candidate map exists: at rising orders, the part of the system
+  of one condition that the kernel of the Jacobian determines is solved modulo a prime on a random
+  cut, with the coordinates pinned before as numbers. The list of claims is then tested over Q at
+  a random integer point, which bounds the probability of a false claim by the degrees of the
+  rows of each condition. With every coordinate accepted, the result is `verified`, and
+  `info["discrete"]["tower"]` lists the claims. The units are the segments of the conditions
+  without switches, free powers and unknown inputs; the work caps are `tower_stages` and
+  `tower_work`, the work of F4 of all calls of msolve of the stage tower together. Before a whole
+  part, a stage tries per coordinate the fewest equations around it that determine it at the
+  point. A start that is a rational function of the coordinates has the denominator in the
+  saturation, and the stage tower takes it.
+* The stage tower crosses events: a segment after an event at a known time is a unit whose
+  starts are known where the state rests at a known value before or the event sets it, and new
+  coordinates otherwise; a claim on such a start adds the premise `"generic_event_state"`. An event
+  time that is a coordinate is pinned where an output coefficient jumps at the event.
+* The relaxed model also bounds the count where the directions that move the new coordinates or
+  the coordinates their starts read are not invertible on the new coordinates: where these
+  directions commute and change each condition of a new coordinate at a rate constant along their
+  orbits, an orbit meets the starts in a connected set. Where the rates vary along the orbits, a
+  choice of conditions whose matrix of rates has principal minors of one sign on the domain makes
+  the conditions injective along the orbits, and the count bounds the points of the fiber in the
+  domain.
+* Under `equilibrate`, balances with no rational solution in the states no longer stop
+  `discrete()`: the resting values become coordinates in place of coordinates solved from the
+  balances where these enter linearly (`info["discrete"]["rest_exchange"]`). A count of one there
+  is one for the model.
+* The work of msolve is measured per round of F4 from the output of msolve: the columns of the matrix times
+  the pairs selected and the basis before it, and the new elements times the pairs after it. A
+  round is charged at the header with the widest matrix so far, so a call ends before the symbolic
+  preprocessing of a round past the cap. The cap `msolve_entries` is replaced by `msolve_work`
+  (10^10 by default), `quick_entries` by `quick_work`. The nonzero entries of the matrices still
+  count against `search_entries`.
+* The calls of msolve of one count, over the blocks and stages, share twice the cap
+  `msolve_work`; past it the count ends with a reason.
+* The search of candidate permutations rejects a permutation at the least of the doubling orders
+  where the output coefficients differ, instead of forming the series up to the full order for
+  every permutation.
+* `elimination_terms` also bounds the minors of the determinants of the elimination, one at a
+  time and together, and the elimination factors polynomials of at most 200 terms; a larger one
+  is kept whole.
+* The jets of the observables in the search for input-output relations form a product only within
+  25 * 10^6 term products, and the derivative of the common denominator only where a derivative
+  needs it.
+* Under `equilibrate`, resting balances of degree one in the resting states are solved by
+  elimination over the rational functions of the coordinates, whatever the size of the coupled
+  block.
+* The route of several experiments names a fixed start or a switch before the number of conditions
+  as the reason it does not apply.
+* `discrete()` on a model whose reduced form has no shared columns in a condition no longer fails
+  in the rank of the stacked conditions.
+* The fiber holds the jets of a state only up to the order that the observables read, directly or
+  through the equations of other jets, in conditions without events.
+* A monomial of three or more state factors enters the fiber as a chain of product jets, each the
+  product of two series order by order, in conditions without events: an equation of the fiber
+  then has as many terms as the order instead of a power of it. The count is that of the same
+  fiber, since every product jet takes one value at each point of the fiber.
+* The rational reconstruction of the input-output projections and the few-coefficient search runs
+  in the C++ kernel, column by column on the threads of the analysis.
+* The searches of the exact count and of the projections take the derivatives of the observables
+  at their sample points from the Taylor coefficients of the trajectory that starts there, modulo
+  the prime in the C++ kernel; the derivatives as rational functions are formed only for the
+  identities over Q of a relation found.
+* The products of these derivatives count against `search_entries` and end the search while they
+  are formed.
+* Where the short count equals the orbit of the proven candidates, the count over Q runs while the
+  exact search runs in a separate process, the two sharing the threads of the analysis: an exact
+  result is kept, and where the search ends without one, the verified count is already there.
+* The polynomials of the jets, of the identities over Q and of the equations of the fiber are those
+  of FLINT (python-flint) instead of SymPy.
+* Each observable enters the count of the fiber one order above the order of that observable in the
+  rank criterion, instead of one above the highest of these orders.
+* The count of several experiments takes a state with a fixed start that enters only with a
+  coordinate, as c x or as c + x, as a state with the start c: the relaxed terms of the states
+  have such states.
+* The elimination of the input-output relations changes the variables: where the state to eliminate
+  enters the relation of an observable with degree one and a coefficient A x + B in another state x,
+  A free of the states, x becomes x + B / A. The degrees of the resultants that follow drop, and
+  models with saturable rates reach their relations within the cap `elimination_terms`. The start of
+  a state so changed has no relation of the start.
+* With a known input and every start of a state a separate coordinate that no right-hand side and
+  no observable reads, the elimination of the exact count adds observables: the coefficients of the
+  derivatives of the outputs in the derivatives of the input that raise the rank in the states
+  (output saturation), and runs before the projections.
+* The derivatives of an observable with a denominator, y = M / E, in the projections and the exact
+  search are those of M / E.
+* Where the relaxed model gives a result below `verified`, the route of the reduced model still
+  runs, and the stronger of the two results is kept.
+
+## msolve
+
+* `install_msolve()` builds msolve 0.11.0, with OpenMP where the compiler supports it, so that
+  calls of msolve run on the `cores` of the analysis; without OpenMP msolve runs on one thread as
+  before. A build of an earlier version in the cache stays usable until a newer one is built.
+
+## Resting conditions
+
+* A forward draw never solves a balance for a rate that divides it: the rate would be zero at every
+  draw, the draw would rest outside the component of the model, and the Lie order certificate
+  refused it.
+* With resting conditions the stacked pass runs the Lie order certificate; when it proves an order
+  for every block, the pass takes the kernel at the certified orders and ends without the block
+  scans.
+* The diagonal start and the plans of the forward draws are formed once per model, not in every
+  pass and pivot set.
+
+## Benchmark collection
+
+* Of the models of the benchmark of the manuscript, NFKB1 is now `exact` (by the output
+  saturation), Blasi `exact` (by the linear resting balances), Alkan and Bachmann `verified` (by
+  the stage tower) and NFKB2 `verified`; before, these were `open` or rested on the axiom.
+
 # symident 0.18.2
 
 * Under `equilibrate` with a diagonal start, reconstruction and the kernel checks take curve

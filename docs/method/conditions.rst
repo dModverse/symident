@@ -3,8 +3,8 @@ Conditions, events, resting states and inputs
 
 A model is observed under several conditions, with events, from resting states, with inputs or
 with switches. This chapter states how each enters the local analysis of :doc:`local` and the
-proofs of :doc:`proofs`, and how a PEtab problem maps onto them; the global analysis takes them up
-in :ref:`fiber-features`.
+certificates of :doc:`certificates`, and how a PEtab problem maps onto them; the global analysis
+takes them up in :ref:`fiber-features`.
 
 .. _conditions-events:
 
@@ -13,6 +13,8 @@ Conditions and events
 
 The rows of the conditions :math:`c = 1, \dots, C` are stacked over the shared coordinates, so
 that :math:`\ker \mathrm{OIM} = \bigcap_c \ker \mathrm{OIM}^{(c)}`.
+
+.. index:: gap
 
 A segment starts from the end of the previous one, propagated over the *gap* :math:`\Delta t_i`
 between the events. To separate directions that exist only for particular event timings from
@@ -49,6 +51,8 @@ or when the lift of the closed form, or at rest the output identities, are prove
 Resting states
 --------------
 
+.. index:: resting state, balances, resting variety
+
 With ``equilibrate=True`` every condition starts at rest: the initial value is a *resting state*
 :math:`x^\ast(\theta)` with :math:`f(x^\ast, 0, \eta) = 0`, inputs at zero. The *balances* of a
 condition are the components of :math:`f` cleared to polynomials, and the *resting variety*
@@ -64,24 +68,31 @@ at zero at rest, and :math:`f_N` their balances, the tangency rows are
    J_x\, \xi_{x_N} + J_\theta\, \xi_\theta = 0, \qquad J_x = \partial_{x_N} f_N, \quad
    J_\theta = \partial_\theta f_N .
 
+.. index:: resting jacobian
+
 Dropping the balance of each pivot is exact: each total :math:`\sum_i a_i x_i` gives :math:`\sum_i
 a_i f_i = 0`, and the coefficient matrix :math:`C_P` of the totals at the pivots is invertible, so
 :math:`f_P = -C_P^{-1} C_N f_N` vanishes wherever :math:`f_N` does. The square :math:`J_x` is the
 *resting Jacobian*. A proven rank also needs the resting Jacobian of every condition invertible at
 the base point; otherwise the rank is a lower bound.
 
+.. index:: branch, forward seed, conjugate
+
 **Branches.** A *branch* is an irreducible component of :math:`W` over :math:`\mathbb{Q}`. By
 default the first condition draws the resting states and solves the balances for the *turnover
 rates*, one rate per state that enters the balance of the state linearly (the *forward seed*), which
-names the component that the drawn values parametrize. Where a balance has several roots, the one
-taken is named in ``info["branches"]``, by the factor over :math:`\mathbb{Q}(\theta)` it solves, or
-as *conjugate* where the balances have an irreducible eliminant; conjugate roots have equal rank,
-and an eliminant irreducible at a point is irreducible over :math:`\mathbb{Q}(\theta)`. A
-state rests at zero when the right-hand side, with the inputs at zero, is linear in it with a
-coefficient nonzero at rest; a second branch with the state away from zero is named there and taken
-by ``free_initial``. The same holds for a set of states whose right-hand sides all vanish where the
-set is zero, an invariant face, when the Jacobian on the set is invertible at generic values; states
-of a conserved total make it singular and stay off the face.
+names the component that the drawn values parametrize. A rate that divides the balance is never
+solved for: at every draw it would be zero, a component outside the model. Where a balance has
+several roots, the one taken is named in ``info["branches"]``, by the factor over
+:math:`\mathbb{Q}(\theta)` it solves, or as *conjugate* where the balances have an irreducible
+eliminant; conjugate roots have equal rank, and an eliminant irreducible at a point is irreducible
+over :math:`\mathbb{Q}(\theta)`. A state rests at zero when the right-hand side, with the inputs at
+zero, is linear in it with a coefficient nonzero at rest; a second branch with the state away from
+zero is named there and taken by ``free_initial``. The same holds for a set of states whose
+right-hand sides all vanish where the set is zero, an invariant face, when the Jacobian on the set
+is invertible at generic values; states of a conserved total make it singular and stay off the face.
+
+.. index:: total, pivot
 
 **Conserved totals.** A linear combination :math:`T = \sum_i a_i x_i` of states that the right-hand
 sides conserve is a *total*; the coefficients may hold parameters, such as volumes, and the basis
@@ -109,6 +120,8 @@ z` exists, and lifts each condition along :math:`\theta(\varepsilon) = \hat\thet
 
    x_{c,k} = -J_c(\hat z)^{-1}\, [\varepsilon^k]\, f_c\big(x_{c,<k}, \theta(\varepsilon)\big),
    \qquad J_c = \partial_x f_c ,
+
+.. index:: series order
 
 the expansion of the unique component through :math:`\hat z` where :math:`J_c(\hat z)` is
 invertible. The rank over the truncated series bounds the generic rank from below, and
@@ -162,9 +175,13 @@ a prime, and ``info["resting"]["exists"]`` is
 Unknown and known inputs
 ------------------------
 
+.. index:: unknown input
+
 An *unknown input* :math:`w(t)` is an analytic function of time that is left open. A direction of
 :math:`\theta` is non-identifiable when nearby :math:`\tilde\theta` with some :math:`\tilde w` give
 the output of :math:`(\theta, w)` for a generic :math:`w`.
+
+.. index:: jets, nuisance coordinates
 
 The Lie derivative :math:`L_F^k h` holds the input only through the *jets* :math:`w_j =
 w^{(j)}(t_0)`, :math:`j \le k`. The chain :math:`\dot w = w_1, \dots, \dot w_{K-1} = 0` of length
@@ -193,11 +210,15 @@ verified with the chance by :cite:p:`Schwartz1980` that a maximal minor of
 chain passes every gap, so the input is analytic across events; at a switch it is only continuous
 (:ref:`switching`).
 
+.. index:: input change
+
 A direction is proven as a field :math:`Y = \xi_\theta\, \partial_\theta + \xi_x\, \partial_x +
 \xi_w\, \partial_w`, rational in states, parameters and finitely many jets, with the identities of
 :ref:`proofs-over-q` extended by :math:`(\partial_w f)\, \xi_w` and :math:`(\partial_w h)\, \xi_w`;
 the jets need no identity, since :math:`\xi_{w_{j+1}} = F(\xi_{w_j})` prolongs :math:`\xi_w`. The
 published *input change* is :math:`\xi_w` of a proven field.
+
+.. index:: known input
 
 A *known input* enters as the same chain, with known symbols as jet values, like the extended Lie
 derivatives of :cite:p:`Karlsson2012`, lengthened while the order reaches past it
@@ -210,6 +231,8 @@ ceiling.
 
 Switching models
 ----------------
+
+.. index:: declared signs, switching function, switching surface, regime, root event
 
 Each switch condition, a comparison or the argument of ``Heaviside()``, ``sign()``, ``abs()``,
 ``max()`` or ``min()``, is a sign condition :math:`\gamma_j(x, \eta, t) > 0`. The *declared signs*
@@ -235,7 +258,7 @@ rank along the trajectories from the declared start; without switches it cannot
 
 .. math::
 
-   \big(L_{F_\sigma}^k h_{\sigma,i} - L_{F_{\sigma'}}^k h_{\sigma',i}\big)\big|_{\Gamma_j}
+   \big(L_{F_\sigma}^k h_{\sigma,i} - L_{F_{\tilde\sigma}}^k h_{\tilde\sigma,i}\big)\big|_{\Gamma_j}
    \ne 0 ,
 
 proven by a nonzero Taylor coefficient at a point of :math:`\Gamma_j` modulo a prime; *hidden*
@@ -262,8 +285,8 @@ and, at a surface that is not visible and that some :math:`Y_i` moves, for every
 
 .. math::
 
-   \big(F_\sigma - F_{\sigma'}\big)\big|_{\Gamma_j} \in \mathcal{D}, \qquad
-   \big(h_\sigma - h_{\sigma'}\big)\big|_{\Gamma_j} = 0 .
+   \big(F_\sigma - F_{\tilde\sigma}\big)\big|_{\Gamma_j} \in \mathcal{D}, \qquad
+   \big(h_\sigma - h_{\tilde\sigma}\big)\big|_{\Gamma_j} = 0 .
 
 No :math:`Y_i` moves a fixed symbol, an input or time. Along every regime flow, :math:`v` stays in
 :math:`\mathcal{D}` and keeps the observables to first order; at a visible surface :math:`v` is
@@ -271,11 +294,13 @@ tangent, so the crossing time stays; at a hidden one the crossing may move, but 
 :math:`\mathcal{D}` and the observables agree. The rule therefore never reports a direction that
 changes the observables, for any sequence of the allowed regimes.
 
+.. index:: fresh coordinates
+
 **Lower bound.** The directions of the rule satisfy the rows of copies of the model: each regime
 from the start of each condition, from generic points of the surfaces, and switched at fixed times
-into the other regimes, with outputs along *words* :math:`L_{F_\sigma}^a L_{F_{\sigma'}}^b
-h_{\sigma'}`. A kernel dimension :math:`k_\Delta` of these rows, projected onto :math:`\theta` off
-the *fresh coordinates*, the entry states at surface points, gives the lower bound :math:`d -
+into the other regimes, with outputs along *words* :math:`L_{F_\sigma}^a L_{F_{\tilde\sigma}}^b
+h_{\tilde\sigma}`. A kernel dimension :math:`k_\Delta` of these rows, projected onto :math:`\theta`
+off the *fresh coordinates*, the entry states at surface points, gives the lower bound :math:`d -
 k_\Delta`. The projection is proven where the fresh columns have full column rank at the sample
 point, ``verified`` with the chance by :cite:p:`Schwartz1980` that a maximal minor vanishes at a
 point uniform modulo the verification prime, else a lower bound (``info["projection"]``,
@@ -300,13 +325,13 @@ direction :math:`G_\sigma = \partial_w F_\sigma` joins the bracket condition,
 
 and :math:`v = \sum_i \beta_i Y_i` changes the input in :math:`\sigma` by :math:`-\sum_i \beta_i
 a_{i\sigma}`. Where :math:`G_\sigma \notin \mathcal{D}`, the change must not jump where a trajectory
-crosses :math:`\Gamma_j` into a neighbor :math:`\sigma'`: on :math:`\Gamma_j`,
+crosses :math:`\Gamma_j` into a neighbor :math:`\tilde\sigma`: on :math:`\Gamma_j`,
 
 .. math::
 
-   a_{i\sigma'} - a_{i\sigma}
-   - \frac{Y_i(\gamma_j)}{F_\sigma(\gamma_j)} \sum_k e_k\, a_{k\sigma'} = 0 ,
-   \qquad F_\sigma - F_{\sigma'} = \sum_k e_k Y_k ,
+   a_{i\tilde\sigma} - a_{i\sigma}
+   - \frac{Y_i(\gamma_j)}{F_\sigma(\gamma_j)} \sum_k e_k\, a_{k\tilde\sigma} = 0 ,
+   \qquad F_\sigma - F_{\tilde\sigma} = \sum_k e_k Y_k ,
 
 the last term counting only at a hidden surface that :math:`Y_i` moves. The jets of each copy are
 nuisance coordinates (:ref:`inputs`). The rule holds per condition, so each condition needs a
@@ -336,6 +361,8 @@ the other parameters take their nominal values. A preequilibration is the restin
 ``equilibrate`` (:ref:`steady-states`), with the preequilibration condition in place of the inputs
 at zero and the condition of the experiment as events at the start; it has to be part of every
 experiment or of none.
+
+.. index:: readout at rest
 
 An experiment without preequilibration whose measurements are all at :math:`t = \infty` is a
 *readout at rest*: the output is :math:`h(x^\ast(\theta), \eta(\theta))` at the resting state of the

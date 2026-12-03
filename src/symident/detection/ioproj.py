@@ -9,6 +9,7 @@ import os
 import tempfile
 from fractions import Fraction
 
+import flint
 import numpy as np
 import sympy as spy
 
@@ -26,6 +27,26 @@ _UNKNOWNS = 6000
 _DENSE = 1500
 # the most terms of a derivative whose next derivative a profile reads
 _JET = 5000
+# the term products of one product in the jets of the observables
+_JET_PRODUCTS = _JET**2
+
+
+class JetTooLargeError(ValueError):
+    """A product in the jets of the observables past _JET_PRODUCTS term products."""
+
+
+def _mul(*ps):
+    """The product of the polynomials `ps`; JetTooLargeError before a product of more term products than
+    _JET_PRODUCTS. The term products count on the clock of the searches (work.tick())."""
+    out = ps[0]
+    for q in ps[1:]:
+        if len(out) * len(q) > _JET_PRODUCTS:
+            raise JetTooLargeError(_JET_PRODUCTS)
+        work.tick(len(out) * len(q))
+        out = out * q
+    return out
+
+
 # the largest total degree of a projection tried
 _DEGREE = 14
 # the most candidate monomials of a projection taken from bounds on the Newton polytope
@@ -93,18 +114,21 @@ class Jets:
 
     def __init__(self, rel):
         self.rel = rel
-        R = rel.R.ring if hasattr(rel.R, "ring") else rel.R
-        self.R = R
-        gens = list(R.gens)
+        # the arithmetic of the jets runs in FLINT; the relations of `rel` are read once
+        self.R = flint.fmpq_mpoly_ctx.get(tuple(rel.names), "degrevlex")
+        self.zero, self.one = self.R.from_dict({}), self.R.constant(1)
+        gens = list(self.R.gens())
         self.X = [None if x is None else gens[rel.names.index(str(x))] for x in rel.X]
+        self._index = {id(g): k for k, g in enumerate(gens)}
 
         def parts(q):
-            n, d = (q.numer, q.denom) if hasattr(q, "numer") else (q, R.one)
-            n, d = R(n) if n.ring != R else n, R(d) if d.ring != R else d
-            if d.is_ground:
-                return n * R.domain.quo(R.domain.one, d.LC), None
-            c = d.LC
-            return n * R.domain.quo(R.domain.one, c), d * R.domain.quo(R.domain.one, c)
+            n, d = (q.numer, q.denom) if hasattr(q, "numer") else (q, None)
+            n = self.from_sympy(n)
+            d = self.one if d is None else self.from_sympy(d)
+            c = d.leading_coefficient()
+            if d.is_constant():
+                return n * (1 / c), None
+            return n * (1 / c), d * (1 / c)
 
         self._parts = parts
         fs = [None if f is None else parts(f) for f in rel.f]
@@ -112,7 +136,7 @@ class Jets:
         for f in fs:
             if f is not None and f[1] is not None and f[1] not in dens:
                 dens.append(f[1])
-        Q = R.one
+        Q = self.one
         for d in dens:
             Q = Q * d
         self.Fh = []
@@ -127,18 +151,56 @@ class Jets:
                     t = t * g
             self.Fh.append(t)
         self.Q = None if not dens else Q
-        self.Qt = None if self.Q is None else self.tilde(self.Q)
+        self._Qt = None
         self.fac = [] if self.Q is None else [self.Q]
         self._obs = {}
 
+    def from_sympy(self, P):
+        """A polynomial of a SymPy ring over the names of the relations, in the FLINT context of the jets."""
+        return self.R.from_dict({m: flint.fmpq(int(c.numerator), int(c.denominator)) for m, c in P.terms()})
+
+    def from_expr(self, e):
+        """A SymPy polynomial expression in the names of the relations, in the FLINT context of the jets."""
+        syms = [spy.Symbol(n) for n in self.rel.names]
+        P = spy.Poly(spy.expand(e), *syms)
+        return self.R.from_dict({m: flint.fmpq(int(spy.fraction(c)[0]), int(spy.fraction(c)[1])) for m, c in P.terms()})
+
+    def as_expr(self, P):
+        """The polynomial P as a SymPy expression in the names of the relations."""
+        syms = [spy.Symbol(n) for n in self.rel.names]
+        return spy.Add(
+            *[
+                spy.Rational(int(c.numerator), int(c.denominator)) * spy.Mul(*[s_ ** int(e) for s_, e in zip(syms, m)])
+                for m, c in P.terms()
+            ]
+        )
+
+    def exquo(self, a, b):
+        """a / b for a polynomial b that divides a."""
+        q, r = divmod(a, b)
+        if not r.is_zero():
+            raise ValueError("the division is not exact")
+        return q
+
+    def diff(self, P, g):
+        """The derivative of P in the variable `g`, a generator of the context or the index of one."""
+        return P.derivative(g if isinstance(g, int) else self._index[id(g)])
+
+    @property
+    def Qt(self):
+        """Q~ of the common denominator, formed where a derivative needs it."""
+        if self._Qt is None and self.Q is not None:
+            self._Qt = self.tilde(self.Q)
+        return self._Qt
+
     def tilde(self, P):
         """P~ = Q L(P), L the derivative along the flow."""
-        out = self.R.zero
-        for x, F in zip(self.X, self.Fh):
+        out = self.zero
+        for k, (x, F) in enumerate(zip(self.X, self.Fh)):
             if x is not None and F is not None:
-                d = P.diff(x)
-                if d:
-                    out = out + d * F
+                d = P.derivative(self.rel.names.index(str(self.rel.X[k])))
+                if not d.is_zero():
+                    out = out + _mul(d, F)
         return out
 
     def _factor(self, E):
@@ -153,7 +215,8 @@ class Jets:
         if key not in self._obs:
             M, E = self._parts(y)
             ie = None if E is None else self._factor(E)
-            self._obs[key] = [[(M, 0, 0)], ie, None if E is None else self.tilde(E)]
+            # y = M / E: the derivative of order 0 is M over E^1
+            self._obs[key] = [[(M, 0, 0 if E is None else 1)], ie, None if E is None else self.tilde(E)]
         lst, ie, Et = self._obs[key]
         E = None if ie is None else self.fac[ie]
         while len(lst) <= m:
@@ -162,20 +225,28 @@ class Jets:
             if self.Q is None and E is None:
                 lst.append((Nt, 0, 0))
             elif self.Q is None:
-                lst.append((Nt * E - N * Et * b, 0, b + 1))
+                lst.append((_mul(Nt, E) - _mul(N, Et) * b if b else _mul(Nt, E), 0, b + 1))
             elif E is None:
-                lst.append((Nt * self.Q - N * self.Qt * a, a + 2, 0))
+                # Q~ is formed only where the factor a is not zero
+                lst.append((_mul(Nt, self.Q) - _mul(N, self.Qt) * a if a else _mul(Nt, self.Q), a + 2, 0))
             else:
-                lst.append((Nt * self.Q * E - N * (self.Qt * E * a + Et * self.Q * b), a + 2, b + 1))
+                rest = (_mul(self.Qt, E) * a if a else self.zero) + (_mul(Et, self.Q) * b if b else self.zero)
+                lst.append((_mul(Nt, self.Q, E) - _mul(N, rest), a + 2, b + 1))
         return [self.quo(N, a, ie, b) for N, a, b in lst[: m + 1]]
 
     def within(self, ms):
         """Whether each derivative of observable r up to order ms[r] is the derivative of one with at most _JET
-        terms, computed up to the first that has more."""
-        for r, m in enumerate(ms):
-            for k in range(1, m + 1):
-                if len(self.observable(r, k - 1)[k - 1].numer) > _JET:
-                    return False
+        terms, computed up to the first that has more, and the derivatives of order ms[r] within _JET_PRODUCTS term
+        products of each product."""
+        try:
+            for r, m in enumerate(ms):
+                for k in range(1, m + 1):
+                    if len(self.observable(r, k - 1)[k - 1].numer) > _JET:
+                        return False
+                if m >= 0:
+                    self.observable(r, m)
+        except JetTooLargeError:
+            return False
         return True
 
     def quo(self, N, a=0, ie=None, b=0):
@@ -190,7 +261,7 @@ class Jets:
         return Quo(self.X[k], [])
 
     def denom(self, q):
-        out = self.R.one
+        out = self.one
         for k, e in q.exps:
             out = out * self.fac[k] ** e
         return out
@@ -204,29 +275,68 @@ def jets_of(rel):
 
 
 class Base:
-    """The base functions of a projection, Quo over the factors of their Jets, evaluated together at many points
-    modulo p."""
+    """The base functions of a projection: the derivatives of observable r up to order ms[r], the input states read
+    and the state `extra`. Their values at many points modulo p come from the Taylor coefficients of the trajectories
+    that start there, in C++ (_lie_terms()); `funcs`, the same functions as Quo over the factors of the Jets, is
+    formed only where an identity over Q needs them."""
 
-    def __init__(self, rel, funcs):
+    def __init__(self, rel, ms, extra=None):
+        self.rel, self.ms, self.extra = rel, list(ms), extra
         self.J = jets_of(rel)
-        self.funcs = list(funcs)
         self.nv = len(rel.names)
-        self.nf = len(self.J.fac)
-        self.P = _Polys([q.numer for q in self.funcs] + list(self.J.fac), self.nv)
+        self.inputs = rel.inputs(max(self.ms))
+        self.nb = sum(m + 1 for m in self.ms if m >= 0) + len(self.inputs) + (extra is not None)
+        self._funcs = None
+
+    @property
+    def funcs(self):
+        if self._funcs is None:
+            J = self.J
+            self._funcs = [q for r, m in enumerate(self.ms) if m >= 0 for q in J.observable(r, m)] + [
+                J.state(k) for k in self.inputs
+            ]
+            if self.extra is not None:
+                self._funcs.append(J.state(self.extra))
+        return self._funcs
 
     def values(self, pts, p):
         """(rows kept, values): the points where no denominator vanishes and the base functions there."""
-        V = self.P(pts, p)
-        nb = len(self.funcs)
-        num, F = V[:, :nb], V[:, nb:]
-        used = sorted({k for q in self.funcs for k, _ in q.exps})
-        ok = (F[:, used] != 0).all(axis=1) if used else np.ones(len(V), dtype=bool)
-        num, F = num[ok], F[ok]
-        den = np.ones_like(num)
-        for v, q in enumerate(self.funcs):
-            for k, e in q.exps:
-                den[:, v] = den[:, v] * _pow(F[:, k], e, p) % p
-        return ok, num * _inv(den, p) % p
+        rel, names = self.rel, self.rel.names
+        pts = np.ascontiguousarray(pts, dtype=np.int64) % p
+        cols = []
+        ok = np.ones(len(pts), dtype=bool)
+        m = max(self.ms)
+        if m >= 0:
+            exps, coef, off, states = _lie_terms(rel, p)
+            L = _core.io_lie_values(exps, coef, off, states, pts, m, p, _threads())
+            ok = L[:, 0] >= 0 if len(L) else ok
+            for r, mr in enumerate(self.ms):
+                if mr >= 0:
+                    cols.append(L[:, r * (m + 1) : r * (m + 1) + mr + 1])
+        for k in self.inputs + ([self.extra] if self.extra is not None else []):
+            cols.append(pts[:, [names.index(str(rel.X[k]))]])
+        V = np.hstack(cols) if cols else np.zeros((len(pts), 0), dtype=np.int64)
+        return ok, V[ok]
+
+
+def _lie_terms(rel, p):
+    """The term layout of io_lie_values() for the relations `rel` modulo p: the right-hand sides F_s of the states
+    kept over their common denominator Q, then M_r, E_r of each observable; built once per prime and number of
+    observables."""
+    J = jets_of(rel)
+    key = (p, len(rel.y))
+    cache = rel.__dict__.setdefault("_lie_terms", {})
+    if key not in cache:
+        kept = [j for j in range(rel.ns) if J.X[j] is not None]
+        polys = [J.Fh[j] for j in kept] + [J.Q if J.Q is not None else J.one]
+        for y in rel.y:
+            M, E = J._parts(y)
+            polys += [M, E if E is not None else J.one]
+        P = _Polys(polys, len(rel.names))
+        coef = np.array([a % p * pow(b, -1, p) % p for a, b in P.coefs], dtype=np.int64)
+        states = np.array([rel.names.index(str(rel.X[j])) for j in kept], dtype=np.int32)
+        cache[key] = (P.exps, coef, P.off, states)
+    return cache[key]
 
 
 def _monomials(nb, degree, top=None, cap_top=None):
@@ -276,14 +386,10 @@ class Projection:
 
     def __init__(self, rel, ms, pos, rng, top=None, extra=None):
         self.rel, self.ms, self.pos, self.rng = rel, list(ms), list(pos), rng
-        J = jets_of(rel)
-        funcs = [q for r, m in enumerate(self.ms) if m >= 0 for q in J.observable(r, m)] + [
-            J.state(k) for k in rel.inputs(max(self.ms))
-        ]
+        self.base = Base(rel, self.ms, extra)
         if extra is not None:
-            top, funcs = len(funcs), funcs + [J.state(extra)]
-        self.base = Base(rel, funcs)
-        self.nb = len(funcs)
+            top = self.base.nb - 1
+        self.nb = self.base.nb
         self.top = top
         self.mons = None
         self.capped = None
@@ -455,7 +561,7 @@ def _gf_terms(P, sub, p):
     for m, c in P.terms():
         v = int(c.numerator) % p * pow(int(c.denominator) % p, -1, p) % p
         key = []
-        for g, e in enumerate(m):
+        for g, e in enumerate(int(e_) for e_ in m):
             if not e:
                 continue
             if g in sub:
@@ -470,7 +576,7 @@ def _gf_terms(P, sub, p):
 def _msolve_count(names, polys, p):
     """The number of distinct solutions over the algebraic closure of GF(p) of the polynomials (dicts over the
     indices of `names`), from the rational parametrization of msolve; None where the solutions are not finitely
-    many, the system is past the caps of msolve (a tenth of msolve_entries) or msolve fails."""
+    many, the system is past the caps of msolve (a tenth of msolve_work) or msolve fails."""
     from ..sym.msolve import MsolveMissingError, _msolve_binary
 
     def text(d):
@@ -493,7 +599,7 @@ def _msolve_count(names, polys, p):
             fh.write(",".join(names) + "\n" + str(p) + "\n" + ",\n".join(eqs) + "\n")
         # a count of the search takes a tenth of the cap of msolve, and the matrices of msolve count on the clock
         # of the search
-        with work.local_caps(msolve_entries=work.cap("msolve_entries") / 10):
+        with work.local_caps(msolve_work=work.cap("msolve_work") / 10):
             r = work.run_msolve([binary, "-f", fi, "-o", fo, "-P", "1", "-t", str(_threads())])
         work.tick(int(r.entries))
         txt = ""
@@ -529,7 +635,7 @@ class _Slice:
         ok, vals = pr.base.values(np.array([pt], dtype=np.int64), p)
         if not ok[0] or len(appear) < nb - 1:
             return
-        rows = _gradients(J, funcs, [J.R.gens[g] for g in appear], pt, p)
+        rows = _gradients(J, funcs, list(appear), pt, p)
         if rows is None:
             return
         free = []
@@ -595,9 +701,9 @@ def _gradients(J, funcs, gens, pt, p):
     e_k grad F_k / F_k) / prod F_k^e_k; None at a pole."""
     out = []
     for q in funcs:
-        polys = [q.numer] + [q.numer.diff(x) for x in gens]
+        polys = [q.numer] + [J.diff(q.numer, x) for x in gens]
         for f, _ in q.exps:
-            polys += [J.fac[f]] + [J.fac[f].diff(x) for x in gens]
+            polys += [J.fac[f]] + [J.diff(J.fac[f], x) for x in gens]
         v = [int(x) for x in _Polys(polys, len(pt))(np.array([pt], dtype=np.int64), p)[0]]
         n, g = v[0], v[1 : len(gens) + 1]
         den, at = 1, len(gens) + 1
@@ -751,6 +857,12 @@ def ratrec1(ts, vs, p):
     return [x * c % p for x in r1], [x * c % p for x in s1]
 
 
+def ratrec_columns(ts, V, p):
+    """ratrec1() per column of V, the values at the points ts, in one call of the engine."""
+    V = np.ascontiguousarray(np.asarray(V, dtype=np.int64).reshape(len(ts), -1))
+    return _core.io_ratrec(np.asarray(ts, dtype=np.int64), V, p, _threads())
+
+
 def _pgcd(a, b, p):
     while b:
         a, b = b, _pdivmod(a, b, p)[1]
@@ -775,13 +887,8 @@ def _line(vec, base, direction, p, npts, start=1):
         if v is not None:
             ts.append(t)
             vals.append(v)
-    out = []
-    for e in range(len(vals[0])):
-        got = ratrec1(ts, [int(v[e]) for v in vals], p)
-        if got is None:
-            return None
-        out.append(got)
-    return out
+    out = ratrec_columns(ts, np.array(vals, dtype=np.int64), p)
+    return None if any(g is None for g in out) else out
 
 
 def _common_denominator(fracs, p):
@@ -1186,11 +1293,14 @@ def profiles(rel, unknown, p, rng, limit=6):
 
     def row(r, k):
         if (r, k) not in memo:
-            if k and len(J.observable(r, k - 1)[k - 1].numer) > _JET:
+            try:
+                if k and len(J.observable(r, k - 1)[k - 1].numer) > _JET:
+                    memo[(r, k)] = None
+                else:
+                    got = _gradients(J, [J.observable(r, k)[k]], gens, pt, p)
+                    memo[(r, k)] = None if got is None else got[0]
+            except JetTooLargeError:
                 memo[(r, k)] = None
-            else:
-                got = _gradients(J, [J.observable(r, k)[k]], gens, pt, p)
-                memo[(r, k)] = None if got is None else got[0]
         return memo[(r, k)]
 
     out = []
@@ -1312,7 +1422,7 @@ def trajectory(rel, values, p, K):
             return None
         X[a, 0] = num % p * pow(den % p, -1, p) % p
     unknown = [a for a, j in enumerate(kept) if j not in known]
-    Q = J.Q if J.Q is not None else J.R.one
+    Q = J.Q if J.Q is not None else J.one
     S = _Series([J.Fh[kept[a]] for a in unknown] + [Q], vars_, vals, p, K)
     q0 = None
     dser = {a: [] for a in unknown}
@@ -1335,7 +1445,7 @@ def trajectory(rel, values, p, K):
     obs = []
     for r in range(len(rel.y)):
         M, E = J._parts(rel.y[r])
-        T = _Series([M, E if E is not None else J.R.one], vars_, vals, p, K)
+        T = _Series([M, E if E is not None else J.one], vars_, vals, p, K)
         for k in range(K + 1):
             T.order(X, k)
         m_ = [T.value(0, k) for k in range(K + 1)]
@@ -1447,9 +1557,9 @@ def combine(J, coeffs, quos):
         for k, x in q.exps:
             T[k] = max(T.get(k, 0), x)
     pw = {}
-    total = J.R.zero
+    total = J.zero
     for c, q in zip(coeffs, quos):
-        if not c:
+        if c.is_zero():
             continue
         term = c * q.numer
         have = dict(q.exps)
@@ -1463,18 +1573,21 @@ def combine(J, coeffs, quos):
     return total, T
 
 
-def products(J, base, mons):
-    """The monomials of the base functions as Quo."""
+def products(J, base, mons, stop=None):
+    """The monomials of the base functions as Quo; JetTooLargeError as _mul(), or where the clock of the searches
+    passes `stop`."""
     pw = {}
     out = []
     for m in mons:
-        num, ex = J.R.one, {}
+        if stop is not None and work.ticks() > stop:
+            raise JetTooLargeError("the clock of the search")
+        num, ex = J.one, {}
         for v, e in enumerate(m):
             if not e:
                 continue
             if (v, e) not in pw:
-                pw[(v, e)] = base[v].numer ** e
-            num = num * pw[(v, e)]
+                pw[(v, e)] = _mul(*[base[v].numer] * e)
+            num = _mul(num, pw[(v, e)])
             for k, x in base[v].exps:
                 ex[k] = ex.get(k, 0) + x * e
         out.append(Quo(num, sorted(ex.items())))
@@ -1486,24 +1599,23 @@ def identity(rel, proj, coef, params_pos):
     the polynomial sum_j N_j prod_v N_v^m_jv prod_k F_k^(T_k - t_jk) in the ring of the states and coordinates, t_jk
     the exponent of F_k in the denominator of monomial j and T_k the largest; without gcds."""
     J = jets_of(rel)
-    R = J.R
-    ng = R.ngens
+    ng = J.R.nvars()
     mons = proj.mons
 
     def ring_poly(co):
-        out = R.zero
+        d = {}
         for m, c in co.items():
             e = [0] * ng
             for k, x in zip(params_pos, m):
                 e[k] = x
-            out = out + R({tuple(e): R.domain.convert(c.numerator) / R.domain.convert(c.denominator)})
-        return out
+            d[tuple(e)] = d.get(tuple(e), 0) + flint.fmpq(int(c.numerator), int(c.denominator))
+        return J.R.from_dict(d)
 
     coeffs = [None] * len(mons)
     for k, j in enumerate(coef.order[:-1]):
         coeffs[j] = ring_poly(coef.nums[k])
     coeffs[coef.order[-1]] = ring_poly(coef.den)
-    return combine(J, coeffs, products(J, proj.base.funcs, mons))[0] == 0
+    return combine(J, coeffs, products(J, proj.base.funcs, mons))[0].is_zero()
 
 
 def coefficient_values(coef, theta, p):
