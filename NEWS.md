@@ -1,3 +1,15 @@
+# symident 0.18.4
+
+* The counts modulo a prime over the reduced Gröbner basis pass the coefficients to msolve reduced
+  modulo the prime, so they are the same on Windows as on Linux and macOS; the check of a resting
+  state names the error bound on every platform.
+* `memory` of `discrete()` and of `global_options` limits the address space of msolve on Linux only;
+  macOS does not enforce the limit and Windows has none.
+* `install_msolve()` retries each download three times and takes GMP and MPFR from a GNU mirror
+  when ftp.gnu.org does not answer.
+* The tests of the continuous integration run with msolve built from source on Linux, macOS and
+  Windows, msolve kept in the cache of each runner image.
+
 # symident 0.18.3
 
 ## Global analysis

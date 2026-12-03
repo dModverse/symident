@@ -19,14 +19,24 @@ rm -rf "$WORK" "$PREFIX/.msolve-complete"
 mkdir -p "$WORK" "$PREFIX/bin"
 cd "$WORK"
 
+# fetch OUT URL...: the first URL that answers, each tried three times
 fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$2" "$1"
-  else wget -q -O "$2" "$1"; fi
+  out=$1; shift
+  for url in "$@"; do
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --retry 3 --connect-timeout 30 -o "$out" "$url" && return 0
+    else
+      wget -q --tries=3 --timeout=30 -O "$out" "$url" && return 0
+    fi
+  done
+  return 1
 }
+# GNU sources from the main server or a mirror
+gnu() { fetch "$2" "https://ftp.gnu.org/gnu/$1" "https://ftpmirror.gnu.org/gnu/$1"; }
 step() { echo "==> $*" >&2; }
 
 step "GMP $GMP"
-fetch "https://ftp.gnu.org/gnu/gmp/gmp-$GMP.tar.xz" gmp.tar.xz
+gnu "gmp/gmp-$GMP.tar.xz" gmp.tar.xz
 tar xf gmp.tar.xz
 # generic build triples: the binary runs on every CPU of the architecture, not only on the
 # one that built it
@@ -34,20 +44,20 @@ tar xf gmp.tar.xz
    --disable-shared --enable-static --with-pic >&2 && make -j"$JOBS" >&2 && make install >&2)
 
 step "MPFR $MPFR"
-fetch "https://ftp.gnu.org/gnu/mpfr/mpfr-$MPFR.tar.xz" mpfr.tar.xz
+gnu "mpfr/mpfr-$MPFR.tar.xz" mpfr.tar.xz
 tar xf mpfr.tar.xz
 (cd "mpfr-$MPFR" && ./configure --prefix="$PREFIX" --disable-shared --enable-static \
    --with-pic --with-gmp="$PREFIX" >&2 && make -j"$JOBS" >&2 && make install >&2)
 
 step "FLINT $FLINT"
-fetch "https://github.com/flintlib/flint/releases/download/v$FLINT/flint-$FLINT.tar.gz" flint.tar.gz
+fetch flint.tar.gz "https://github.com/flintlib/flint/releases/download/v$FLINT/flint-$FLINT.tar.gz"
 tar xzf flint.tar.gz
 (cd "flint-$FLINT" && ./configure --build="$(sh config/configfsf.guess)" --prefix="$PREFIX" \
    --disable-shared --enable-static --with-pic --with-gmp="$PREFIX" --with-mpfr="$PREFIX" >&2 &&
  make -j"$JOBS" >&2 && make install >&2)
 
 step "msolve $MSOLVE"
-fetch "https://github.com/algebraic-solving/msolve/archive/refs/tags/v$MSOLVE.tar.gz" msolve.tar.gz
+fetch msolve.tar.gz "https://github.com/algebraic-solving/msolve/archive/refs/tags/v$MSOLVE.tar.gz"
 tar xzf msolve.tar.gz
 cd "msolve-$MSOLVE"
 cat > config.h <<EOF

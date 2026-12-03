@@ -1,5 +1,5 @@
 # The pre-commit hooks (ruff, file checks, no em dashes) and the test suite on a source build, on Linux,
-# macOS and Windows with the oldest and the newest supported Python.
+# macOS and Windows with the oldest and the newest supported Python, each with msolve built from source.
 name: CI
 
 # master moves only by fast-forward to a commit its pull request has tested
@@ -41,7 +41,40 @@ jobs:
           allow-prereleases: true
       - name: Install from source
         run: python -m pip install ".[test]"
+      # msolve per runner image, rebuilt when the build script or the version changes
+      - name: Cache msolve
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/symident-cache
+          key: msolve-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/symident/tools/build-msolve.sh', 'src/symident/install.py') }}
+      - name: Build msolve
+        if: runner.os != 'Windows'
+        env:
+          SYMIDENT_CACHE: ${{ runner.temp }}/symident-cache
+        run: python -c "from symident import install; install.find_msolve()[0] or install.install_msolve(ask=False, jobs=4)"
+      # install_msolve() does not build on Windows: the same script under MSYS2, passed on by SYMIDENT_MSOLVE
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc make m4 curl tar xz
+      - name: Build msolve on Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          export SYMIDENT_LIBS_CACHE="$(cygpath -u "$RUNNER_TEMP")/symident-cache" SYMIDENT_JOBS=4 CC=gcc
+          prefix="$SYMIDENT_LIBS_CACHE/deps-msolve-0.11.0"
+          [ -f "$prefix/.msolve-complete" ] || sh src/symident/tools/build-msolve.sh
+          echo "SYMIDENT_MSOLVE=$(cygpath -w "$prefix/bin/msolve.exe")" >> "$GITHUB_ENV"
+          cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+      # the msolve tests skip where msolve is missing; here it must be found
+      - name: Check msolve
+        env:
+          SYMIDENT_CACHE: ${{ runner.temp }}/symident-cache
+        run: python -c "from symident import install; p, s = install.find_msolve(); assert p, 'no msolve'; print(p, s)"
       # outside the checkout, so that the tests import the installed package
       - name: Tests
         working-directory: ${{ runner.temp }}
+        env:
+          SYMIDENT_CACHE: ${{ runner.temp }}/symident-cache
         run: python -m pytest -q -n auto "${{ github.workspace }}/tests"

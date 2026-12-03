@@ -2100,6 +2100,10 @@ def _components(keep, polys, sat):
     return list(out.values())
 
 
+# an integer literal, not a digit of a name
+_INT = re.compile(r"(?<![A-Za-z_\d])\d+")
+
+
 def _gb_count(names, p, eqs, sep=(), cap=5000, exact=False, dims=None):
     """The number of points of the ideal of `eqs` in `names` + si_w over the algebraic closure of GF(p) with
     distinct values of the coordinates `sep`; None where it is not finite, the quotient above `cap`, or on failure.
@@ -2111,6 +2115,8 @@ def _gb_count(names, p, eqs, sep=(), cap=5000, exact=False, dims=None):
     if work.msolve_too_large(names, eqs):
         _failed(kind="size")
         return None
+    # the coefficients modulo p: msolve reads integers past the width of a C long wrongly on Windows
+    eqs = [_INT.sub(lambda m: str(int(m.group()) % p), e) for e in eqs]
     with tempfile.TemporaryDirectory() as td:
         fi, fo = os.path.join(td, "in.ms"), os.path.join(td, "out.ms")
         with open(fi, "w") as fh:

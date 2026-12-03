@@ -14,7 +14,7 @@ Calling the global analysis
 second step on a result of a local detection. ``global_options`` passes the arguments of
 :meth:`~symident.Symmetries.discrete`: ``order``, the highest Taylor coefficient of the
 observables, ``points``, the number of random points of the count in the domain, ``memory``, the
-address space of one call of msolve, ``experiments``, the count of several experiments, and the
+address space of one call of msolve (on Linux), ``experiments``, the count of several experiments, and the
 work limits ``msolve_work`` (the work of the F4 rounds of one msolve call, 1e10),
 ``msolve_terms`` (terms of one system given to msolve, 1e5), ``search_entries`` (entries of the
 matrices over :math:`\mathbb{F}_p` the exact search reduces, 2e9) and ``elimination_terms`` (terms

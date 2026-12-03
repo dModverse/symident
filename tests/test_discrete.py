@@ -1,6 +1,7 @@
 """Discrete symmetries: the other points of the domain with the output of a generic one."""
 
 import math
+import sys
 from fractions import Fraction
 
 import pytest
@@ -910,7 +911,7 @@ def test_the_symbols_of_the_package_hold_no_clock():
     hits = [
         f"{p.name}:{n}"
         for p in src.rglob("*.py")
-        for n, line in enumerate(p.read_text().splitlines(), 1)
+        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
         if pat.search(line)
     ]
     assert hits == []
@@ -1248,6 +1249,7 @@ def test_a_count_past_the_caps_of_msolve_ends_the_rise_of_the_orders(monkeypatch
     assert discrete.choose_order(series, True, 1, 20)[2] is None and given == [[2, 4]]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="the address space limit applies on Linux only")
 def test_a_count_that_msolve_ends_out_of_memory_is_named_so(monkeypatch):
     from symident.detection import fieldproof
 

@@ -541,7 +541,7 @@ class Symmetries:
             Threads of msolve.
         memory : float, optional
             GiB of address space one call of msolve may take, 8 by default; past it the call
-            fails.
+            fails. The limit applies on Linux; macOS does not enforce it and Windows has none.
         experiments : bool or int, optional
             The count of several experiments with shared parameters and free starts, projected
             onto the parameters and starts of the first, which bounds the fiber of a model with
