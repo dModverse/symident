@@ -1,3 +1,96 @@
+# symident 0.19.0
+
+## Changed names and defaults
+
+* `detect(gauge="auto")` fixes one coordinate per scaling, `gauge=None` is the default and fixes none.
+* `Symmetries.unproven` is a property.
+* `Symmetry.type` and the `type` of a block are gone: `kind` gives the geometry (`"scaling"`,
+  `"translation"`, `"curved"`) of a direction and of a block, and `weights` is set for a scaling with
+  integer weights.
+* In `info`: `closed_form_bound` for `bound`, `seconds` for `elapsed`, `error_bound` for the
+  `probability` of `rank_status` and `projection`, `settings["engine"]` for `settings["sym_engine"]`.
+* In `info["discrete"]`: `certificate["level"]` for `certificate["complete"]`, with `"excess"` for
+  `"no"`; the report of the stage tower is `certificate["tower"]` only;
+  `relaxed["rest_exchange"]` for `relaxed["rest_chart"]`; the flag `"chart"` of a map is gone, since
+  `rest_exchange` names the coordinates of the maps.
+* Entries that are not part of the documented result are under `internal`, in `info` and in the
+  blocks of a reduction. `choices` of a block lists the sets of coordinates that can be pinned.
+* `symident.InputError` and `symident.MsolveMissingError` are exported.
+* `reduce()` returns a *reparametrization*, `discrete()` under `equilibrate` a *steady-state
+  parametrization*.
+* `reconst_control(homotopy_work=)` limits the work of the fits along parameter lines;
+  `exact_work_cap` is 1000000 by default.
+
+## Status of a result
+
+* `status` and `message` of a detection and of a reduction: 0 if every statement is exact or verified,
+  1 checked, 2 not decided by the method, 3 work limit reached, 4 global analysis not supported, -1 error. `detect()` issues
+  a warning for every status except 0.
+
+## Corrected results
+
+* `discrete()` could report a single value as `"exact"` for models with several: where a positive
+  state enters only through `log(x)`, where a coordinate not declared positive is scaled, and where
+  a coordinate enters several exponentials. Such counts are now correct or `"open"`.
+* An event on a species that `reduce_cq` eliminates changes the conserved total also where `trafo` or
+  `conditions` set the total.
+* A parameter in a logarithm or fractional power that also holds a state, as in `log(A + x^2)`, stays
+  a coordinate.
+* `detect(scalings_only=True)` leaves out scalings that terms such as `x^n` forbid.
+* `reduce()` does not fix coordinates at values where the invariants become dependent or have a pole.
+* The rank over truncated series counts known coefficients only, and results do not depend on
+  `cores` or on earlier detections in the same process.
+* `error_bound` includes the error of a rank verified by invariant fields. A rank that rests on one
+  of several resting states is `"verified"`, not `"proven"`.
+
+## Global analysis
+
+* `discrete()` takes models with switches and events at known times, exponentials of coordinates, and
+  `sin` and `cos` of time.
+* More counts reach `"verified"`: the stage tower runs on models with discrete symmetries and with
+  switches (premise `"generic_crossing_point"`), and observer forms count models that are linear in
+  the states.
+* The work caps are charged before each step, also in the exact search, the stage tower and the
+  observer forms; `limits` names the cap reached.
+* New caps bound the work of msolve in the whole analysis (`global_work`), the critical pairs and the
+  primes of one call (`msolve_pairs`, `msolve_primes`), the products of terms in the stage tower
+  (`tower_products`) and the solution of the resting balances (`rest_products`). A system that has
+  reached a cap is not computed again. The caps are described on the method page of the global
+  analysis.
+
+## Models
+
+* Decimals are read as the fractions they write: `1.4` is `7/5`.
+* Powers may have monomials or polynomials in the parameters as exponent, such as `x^(n*(1 - r))`.
+* Models with switches take `reduce_cq`, conserved totals and resting states without a closed form
+  under `equilibrate`.
+* `read_petab()` reads known and unknown inputs from the key `symident` of the YAML file.
+
+## Local analysis
+
+* More directions are proven exact: with free powers, roots in the initial values, conserved
+  quantities, states at zero, and sums of copies of a subnetwork.
+* Directions with few groups of coefficients are read off the kernel without a dense fit.
+* Resting states are solved for more models, by joint solves of rates and states and by one tear
+  variable per block; closed forms of balances affine in the states reach `"verified"`.
+* A reaction network without a nonnegative resting state gives an `InputError` that says so.
+* Cancellations, linear systems and zero tests over the parameters are bounded in size, so balances with
+  many saturation terms, rational starts in `trafo` and rests of higher degree end within the caps.
+* `info["limits"]` names every cap that left a direction open, `info["errors"]` holds only expected
+  failures, and a failed allocation raises a `MemoryError`.
+
+## Reduction
+
+* Blocks of monomials and sums of positive coordinates get a section on the whole domain; `excluded`
+  names the points where the directions vanish.
+* The rate constants of a model observed at rest only are reduced by balanced fluxes.
+* The invariants of a shift are new parameters `q_<k>`, as for the other directions.
+* `reduce(work_cap=)` bounds the section searches of the whole call. Equal searches of the alternative
+  reparametrizations are performed once. The certificates of a section count against the cap, and the
+  zero limits have a budget of the same size.
+* The separable stage integrates by partial fractions and gives rational invariants where they exist.
+* The zero limits of a scaling block are decided by the weights.
+
 # symident 0.18.4
 
 * The counts modulo a prime over the reduced Gröbner basis pass the coefficients to msolve reduced

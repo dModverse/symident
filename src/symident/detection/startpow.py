@@ -44,7 +44,7 @@ def start_powers(exprs, zero_states, cs):
 
 
 def substitute(e, x, alpha, N, Z=1):
-    """`e` with each x^(c0 + c*alpha) as x^c0 * (Z*N)^c."""
+    """`e` with each x^(c0 + c*alpha) replaced by x^c0 * (Z*N)^c."""
 
     def repl(pw):
         if pw.base != x:
@@ -60,7 +60,7 @@ def substitute(e, x, alpha, N, Z=1):
 def leading(f, ic, x, alpha):
     """(k, c): the order k of the first Taylor coefficient of the state x that is not zero, and that coefficient
     c, a rational function of the other symbols, in the model where every power of x with the exponent alpha is 0;
-    a ValueError where k passes the cap. `f` and `ic` map state names to expressions; the start of x is 0."""
+    a ValueError where k exceeds the cap. `f` and `ic` map state names to expressions; the start of x is 0."""
     from .discrete import Series
 
     N = spy.Dummy("N")
@@ -95,8 +95,8 @@ def leading(f, ic, x, alpha):
 
 
 def definite(e, positive):
-    """Whether e, a rational function, has one sign on the domain: numerator and denominator positive or negative
-    by the declared signs."""
+    """Whether the rational function e has constant sign on the domain: numerator and denominator are each positive or
+    negative by the declared signs."""
     num, den = spy.fraction(spy.cancel(spy.together(e)))
     return all(is_positive(spy.expand(t), positive) or is_positive(spy.expand(-t), positive) for t in (num, den))
 
@@ -104,7 +104,7 @@ def definite(e, positive):
 def normalize(parts, cs, states):
     """`parts` (sympy entries, as in rationalize) with each free power of a state that starts at 0 written through
     the normalized power N = (x/c_x)^alpha, a state of the part named in part["spow"]; a power that does not enter
-    as c_x^(-alpha) x^alpha with the leading coefficient c_x of x is left in place."""
+    as c_x^(-alpha) x^alpha with the leading coefficient c_x of x is left unchanged."""
     taken = {
         str(s)
         for part in parts
@@ -174,7 +174,7 @@ def _fresh(stem, taken):
 
 
 def _reads(polys, ns):
-    """The states that the polynomials `polys` read."""
+    """The states that occur in the polynomials `polys`."""
     return {j for P in polys for m in P for j in range(ns) if m[j]}
 
 
@@ -185,7 +185,8 @@ def lam(n, m, k, alpha, one):
 
 def valuations(F, G, ns, iN, known):
     """(v, vy): per state and per observable a lower bound on n - k*m over the terms of layer m >= 1, None where
-    no such term exists: N has 0, a state one more than the least it reads, an observable the least it reads."""
+    no such term exists. N has 0, a state the least bound among the states it depends on plus one, an observable the
+    least bound among the states it depends on."""
     rd = [_reads(F[i], ns) for i in range(ns)]
     v = [None] * ns
     v[iN] = 0
@@ -207,9 +208,9 @@ def valuations(F, G, ns, iN, known):
 
 
 def needs(F, G, ns, sp, orders, known):
-    """The highest index of each state that the outputs up to `orders` read: an observable reads the states at
-    the order of the observable, the equation of index n of a state reads the right-hand side at index n - 1, and
-    N reads the base at the same index."""
+    """The highest index of each state required for the outputs up to `orders`: an observable requires the states at
+    the order of the observable, the equation of index n of a state the right-hand side at index n - 1, and N the base
+    at the same index."""
     need = [0] * ns
     for (M, E), n in zip(G, orders):
         for j in _reads((M, E), ns):
@@ -230,11 +231,13 @@ def layered_flow(F, xs, params, order, o, z, skip, sp, alpha):
     """The series of the states of a part with a normalized power, xs[i][n] the layers of index n, from
     D(x) x' = N(x) with x' of index n and layer m lambda_{n+1,m} times the term of index n + 1, and N = S Q with
     n c Q_n = sum_j (alpha j + j - n) x_{k+j} Q_{n-j}; False at a pole."""
-    from .discrete import _Eps, _lead, _ser_poly
+    from .discrete import _conv, _Eps, _exact, _Jets, _lead, _ser_poly
 
     one, zero = o.c[0], z.c[0]
     L, k, iN, ib = len(o.c), sp["k"], sp["N"], sp["base"]
     dx = {i: [] for i in range(len(F)) if i not in skip and i != iN}
+    # exact arithmetic extends the series of N and D by one index per step, degree bounds recompute them
+    jets = _Jets([P for i in dx for P in F[i]], xs, params, o, z) if _exact(o) else None
     Q = [o]
     c = None
     for n in range(order + 1):
@@ -253,13 +256,17 @@ def layered_flow(F, xs, params, order, o, z, skip, sp, alpha):
             xs[iN][n] = z
         if n == order:
             break
-        for i in dx:
-            N, D = F[i]
-            nser = _ser_poly(N, xs, params, n, o, z)
-            dser = _ser_poly(D, xs, params, n, o, z)
+        if jets is not None:
+            jets.step(n)
+        for r, i in enumerate(dx):
+            if jets is not None:
+                nser, dser = jets.vals[2 * r], jets.vals[2 * r + 1]
+            else:
+                nser = _ser_poly(F[i][0], xs, params, n, o, z)
+                dser = _ser_poly(F[i][1], xs, params, n, o, z)
             if _lead(dser[0]) == 0:
                 return False
-            rest = sum((dser[l_] * dx[i][n - l_] for l_ in range(1, n + 1)), z)
+            rest = _conv(dser, dx[i], 1, n, n, z)
             d = (nser[n] - rest) / dser[0]
             dx[i].append(d)
             # a term of layer m has index at least k*m
@@ -295,10 +302,10 @@ def layered_equations(F, xs, params, need, o, z, skip, sp, alpha, Q, add_eq, add
 
 
 def proof(series, pi, positive):
-    """{"premises", "k", "row", ...}: the conditions under which every point of the fiber in the domain has the
-    exponent alpha of the point (docs/method/global.rst, "Rational form of the fiber"), checked exactly:
-    the leading coefficient c_x and the lowest coefficient of layer 1 of one observable have one sign on the
-    domain; else they are named as premises."""
+    """{"premises", "leading", "observable", "index", "coefficient"}: the conditions under which every point of the
+    fiber in the domain has the exponent alpha of the point (docs/method/global.rst, "Rational form of the fiber"),
+    checked exactly: the leading coefficient c_x and the lowest coefficient of layer 1 of one observable have constant
+    sign on the domain; otherwise they are listed as premises."""
     from .discrete import _Eps, _eval, _ser_poly
 
     part = series.parts[pi]

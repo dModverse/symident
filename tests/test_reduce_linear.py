@@ -44,9 +44,12 @@ def test_offset_pinned_with_invariants_and_loop():
     x = red(r)
     assert x.removed and not x.remaining
     b = x.to_dict()["blocks"][0]
-    assert b["stage"] == "linear flow" and b["pins"] == {"c": "0"}
+    assert b["stage"] == "linear flow" and b["pins"]["c"] == "0"
     assert b["injective"] and b["reach"] and not b["unproven"]
-    assert {k: v for k, v in x.trafo.items() if v != k} == {"c": "0"}
+    # each invariant is a new parameter of its own, and the pins and the trafo name the same one
+    held = {k: v for k, v in x.trafo.items() if v != k and k != "c"}
+    assert set(held) == {"E", "a", "x"} and set(held.values()) == set(b["new_parameters"]) == set(b["solved_domain"])
+    assert not set(b["new_parameters"]) & set(x.trafo) and {"c": "0", **held} == b["pins"]
     assert x.checks["pins"] and x.checks["invariants"] and x.checks["loop"]["ok"]
     # the invariants are constant along the flow
     g = r.to_dict()["symmetries"][0]["generator"]
@@ -62,7 +65,7 @@ def test_offset_choice_by_structure_not_name():
     for off, rev in (("c", "E"), ("Aoff", "zE"), ("zz", "a0")):
         r = si.detect(offset_model(off, rev), reconstruct=True, cores=1, positive=["a", "s"])
         b = red(r, check=False).to_dict()["blocks"][0]
-        assert b["pins"] == {off: "0"}, (off, b["pins"])
+        assert b["transversal"] == [off] and b["pins"][off] == "0", (off, b["pins"])
 
 
 def test_two_directions_one_block():
@@ -72,7 +75,7 @@ def test_two_directions_one_block():
     bs = [b for b in x.to_dict()["blocks"] if b["status"] == "reduced"]
     assert len(bs) == 1 and bs[0]["stage"] == "linear flow"
     b = bs[0]
-    assert len(b["pins"]) == 2 and b["injective"] and b["reach"]
+    assert len(b["transversal"]) == 2 and b["injective"] and b["reach"]
     ((q, inv),) = b["new_parameters"].items()
     p_, q_, r_, u_ = spy.symbols("p q r u")
     e = spy.sympify(inv)
@@ -87,7 +90,7 @@ def test_positive_coordinate_in_logarithm():
     x = red(obj, positive=["k", "s"])
     b = x.to_dict()["blocks"][0]
     assert b["stage"] == "linear flow" and b["injective"] and b["reach"]
-    assert b["pins"] in ({"E": "0"}, {"k": "1"})
+    assert {c: b["pins"][c] for c in b["transversal"]} in ({"E": "0"}, {"k": "1"})
 
 
 def test_not_a_linear_flow():
@@ -112,7 +115,7 @@ def test_not_a_linear_flow():
 
 
 def test_unknown_input_directions_named():
-    # a direction whose components depend on states and unknown inputs has no chart in the parameters
+    # a direction whose components depend on states and unknown inputs has no reparametrization in the parameters
     obj = mkobj(
         [{"k1": "k1*n*x2^n", "w1": "-(w1 + 1)*(x2^n + (w1 + 1)^n)"}],
         ["w1", "x1", "x2", "k1", "n"],
@@ -122,7 +125,7 @@ def test_unknown_input_directions_named():
     )
     x = red(obj)
     b = x.to_dict()["blocks"][0]
-    assert b["status"] == "unresolved" and b.get("absorbed_by_inputs")
+    assert b["status"] == "unresolved" and b["internal"]["absorbed_by_inputs"]
     assert "w1 absorbs" in b["reason"] and "k1 is non-identifiable" in b["reason"]
     assert "rational" not in b["reason"]
 

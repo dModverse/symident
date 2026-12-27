@@ -135,7 +135,7 @@ def test_a_verified_rank_includes_the_order_bound():
     r = si.detect(m, reconstruct=True)
     st, ob = r.info["rank_status"], r.info["order_bound"]
     assert st["status"] == "verified" and ob is not None and ob > 0
-    assert st["probability"] >= ob and r.info["bound"]["probability"] >= ob
+    assert st["error_bound"] >= ob and r.info["closed_form_bound"]["probability"] >= ob
     r = si.detect(_rotation("B"))
     assert r.info["order_bound"] is not None and r.info["order_bound"] < 1e-3
 
@@ -316,10 +316,10 @@ def test_a_skipped_verification_point_widens_the_bound(monkeypatch):
     monkeypatch.setattr(vf, "_in_nullspace_at", skip_first)
     with si.switches(NOFIELDS=True):
         r1 = si.detect(m, reconstruct=True)
-    b0, b1 = r0.info["bound"], r1.info["bound"]
+    b0, b1 = r0.info["closed_form_bound"], r1.info["closed_form_bound"]
     assert b0["draws"] == 2 and b1["draws"] == 3
     # three pairs among three draws, one among two
-    kernel = [r.info["bound"]["probability"] - r.info["order_bound"] for r in (r0, r1)]
+    kernel = [r.info["closed_form_bound"]["probability"] - r.info["order_bound"] for r in (r0, r1)]
     assert kernel[0] > 0 and kernel[1] == pytest.approx(3 * kernel[0], rel=1e-6)
 
 
@@ -362,3 +362,33 @@ def test_balances_without_a_resting_state_raise_with_an_error_bound():
     # a balance identically zero leaves a resting set of positive dimension: no simple point
     out = modular_decision([k3 - k4 * z, spy.Integer(0) * z], ["x", "z"], True, random.Random(1))
     assert out["exists"] == "open"
+
+
+def test_a_scaling_of_a_power_base_moves_the_power_with_it():
+    from symident.detection.observability.proof import _without_logs
+    from symident.sym.scaling import verify_scalings
+
+    rc = [{"E": "E1", "L": "L1", "base": "b", "exp": "n"}]
+    tape = {"model_lines": ["L1 = 0", "E1 = 0"], "ver_ic": ["E1 = E1"], "ver_rest": [], "obs_lines": ["y = c*E1"]}
+
+    def exact(w):
+        out = _without_logs(tape, w, rc)
+        return out is not None and verify_scalings([{k: str(v) for k, v in w.items()}], [out])[0]
+
+    assert exact({"b": "1", "L1": "1", "c": "-n"})
+    # E keeps the weight n w_b whatever weight the direction gives it
+    assert not exact({"b": "1", "L1": "1", "c": "0", "E1": "0"})
+    assert not exact({"b": "1", "L1": "1", "c": "-n", "n": "1"})
+    # a logarithm a time reads stays in the tape
+    out = _without_logs(dict(tape, ver_time="L1"), {"b": 1, "L1": 1}, rc)
+    assert out["model_lines"] == ["L1 = 0"]
+
+
+def test_an_output_undefined_on_the_zero_face_keeps_the_symbols():
+    import sympy as spy
+
+    from symident.detection.observability.proof import _on_face
+
+    k, x, z = spy.symbols("k x z")
+    assert _on_face(k * x / (x + z), {x: 0, z: 0}).free_symbols == {k, x, z}
+    assert _on_face(k * x + z, {x: 0}) == z

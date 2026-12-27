@@ -1,0 +1,61 @@
+import symident as si
+
+m = si.Model(
+    {
+        'C1': 'd*qT*O2 - k*P*C1 + r*C2',
+        'Cs': 'k*P*C1 - a*(150 - U)*Cs',
+        'O1': 'a*(150 - U)*Cs - e*(150 + U)*O1',
+        'O2': 'e*(150 + U)*O1 - d*qT*O2 + e1*O3 - k1*P*O2',
+        'O3': 'k1*P*O2 - e1*O3 - d1*O3',
+        'O4': 'k2*P*C2 - d2*O4',
+        'C2': 'd1*O3 + d2*O4 - k2*P*C2 - r*C2',
+        'Ki': '-(g1*O1*(U - VT*log((Nae + R1*Ke)/(Nai + R1*Ki)))*R1*(Ki - Ke*w)/((Nai - Nae*w) + R1*(Ki - Ke*w)) + g1*g2r*O2*(U - VT*log((Nae + R2*Ke)/(Nai + R2*Ki)))*R2*(Ki - Ke*w)/((Nai - Nae*w) + R2*(Ki - Ke*w)) + g1*g3r*O3*(U - VT*log((Nae + R3*Ke)/(Nai + R3*Ki)))*R3*(Ki - Ke*w)/((Nai - Nae*w) + R3*(Ki - Ke*w)) + g1*g4r*O4*(U - VT*log((Nae + R4*Ke)/(Nai + R4*Ki)))*R4*(Ki - Ke*w)/((Nai - Nae*w) + R4*(Ki - Ke*w)))*rho/96485 - (Ki - 110)/tauK',
+        'Nai': '-(g1*O1*(U - VT*log((Nae + R1*Ke)/(Nai + R1*Ki)))*(Nai - Nae*w)/((Nai - Nae*w) + R1*(Ki - Ke*w)) + g1*g2r*O2*(U - VT*log((Nae + R2*Ke)/(Nai + R2*Ki)))*(Nai - Nae*w)/((Nai - Nae*w) + R2*(Ki - Ke*w)) + g1*g3r*O3*(U - VT*log((Nae + R3*Ke)/(Nai + R3*Ki)))*(Nai - Nae*w)/((Nai - Nae*w) + R3*(Ki - Ke*w)) + g1*g4r*O4*(U - VT*log((Nae + R4*Ke)/(Nai + R4*Ki)))*(Nai - Nae*w)/((Nai - Nae*w) + R4*(Ki - Ke*w)))*rho/96485 - (Nai - 1)*133/(196*tauK)',
+    },
+    {
+        'y1': 'g1*O1*(U - VT*log((Nae + R1*Ke)/(Nai + R1*Ki))) + g1*g2r*O2*(U - VT*log((Nae + R2*Ke)/(Nai + R2*Ki))) + g1*g3r*O3*(U - VT*log((Nae + R3*Ke)/(Nai + R3*Ki))) + g1*g4r*O4*(U - VT*log((Nae + R4*Ke)/(Nai + R4*Ki)))',
+    },
+    known_inputs=['P'],
+    fixed=['U', 'VT', 'w', 'Nae', 'Ke', 'qT'],
+    positive=[
+        'k',
+        'a',
+        'e',
+        'd',
+        'k1',
+        'k2',
+        'e1',
+        'd1',
+        'd2',
+        'r',
+        'rho',
+        'tauK',
+        'g1',
+        'g2r',
+        'g3r',
+        'g4r',
+        'R1',
+        'R2',
+        'R3',
+        'R4',
+        'C1',
+        'Cs',
+        'O1',
+        'O2',
+        'O3',
+        'O4',
+        'C2',
+        'Ki',
+        'Nai',
+        'qT',
+        'P',
+        'VT',
+        'Nae',
+        'Ke',
+        'w',
+    ],
+)
+res = si.detect(m, reconstruct=True)
+print(res)
+if not res.identifiable:
+    print(res.reduce())

@@ -1,0 +1,63 @@
+import symident as si
+
+m = si.Model(
+    {
+        'm': 'phi*(am*exp((V0 - Vm)/kam)*(1 - m) - bm*exp(-(V0 - Vm)/kbm)*m)',
+        'h': 'phi*(ah*exp(-(V0 - Vh)/kah)*(1 - h) - bh*exp((V0 - Vh)/kbh)*h)',
+        'n0': 'phi*(an*exp((V0 - Vn)/kan)*(1 - n0) - bn*exp(-(V0 - Vn)/kbn)*n0)',
+        'V0': '((Iapp/area) - gNa*m^3*h*(V0 - ((2408/100)*log(Nao/Nai))) - gK*n0^4*(V0 - ((2408/100)*log(Ko/Ki))) - gL*(V0 - EL) + ((dia/Ri))*(V1 - V0))/C',
+        'n1': 'phi*(aD*exp((V1 - Vd)/kaD)*(1 - n1) - bD*exp(-(V1 - Vd)/kbD)*n1)',
+        'V1': '(-gKd1*n1^4*(V1 - ((2408/100)*log(Ko/Ki))) - gLd1*(V1 - EL) + ((dia/Ri))*(V0 - V1))/C',
+        'Iapp': '0',
+    },
+    {'y0': 'V0 + Vlj', 'y1': 'sd*V1 + od'},
+    events=[
+        {'var': 'Iapp', 'time': 1, 'value': 10, 'method': 'replace'},
+        {'var': 'Iapp', 'time': 6, 'value': 0, 'method': 'replace'},
+    ],
+    inputs=['Iapp'],
+    equilibrate=True,
+    positive=[
+        'C',
+        'gNa',
+        'gK',
+        'gL',
+        'gc',
+        'sd',
+        'am',
+        'bm',
+        'kam',
+        'kbm',
+        'ah',
+        'bh',
+        'kah',
+        'kbh',
+        'an',
+        'bn',
+        'kan',
+        'kbn',
+        'aD',
+        'kaD',
+        'bD',
+        'kbD',
+        'gKd1',
+        'gLd1',
+        'm',
+        'h',
+        'n0',
+        'n1',
+        'Iapp',
+        'phi',
+        'area',
+        'Nao',
+        'Nai',
+        'Ko',
+        'Ki',
+        'dia',
+        'Ri',
+    ],
+)
+res = si.detect(m, reconstruct=True)
+print(res)
+if not res.identifiable:
+    print(res.reduce())

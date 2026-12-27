@@ -4,14 +4,18 @@ import itertools
 
 import sympy as spy
 
-from .. import state
-from ..errors import SYMPY_FAILS, sympy_fail
+from .. import session, state
+from ..errors import SYMPY_FAILS, LimitError, sympy_fail
 from ..rexpr import sym_sort
+from ..sym.factor import cancel, factor
+from ..sym.invariants import Products, rational_det
 from .expr import red_locals, red_sympify
 from .sign import DOMAIN, positive_set, sgn
 
 # pin sets of a block of several directions whose minor is tried
 _PIN_SETS = 2000
+# term products of these minors together
+_PIN_WORK = 10**7
 
 
 def _model(e):
@@ -21,8 +25,8 @@ def _model(e):
 def linear_flow(preps, fixed=(), prefer=None):
     """A global section of directions that move every coordinate at a rate free of the moved coordinates.
 
-    A positive moved coordinate is taken in the logarithm, another one as is (docs, "Linear flows"). None
-    where a component depends on a moved coordinate or no pin set has a minor of one sign. `prefer` holds
+    A positive moved coordinate enters in logarithmic form, any other in linear form (docs, "Linear flows"). None
+    where a component depends on a moved coordinate or no pin set has a minor of one sign. `prefer` contains
     ``observation_only`` (coordinates pinned first) and ``states`` (initial values, pinned last).
     """
     prefer = prefer or {}
@@ -69,15 +73,18 @@ def linear_flow(preps, fixed=(), prefer=None):
     cand = [c for c in moved if any(col[c] != 0 for col in cols)]
     order = sorted(cand, key=lambda c: (c not in obs, c in states, is_log[c], size(c), c.encode()))
     skip = int(state.get("transversal_skip") or 0)
-    found, tried = [], 0
+    found, tried, meter = [], 0, Products(_PIN_WORK, "pin minors")
     for P in itertools.combinations(order, r):
         tried += 1
         if tried > _PIN_SETS:
             break
         M = spy.Matrix([[cols[k][c] for k in range(r)] for c in P])
         try:
-            det = spy.factor(spy.cancel(M.det(method="berkowitz")))
+            det = factor(rational_det(M, meter))
             ok = det != 0 and sgn(det) != 0
+        except LimitError as exc:
+            session.note("limits", f"linear flow of {', '.join(moved)}: {exc}")
+            break
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             ok = False
@@ -90,14 +97,19 @@ def linear_flow(preps, fixed=(), prefer=None):
     P, M, det = found[min(skip, len(found) - 1)]
     th = {c: spy.log(spy.Symbol(c, positive=True)) if is_log[c] else spy.Symbol(c) for c in moved}
     try:
-        Minv = M.inv(method="LU")
+        meter = Products(_PIN_WORK, "invariants of the linear flow")
         xP = spy.Matrix([th[c] for c in P])
         meaning, solved_domain = {}, {}
         for c in moved:
             if c in P:
                 continue
             row = spy.Matrix([[cols[k][c] for k in range(r)]])
-            a = (row * Minv).applyfunc(spy.cancel)
+            # a M = row by Cramer's rule
+            a = spy.zeros(1, r)
+            for k in range(r):
+                Mk = M.copy()
+                Mk[k, :] = row
+                a[0, k] = cancel(rational_det(Mk, meter) / det)
             inv = th[c] - (a * xP)[0, 0]
             if is_log[c]:
                 inv = spy.powsimp(spy.Symbol(c, positive=True) * spy.exp(spy.expand(-(a * xP)[0, 0])))
@@ -106,6 +118,9 @@ def linear_flow(preps, fixed=(), prefer=None):
             inv = inv.xreplace({s: spy.Symbol(str(s)) for s in inv.free_symbols})
             meaning[c] = _model(inv)
             solved_domain[c] = "positive" if is_log[c] else "real"
+    except LimitError as exc:
+        session.note("limits", f"linear flow of {', '.join(moved)}: {exc}")
+        return None
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
@@ -122,10 +137,7 @@ def linear_flow(preps, fixed=(), prefer=None):
         "every level set of the invariants is one orbit: the invariants and u fix the point of the orbit on "
         "the section, and every orbit meets it",
     ]
-    note = (
-        f"{pin_txt} meets every orbit once; the other moved coordinates become the invariants listed "
-        f"under the same names"
-    )
+    note = f"{pin_txt} meets every orbit once; the other moved coordinates become the invariants"
     return {
         "type": "curved",
         "support": moved,

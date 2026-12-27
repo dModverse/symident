@@ -1,17 +1,69 @@
-"""Form checks of the model arguments, before any analysis: an error names the argument."""
+"""The model arguments: conversion of every number to an exact number at the entry, and checks of the form before any
+analysis, with messages that name the argument."""
 
 import keyword
+import numbers
 import re
 from tokenize import TokenError
 
 import sympy as spy
 
-from ..errors import InputError
+from ..errors import SYMPY_FAILS, InputError
+from ..rexpr import exact_number, exact_numbers, exact_text
 from ..sym.parse import model_sympify
 from .conditions import Grid
 from .cq import check_conserved
 
 _METHODS = ("replace", "add", "multiply")
+
+
+# the arguments that hold expressions, by the names of Model and of symmetry_detection()
+_EXPRESSIONS = ("odes", "f", "observables", "g", "totals", "trafo", "regimes")
+
+
+def _texts(x):
+    """`x` with exact_text() applied to every value inside the dicts, lists and tuples of `x`."""
+    if isinstance(x, dict):
+        return {k: _texts(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return type(x)(_texts(v) for v in x)
+    return exact_text(x)
+
+
+def _cell(v):
+    """A condition entry: a number or numeric string as an exact number, an expression with exact literals."""
+    q = exact_number(v)
+    return exact_numbers(q) if isinstance(q, str) else q
+
+
+def exact_inputs(kw):
+    """A copy of the model arguments `kw` (attributes of a Model or arguments of symmetry_detection()) in which every
+    number is exact: decimal literals and floats in expressions as the fractions they denote, the stoichiometry and
+    the numeric condition entries as int or Fraction."""
+    out = dict(kw)
+    for k in _EXPRESSIONS:
+        if out.get(k) is not None:
+            out[k] = _texts(out[k])
+    if out.get("events"):
+        out["events"] = [
+            {k: (exact_text(v) if k in ("time", "value", "root") else v) for k, v in dict(e).items()}
+            for e in out["events"]
+        ]
+    net = out.get("reactions")
+    if net is not None:
+        net = dict(net)
+        for k in ("smatrix", "stoichiometry"):
+            if net.get(k) is not None:
+                net[k] = [[exact_number(c) for c in row] for row in net[k]]
+        net["rates"] = [exact_text(r) for r in net.get("rates") or []]
+        out["reactions"] = net
+    grid = Grid.from_any(out.get("conditions"))
+    if grid is not None:
+        out["conditions"] = {
+            "rows": list(grid.rows),
+            "cols": {c: [_cell(v) for v in vals] for c, vals in grid.cols.items()},
+        }
+    return out
 
 
 def _dicts(x):
@@ -26,12 +78,12 @@ _PLAIN = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?
 
 
 def _expression(text, where):
-    """InputError for a missing, empty or unparsable expression; numbers pass."""
+    """Raise an InputError for a missing, empty or unparsable expression; numbers are accepted."""
     if isinstance(text, str) and (text in _PASSED or (_PLAIN.fullmatch(text) and not keyword.iskeyword(text))):
         return
     if text is None or isinstance(text, bool):
         raise InputError(f"{where} has no expression")
-    if isinstance(text, (int, float)):
+    if isinstance(text, numbers.Real):
         return
     if not isinstance(text, str):
         raise InputError(f"{where} must be a string or a number, not {type(text).__name__}")
@@ -47,7 +99,7 @@ def _expression(text, where):
                 f"name a state, parameter or input, rename it"
             ) from exc
         raise InputError(f"{where} cannot be parsed: {text!r}") from exc
-    except Exception:  # an expression the engine handles or refuses by name later
+    except SYMPY_FAILS:  # an expression the engine handles or refuses by name later
         return
     if e.has(spy.zoo, spy.nan, spy.oo):
         raise InputError(f"{where} divides by zero or is no number: {text!r}")
@@ -55,7 +107,7 @@ def _expression(text, where):
 
 
 def _names(kw):
-    """InputError for a state, parameter or input named like a Python keyword."""
+    """Raise an InputError for a state, parameter or input named like a Python keyword."""
     names = list(dict(kw.get("f") or {}))
     for key in ("parameters", "fixed", "forcings", "unknown_inputs", "known_inputs"):
         names += [str(x) for x in kw.get(key) or []]
@@ -92,7 +144,7 @@ def _n_conditions(kw, grid):
 
 
 def check_arguments(kw):
-    """InputError for a malformed model argument of the detection `kw`."""
+    """Raise an InputError for a malformed model argument of the detection `kw`."""
     _PASSED.clear()
     try:
         _check_arguments(kw)

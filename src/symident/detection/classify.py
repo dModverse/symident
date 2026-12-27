@@ -23,7 +23,7 @@ def orbit_kind(d):
 
     from ..sym.parse import model_sympify
 
-    if d.get("type") == "scaling":
+    if d.get("type") == "scaling" or d.get("weights") is not None:
         return "scaling"
     gen = d.get("generator")
     if not gen:
@@ -60,7 +60,8 @@ def _is_int(s):
 
 
 def classify_direction(d):
-    """Scaling or general on the canonical poly-primitive generator; updates type, vector, degree."""
+    """Classify a direction as scaling or general on the canonical poly-primitive generator; updates type, vector and
+    degree."""
     if d.get("vector") is None:
         return d
     if d.get("type") == "scaling":
@@ -96,7 +97,7 @@ def relabel_directions(non_id):
 
 
 def report_physical(result, znames, aux_names, sc, nz, P, aux_field, flag_joint=False):
-    """Report on the physical coordinates when the kernel also ran over auxiliary ones."""
+    """Restrict the result to the physical coordinates if the kernel was also computed over auxiliary coordinates."""
     aux = set(aux_names)
     phys_coords = [z for z in znames if z not in aux]
     phys_set = set(phys_coords)
@@ -145,7 +146,8 @@ def report_physical(result, znames, aux_names, sc, nz, P, aux_field, flag_joint=
 
 
 def _completed(t, N, cols, P):
-    """The vector of the column span of N that agrees with `t` off the columns `cols`, or None."""
+    """The vector of the column span of N that agrees with `t` outside the columns `cols`; None if there is no such
+    vector."""
     if not N.shape[1]:
         return None
     known = [i for i in range(len(t)) if i not in set(cols)]
@@ -158,7 +160,7 @@ def _completed(t, N, cols, P):
 def peel_scalings(scal_res, znames, nz, zval, P, N, modulo=None, shifts=(), unknown=()):
     """Independent scalings of all conditions with tangent in the nullspace (modulo `modulo`), exact per entry; a
     coordinate in `shifts` is translated by the weight. The tangent entries of the coordinates `unknown`, whose values
-    at the kernel point are not known, are those of the kernel vector that has the other entries."""
+    at the kernel point are not known, are those of the kernel vector that agrees in the other entries."""
     scaling = []
     Bmat = np.zeros((nz, 0), dtype=np.int64)
     env = {z: int(v) for z, v in zip(znames, zval)}
@@ -242,7 +244,7 @@ def peel_scalings(scal_res, znames, nz, zval, P, N, modulo=None, shifts=(), unkn
 
 
 def joint_expand_scal(scal_res, state_base, Kc, held_param_of=None, pinned=()):
-    """A scaling expanded onto the per-condition state columns and held pivots."""
+    """Expand the scalings to the per-condition state columns and the held pivots."""
     held_param_of = held_param_of or {}
     pinned = set(pinned)
     state_base = set(state_base)

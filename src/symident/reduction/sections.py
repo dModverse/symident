@@ -8,12 +8,26 @@ import numpy as np
 import sympy as spy
 
 from .. import session
-from ..errors import SYMPY_FAILS, RouteError, sympy_fail
+from ..errors import SYMPY_FAILS, LimitError, RouteError, sympy_fail
 from ..rexpr import sym_sort
+from ..sym.factor import cancel, factor, factor_list, lcm, size
+from ..sym.invariants import SIMPLIFY_NODES, rational_det
 from .darboux import apply_x
 from .expr import free_syms, red_locals, red_sympify, tri_solve
 from .scaling import mono_string
-from .sign import DOMAIN, is_real, num_sign, positive_set, set_positive, sgn, sgn_real, work_up
+from .sign import (
+    DOMAIN,
+    charge,
+    is_real,
+    is_zero,
+    num_sign,
+    positive_set,
+    reduced,
+    set_positive,
+    sgn,
+    sgn_real,
+    work_up,
+)
 
 
 def mono_parts(m):
@@ -196,7 +210,8 @@ def section_monotone(pr, preps, xi_of, loc, pts):
 def split_products(invariants, support):
     """Balances u*v = 1 for an invariant A - B with A, B of one sign, u a positive coordinate of A and v one of B.
 
-    The orbits leave the domain where A or B vanishes, by the sign of the invariant; u*v tends to 0 at both exits."""
+    The orbits leave the domain where A or B vanishes, depending on the sign of the invariant; u*v tends to 0 at both
+    ends."""
     pos = positive_set()
     sup = [v for v in support if pos is None or v in set(pos)]
     out = []
@@ -218,7 +233,7 @@ def split_products(invariants, support):
 
 
 def section_jacobian(prs, preps, xi_of, loc):
-    """Whether the balance ratios `prs`, as many as the generators, have a Jacobian along them of one sign."""
+    """Whether the balance ratios `prs`, as many as the generators, have a Jacobian of one sign along the generators."""
     if len(prs) != len(preps) or not prs:
         return False
     rows = []
@@ -244,7 +259,7 @@ def _monomial_section(pairs, sym):
     """The positive points with m1 = m2 for each pair of Laurent monomials as theta0 * u^K, or None."""
     rows, cs, names = [], [], []
     for m1, m2 in pairs:
-        c, rest = spy.cancel(m1 / m2).as_coeff_Mul()
+        c, rest = cancel(m1 / m2).as_coeff_Mul()
         if not c.is_Rational or c <= 0:
             return None
         ex = {}
@@ -304,38 +319,28 @@ def _owned(extra=()):
     return sym, own
 
 
-def _vanishes(e):
-    if spy.cancel(e) == 0:
-        return True
-    # a radicand factored lets a square under the root leave it, by the signs of the symbols
-    rads = {
-        a: spy.Pow(spy.factor(a.base), a.exp) for a in e.atoms(spy.Pow) if a.exp.is_Rational and not a.exp.is_Integer
-    }
-    return (bool(rads) and spy.cancel(e.xreplace(rads)) == 0) or spy.simplify(e) == 0
-
-
 def _linear_section(pairs):
     """The points m1 = m2 per pair, each solved for a linear coordinate with a coefficient of fixed sign, or None."""
     param = {}
     for m1, m2 in pairs:
-        eq = spy.fraction(spy.cancel(spy.together((m1 - m2).xreplace(param))))[0]
+        eq = spy.fraction(reduced((m1 - m2).xreplace(param)))[0]
         if eq.is_zero:
             continue
         hit = None
         for v in sorted(eq.free_symbols, key=str):
             P = spy.Poly(eq, v)
             if P.degree() == 1 and _sign_fixed(P.coeff_monomial(v)) != 0:
-                hit = (v, spy.cancel(-P.coeff_monomial(1) / P.coeff_monomial(v)))
+                hit = (v, cancel(-P.coeff_monomial(1) / P.coeff_monomial(v)))
                 break
         if hit is None:
             return None
-        param = {k: spy.cancel(e.xreplace({hit[0]: hit[1]})) for k, e in param.items()}
+        param = {k: reduced(e.xreplace({hit[0]: hit[1]}), False) for k, e in param.items()}
         param[hit[0]] = hit[1]
     return param
 
 
 def section_injective(invariants, sol, tmp, pins, pairs=()):
-    """Whether the solution `sol` in the invariant symbols `tmp` gives back every point of the section."""
+    """Whether the solution `sol` in the invariant symbols `tmp` reproduces every point of the section."""
     sym, own = _owned()
     try:
         sub = {sym(str(k)): own(v) for k, v in pins}
@@ -352,7 +357,7 @@ def section_injective(invariants, sol, tmp, pins, pairs=()):
         for v, e in sol.items():
             if sym(v) in sub:
                 continue
-            if not _vanishes((own(e).xreplace(sub).xreplace(back) - sym(v)).xreplace(param)):
+            if not is_zero((own(e).xreplace(sub).xreplace(back) - sym(v)).xreplace(param)):
                 return False
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
@@ -367,27 +372,27 @@ def _sign_fixed(e):
 def _constraints(e):
     """The conditions num/den > 0 equivalent to e > 0, one per square root factor and one for the rest."""
     out, plain = [], []
-    for f in spy.Mul.make_args(spy.cancel(spy.together(e))):
+    for f in spy.Mul.make_args(reduced(e)):
         base, ex = f.as_base_exp()
         if ex == spy.Rational(1, 2) or ex == spy.Rational(-1, 2):
-            out.append(spy.fraction(spy.cancel(spy.together(base))))
+            out.append(spy.fraction(reduced(base)))
         else:
             plain.append(f)
-    out.append(spy.fraction(spy.cancel(spy.together(spy.Mul(*plain)))))
+    out.append(spy.fraction(reduced(spy.Mul(*plain))))
     return out
 
 
 def _concave(poly, g):
     """Whether the quadratic `poly` in the gauge `g` is concave: -Hessian positive definite."""
     H = spy.hessian(-poly.as_expr(), g)
-    return all(_sign_fixed(spy.cancel(H[:k, :k].det())) == 1 for k in range(1, len(g) + 1))
+    return all(_sign_fixed(cancel(H[:k, :k].det())) == 1 for k in range(1, len(g) + 1))
 
 
 def _signed_factors(polys):
     """The conditions p > 0 as (sign, factors), with every factor of known sign removed."""
     reps = []
     for p in polys:
-        lead, facs = spy.factor_list(p)
+        lead, facs = factor_list(p)
         reps.append([1 if lead > 0 else -1 if lead < 0 else 0, list(facs), False])
     changed = True
     while changed:
@@ -401,7 +406,7 @@ def _signed_factors(polys):
                 if sf == 0:
                     for j, o in enumerate(reps):
                         if j != i and len(o[1]) == 1 and o[1][0][1] % 2 == 1:
-                            r = spy.cancel(f / o[1][0][0])
+                            r = cancel(f / o[1][0][0])
                             if r.is_number and r != 0:
                                 sf = o[0] * (1 if r > 0 else -1)
                                 o[2] = True
@@ -437,13 +442,13 @@ def _connected(polys, g):
     facts = [(fs[0][0], sg) for sg, fs in reps if len(fs) == 1 and fs[0][1] % 2 == 1]
 
     def sign_free_of(a, x):
-        lead, facs = spy.factor_list(a)
+        lead, facs = factor_list(a)
         s = 1 if lead > 0 else -1 if lead < 0 else 0
         for f, m in facs:
             sf = _sign_fixed(f)
             if sf == 0:
                 for k, sk in facts:
-                    r = spy.cancel(f / k)
+                    r = cancel(f / k)
                     if spy.Symbol(str(x)) not in k.free_symbols and r.is_number and r != 0:
                         sf = sk * (1 if r > 0 else -1)
                         break
@@ -463,7 +468,7 @@ def _connected(polys, g):
             if sa == 0:
                 ok = False
                 break
-            (lower if sa > 0 else upper).append(spy.cancel(-b / a))
+            (lower if sa > 0 else upper).append(cancel(-b / a))
         if not ok:
             continue
         if not is_real(str(x)):
@@ -474,12 +479,18 @@ def _connected(polys, g):
         return False
     # one elimination suffices: the fibers are intervals, so the set is connected iff the projection of the set is
     x, lower, upper, keep = best
-    proj = keep + [spy.Mul(*spy.fraction(spy.cancel(spy.together(u - lo)))) for lo in lower for u in upper]
+    proj = keep + [spy.Mul(*spy.fraction(reduced(u - lo))) for lo in lower for u in upper]
     return _connected(proj, [y for y in g if y != x])
 
 
+def _simplified(e):
+    """spy.simplify(cancel(e)) for an expression below SIMPLIFY_NODES, else `e` as one quotient."""
+    e = reduced(e, False)
+    return e if size(e, cap=SIMPLIFY_NODES) > SIMPLIFY_NODES or charge(size(e)) else spy.simplify(e)
+
+
 def _rational_gauges(sol, gauge):
-    """`sol` and the gauge after g = c*u^2 or g = u^2/c, for each choice that leaves no root in the gauge."""
+    """`sol` and the gauge after g = c*u^2 or g = u^2/c, for each choice that eliminates every root in the gauge."""
     real = set(DOMAIN["real_carriers"])
     sym, own = _owned(
         [
@@ -506,13 +517,13 @@ def _rational_gauges(sol, gauge):
             u = spy.Symbol(f"si_root_{v}", positive=True)
             n0 = len(nxt)
             for w in roots:
-                c = spy.cancel(w.base / x)
+                c = cancel(w.base / x)
                 if c.has(x):
-                    c = spy.cancel(w.base * x)
+                    c = cancel(w.base * x)
                 if c.has(*[sym(y) for y in gauge]) or _sign_fixed(c) != 1:
                     continue
                 for to in (c * u**2, u**2 / c):
-                    new = {k: spy.simplify(spy.cancel(e.subs(x, to))) for k, e in cur.items()}
+                    new = {k: _simplified(e.subs(x, to)) for k, e in cur.items()}
                     if any(
                         w2.has(u)
                         for e in new.values()
@@ -534,9 +545,7 @@ def _rational_gauges(sol, gauge):
             if w.exp.is_Rational and w.exp.q == 2 and w.base.is_Symbol and w.base.is_positive
         }
         cur = {
-            k: spy.factor(
-                spy.cancel(spy.together(e.xreplace({t: spy.Symbol(f"si_sq_{t}", positive=True) ** 2 for t in sq})))
-            )
+            k: factor(reduced(e.xreplace({t: spy.Symbol(f"si_sq_{t}", positive=True) ** 2 for t in sq})))
             for k, e in cur.items()
         }
         done.append(({k: e.xreplace({y: spy.Symbol(str(y)) for y in e.free_symbols}) for k, e in cur.items()}, names))
@@ -565,7 +574,7 @@ def _convex_set(carriers, sol, gauge):
 
 
 def _max_variations(opts):
-    """The most sign changes of a sequence whose entries take a sign from the sets `opts`."""
+    """The maximum number of sign changes of a sequence whose entries have a sign from the sets `opts`."""
     best = {}
     for o in opts:
         best = {sg: max([0] if not best else [v + (sg != last) for last, v in best.items()]) for sg in o}
@@ -591,7 +600,10 @@ def _interval(poly, positive):
 def _gauge_minor(gens, gauge, sub, loc):
     """The sign of the minor of the generators on `gauge`, with denominators cleared if needed."""
     X = [[red_sympify(str(g.get(v, "0")).replace("^", "**"), loc).subs(sub) for v in gauge] for g in gens]
-    s = sgn(spy.cancel(spy.Matrix(X).det()))
+    try:
+        s = sgn(rational_det(spy.Matrix(X)))
+    except LimitError:
+        return 0
     if s != 0:
         return s
     # D*X has the invariants and orbits of X off the pole set D = 0 and is defined across it
@@ -599,13 +611,16 @@ def _gauge_minor(gens, gauge, sub, loc):
     for row in X:
         L = spy.Integer(1)
         for e in row:
-            L = spy.lcm(L, spy.fraction(spy.cancel(spy.together(e)))[1])
-        clear.append([spy.cancel(e * L) for e in row])
-    return sgn(spy.cancel(spy.Matrix(clear).det()))
+            L = lcm(L, spy.fraction(reduced(e))[1])
+        clear.append([cancel(e * L) for e in row])
+    try:
+        return sgn(rational_det(spy.Matrix(clear)))
+    except LimitError:
+        return 0
 
 
 def orbits_reach(invariants, branches, carriers, gauge, tmp, gens, pins):
-    """The carrier branch over which every level set of the invariants is one orbit, or None."""
+    """The carrier branch for which every level set of the invariants is one orbit, or None."""
     if len(gens) != len(gauge) or not gauge or any(g is None for g in gens):
         return None
     loc = red_locals([str(x) for g in gens for x in g.values()] + [str(v) for _, v in pins])
@@ -633,6 +648,8 @@ def orbits_reach(invariants, branches, carriers, gauge, tmp, gens, pins):
 
 def face_reach(b, pins, Z, gens, limit_only=False):
     """The carriers over the face gauge `Z` at Z = 0 when every level set is one orbit, or None."""
+    from .solve import _bezout, _carrier_branches
+
     supp = b["support"]
     U = [v for v in supp if v not in Z]
     loc = red_locals(list(b["invariants"]) + supp + [str(v) for v in pins.values()])
@@ -640,10 +657,10 @@ def face_reach(b, pins, Z, gens, limit_only=False):
     try:
         sub = [(spy.Symbol(k), red_sympify(str(v).replace("^", "**"), loc)) for k, v in pins.items()]
         Ies = [red_sympify(iv.replace("^", "**"), loc).subs(sub) for iv in b["invariants"]]
-        branches = [
-            {str(k): v for k, v in d.items()}
-            for d in spy.solve([e - spy.Symbol(t) for e, t in zip(Ies, tmp)], [spy.Symbol(u) for u in U], dict=True)
-        ]
+        eqs = [e - spy.Symbol(t) for e, t in zip(Ies, tmp)]
+        branches = _carrier_branches(eqs, U, _bezout(eqs, U))
+        if not branches:
+            return None
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
@@ -663,11 +680,11 @@ def face_reach(b, pins, Z, gens, limit_only=False):
             sol = orbits_reach(Ies, branches, U, Z, tmp, gens, list(pins.items()))
         if sol is None:
             return None
-        at0 = {c: spy.cancel(e.subs([(spy.Symbol(z), 0) for z in Z])) for c, e in sol.items()}
+        at0 = {c: reduced(e.subs([(spy.Symbol(z), 0) for z in Z]), False) for c, e in sol.items()}
         # the face point of the orbit through theta, at q = I(theta), on the whole domain
         back = [(spy.Symbol(t), e) for t, e in zip(tmp, Ies)]
         for c, e in at0.items():
-            th = spy.cancel(spy.together(e.subs(back)))
+            th = reduced(e.subs(back))
             if _bad(e) or _bad(th) or (sgn(th) != 1 if not is_real(c) else sgn(spy.fraction(th)[1]) == 0):
                 return None
         return at0
@@ -679,13 +696,14 @@ def face_reach(b, pins, Z, gens, limit_only=False):
 
 
 def face_regular(Z, exprs, rhs, equilibrate, coords, support=None, rest=None, inputs=()):
-    """Why the model is not continuous up to the face Z = 0 (None when it is), and the level of that claim."""
+    """The reason why the model is not continuous up to the face Z = 0 (None when it is), and the level of that
+    claim."""
     loc = red_locals([str(x) for x in exprs] + list(rhs or {}) + [str(x) for x in (rhs or {}).values()])
     sub = [(spy.Symbol(z), spy.Integer(0)) for z in Z]
     states = set(rhs or {})
     for d in model_denominators(exprs):
         try:
-            d0 = spy.cancel(d.subs(sub))
+            d0 = cancel(d.subs(sub))
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return "a model denominator does not simplify at the face", None
@@ -711,7 +729,7 @@ def face_regular(Z, exprs, rhs, equilibrate, coords, support=None, rest=None, in
     try:
         F = [red_sympify(rhs[x].replace("^", "**"), loc) for x in xs]
         J = spy.Matrix(F).jacobian([spy.Symbol(x) for x in xs])
-        if all(not e.has(*[spy.Symbol(x) for x in xs]) for e in J) and sgn(spy.cancel(J.subs(sub).det())) != 0:
+        if all(not e.has(*[spy.Symbol(x) for x in xs]) for e in J) and sgn(cancel(J.subs(sub).det())) != 0:
             return None, "exact"
         if rest_checked(rhs, Z, inputs):
             return None, "checked"
@@ -721,7 +739,7 @@ def face_regular(Z, exprs, rhs, equilibrate, coords, support=None, rest=None, in
 
 
 def face_state_limit(b, pins, Z, gens, states, degrees):
-    """Whether the states the lifted fields `gens` move have a positive limit at the face."""
+    """Whether the states changed by the lifted fields `gens` have a positive limit at the face."""
     from ..sym.invariants import verify_invariants
     from .blocks import solve_block
     from .expr import gen_prep
@@ -778,12 +796,12 @@ def rest_checked(rhs, Z, inputs, points=3):
 
 
 def _graph(invariants, sol, tmp, pins):
-    """Whether the invariants take the values `tmp` at the solved carriers, for every gauge value."""
+    """Whether the invariants attain the values `tmp` at the solved carriers, for every gauge value."""
     sym, own = _owned([t for t in tmp if t not in set(DOMAIN["real_carriers"])])
     try:
         sub = {sym(str(k)): own(v) for k, v in pins}
         at = {sym(c): own(e).xreplace(sub) for c, e in sol.items()}
-        return all(_vanishes(own(e).xreplace(sub).xreplace(at) - sym(t)) for e, t in zip(invariants, tmp))
+        return all(is_zero(own(e).xreplace(sub).xreplace(at) - sym(t)) for e, t in zip(invariants, tmp))
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return False
@@ -813,12 +831,30 @@ def model_denominators(exprs):
     return out
 
 
+def solves(eqs, sub):
+    """Whether the quotients `eqs` vanish with nonzero denominators at the substitution `sub`, None where undecided."""
+    out = True
+    for e in eqs:
+        for part, want in zip(spy.fraction(e), (True, False)):
+            try:
+                got = is_zero(part.subs(sub))
+            except SYMPY_FAILS as exc:
+                sympy_fail(exc)
+                got = False
+            if got is None:
+                out = None
+            elif got is not want:
+                return False
+    return out
+
+
 def _bad(e):
     return e is None or e.has(spy.zoo, spy.nan, spy.oo)
 
 
 def face_section(b, pins, dens=()):
-    """Face section: pin some coordinates to 0, certified to meet every orbit once, within the search budget."""
+    """Face section: some coordinates are pinned to 0, certified to intersect every orbit exactly once, within the
+    search budget."""
     out = {"solved": False}
     if not b.get("invariants") or any(re.search(r"exp\(|log\(", s) for s in b["invariants"]):
         return out
@@ -856,7 +892,7 @@ def face_section(b, pins, dens=()):
     def zero_ok(sub):
         for Ie in Ies:
             try:
-                e = spy.cancel(Ie.subs(sub))
+                e = cancel(Ie.subs(sub))
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 return False
@@ -912,21 +948,13 @@ def face_section(b, pins, dens=()):
         for br in brs:
             if len(br) < len(U):
                 continue
-            vals = [spy.cancel(br[f"{v}_si_f"]) for v in U]
+            vals = [reduced(br[f"{v}_si_f"], False) for v in U]
             if any(_bad(e) or any(x.endswith("_si_f") for x in free_syms(e)) for e in vals):
                 continue
             back = [(spy.Symbol(f"{v}_si_f"), vals[i]) for i, v in enumerate(U)]
-            ok_eq = True
-            for e in eqs:
-                try:
-                    fr = spy.fraction(spy.together(e.subs(back)))
-                    if not (spy.cancel(fr[0]).is_zero and not spy.cancel(fr[1]).is_zero):
-                        ok_eq = False
-                        break
-                except SYMPY_FAILS as exc:
-                    sympy_fail(exc)
-                    ok_eq = False
-                    break
+            ok_eq = solves(eqs, back)
+            # a branch that is not decided may be a further point of the orbit on the face
+            n_open += ok_eq is None
             if not ok_eq:
                 continue
             sg_all = [sgn(e) for e in vals]
@@ -947,7 +975,7 @@ def face_section(b, pins, dens=()):
                     hit = None
                     for k, Ie in enumerate(Ies):
                         try:
-                            q = sgn(spy.cancel(e / Ie))
+                            q = sgn(reduced(e / Ie, False))
                         except SYMPY_FAILS as exc:
                             sympy_fail(exc)
                             q = 0
@@ -963,12 +991,12 @@ def face_section(b, pins, dens=()):
         id_face = True
         for i, v in enumerate(U):
             try:
-                e = spy.cancel(good[i].subs(sub_z) - spy.Symbol(v))
+                e = is_zero(good[i].subs(sub_z) - spy.Symbol(v))
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 id_face = False
                 break
-            if not e.is_zero:
+            if e is not True:
                 id_face = False
                 break
         if not id_face:
@@ -984,7 +1012,7 @@ def face_section(b, pins, dens=()):
             solved_domain={},
             inv_names=[],
             shifted=[],
-            meaning={v: str(spy.factor(e)).replace("**", "^") for v, e in zip(U, good)},
+            meaning={v: str(factor(e)).replace("**", "^") for v, e in zip(U, good)},
         )
         return res
     for a in conditional:
@@ -1000,8 +1028,8 @@ def face_section(b, pins, dens=()):
 
 
 def face_carriers(sol, coords, inv_start):
-    """`sol` with each coordinate the face moves pinned to a fresh carrier q_<k> holding the value of the coordinate
-    there."""
+    """`sol` with each coordinate changed by the face pinned to a fresh carrier q_<k> that represents the value of
+    the coordinate there."""
     m = sol["meaning"]
     moved = [u for u, v in m.items() if re.sub(r"\s", "", v) != u and u in set(coords)]
     m = {u: m[u] for u in moved}
@@ -1036,7 +1064,7 @@ def prep_degree(comps):
 
 
 def translation_compress(preps):
-    """A moved coordinate entering together with unmoved ones only through their sum."""
+    """A moved coordinate that occurs together with unmoved ones only through their sum."""
     supp = list(dict.fromkeys(c for pr in preps for c in pr["support"]))
     vars_ = list(dict.fromkeys(v for pr in preps for v in pr["vars"]))
     unmoved = [v for v in vars_ if v not in set(supp)]
@@ -1094,7 +1122,7 @@ def translation_compress(preps):
         for iv in invs:
             l2 = red_locals([iv] + extra_names)
             e = spy.sympify(iv.replace("^", "**"), locals=l2).subs(bwd)
-            out.append(str(spy.factor(spy.together(e))).replace("**", "^"))
+            out.append(str(factor(spy.together(e))).replace("**", "^"))
         return out
 
     key_back = {u: v for v, u in U.items()}
@@ -1124,7 +1152,7 @@ def translation_compress(preps):
 
 
 def unmoved_compress(preps):
-    """Unmoved coordinates entering only through a few monomials, searched as single symbols."""
+    """Unmoved coordinates that occur only through a few monomials, treated as single symbols in the search."""
     supp = list(dict.fromkeys(c for pr in preps for c in pr["support"]))
     vars_ = list(dict.fromkeys(v for pr in preps for v in pr["vars"]))
     unmoved = sym_sort([v for v in vars_ if v not in set(supp)])
@@ -1139,12 +1167,7 @@ def unmoved_compress(preps):
             P = spy.Poly(red_sympify(str(x).replace("^", "**"), loc), *usyms)
             tp.append([{"e": [int(a) for a in t[0]], "c": t[1]} for t in P.terms()])
         terms.append(tp)
-    all_e = []
-    for tp in terms:
-        for tl in tp:
-            for t in tl:
-                if t["e"] not in all_e:
-                    all_e.append(t["e"])
+    all_e = list(dict.fromkeys(tuple(t["e"]) for tp in terms for tl in tp for t in tl))
     E = np.array([e for e in all_e if sum(e) > 0], dtype=np.int64)
     if E.size == 0:
         return None
@@ -1155,11 +1178,7 @@ def unmoved_compress(preps):
             g = math.gcd(g, abs(int(x)))
         return g
 
-    prim = []
-    for row in E:
-        p_ = list(row // gcdv(row))
-        if p_ not in prim:
-            prim.append(p_)
+    prim = [list(p_) for p_ in dict.fromkeys(tuple(int(x) for x in row // gcdv(row)) for row in E)]
     prim = sorted(prim, key=sum)
     B = []
 
@@ -1175,9 +1194,12 @@ def unmoved_compress(preps):
             return None
         return [int(x) for x in sol]
 
+    # more than three generators rejects the compression, so the search stops at the fourth
     for p_ in prim:
         if coef_of(p_, B) is None:
             B.append(p_)
+            if len(B) > 3:
+                return None
     if len(B) > 3 or len(B) >= int(np.sum(E.sum(axis=0) > 0)):
         return None
     if any(coef_of(E[i], B) is None for i in range(E.shape[0])):
@@ -1220,7 +1242,7 @@ def unmoved_compress(preps):
         for iv in invs:
             l2 = red_locals([iv] + W + unmoved)
             e = spy.sympify(iv.replace("^", "**"), locals=l2).subs(bwd)
-            out.append(str(spy.factor(spy.together(e))).replace("**", "^"))
+            out.append(str(factor(spy.together(e))).replace("**", "^"))
         return out
 
     def back_prep(pr):

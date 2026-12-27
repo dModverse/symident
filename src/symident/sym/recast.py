@@ -5,14 +5,16 @@ import math
 import sympy as spy
 
 from .. import session
+from ..errors import RouteError
 from .charts import _exp_atom, _has_exp
+from .factor import factor, factor_list
 from .linalg import _rank_mod
 from .modp import _modp_rational
-from .parse import _as_list, _is_rational_expr, _make_local_parse
+from .parse import _as_list, _is_rational_expr, _make_local_parse, expand_small
 
 
 class SeriesExp(spy.Function):
-    """exp(w) of a w that vanishes at the state of zero gaps, a series the kernel sums."""
+    """exp(w) for a w that vanishes at the state of zero gaps, evaluated by the kernel as a series."""
 
     nargs = 1
 
@@ -26,7 +28,7 @@ class SeriesExp(spy.Function):
 
 
 class SeriesLog1p(spy.Function):
-    """log(1 + w) of a w that vanishes at the state of zero gaps, a series the kernel sums."""
+    """log(1 + w) for a w that vanishes at the state of zero gaps, evaluated by the kernel as a series."""
 
     nargs = 1
 
@@ -40,7 +42,7 @@ class SeriesLog1p(spy.Function):
 
 
 class SeriesSin(spy.Function):
-    """sin(w) of a w that vanishes at the state of zero gaps, a series the kernel sums."""
+    """sin(w) for a w that vanishes at the state of zero gaps, evaluated by the kernel as a series."""
 
     nargs = 1
 
@@ -54,7 +56,7 @@ class SeriesSin(spy.Function):
 
 
 class SeriesCos(spy.Function):
-    """cos(w) of a w that vanishes at the state of zero gaps, a series the kernel sums."""
+    """cos(w) for a w that vanishes at the state of zero gaps, evaluated by the kernel as a series."""
 
     nargs = 1
 
@@ -65,9 +67,6 @@ class SeriesCos(spy.Function):
 
     def fdiff(self, argindex=1):
         return -SeriesSin(self.args[0])
-
-
-_SERIES = (SeriesExp, SeriesLog1p, SeriesSin, SeriesCos)
 
 
 def _chains(K, chain_of):
@@ -87,22 +86,23 @@ _PRE = "_sx_"
 
 
 def pre_state(name):
-    """The symbol of state `name` just before an event in a marked event value."""
+    """The symbol that denotes state `name` immediately before an event in a marked event value."""
     return spy.Symbol(_PRE + str(name))
 
 
 def pre_state_name(sym):
-    """The state a pre_state() symbol stands for, else None."""
+    """The state that a pre_state() symbol denotes, else None."""
     nm = str(sym)
     return nm[len(_PRE) :] if nm.startswith(_PRE) else None
 
 
 def _series_events(S, ic, ev, chain_of, ln):
-    """`ev` with the states before an event as pre_state() symbols, so that plain names in a value are initial
-    values as in `ic`, and every exp, log, non-integer power, sin, cos and tan of them as the value of the term at zero
-    gaps times or plus a series in the _SERIES functions; or {'why': ...}. The value at zero gaps composes the events
-    from the start of the chain; `ln(r)` is the logarithm of a positive number r. Values marked before stay, and
-    an event flagged `t0` takes the value at zero gaps. `plain` keeps the value as given, for the symbolic checks."""
+    """`ev` with the states before an event as pre_state() symbols, so that plain names in a value are initial values
+    as in `ic`, and every exp, log, non-integer power, sin, cos and tan of them as the value of the term at zero gaps
+    multiplied by or added to a series in the _SERIES functions; or {'why': ...}. The value at zero gaps composes the
+    events from the start of the chain; `ln(r)` is the logarithm of a positive number r. Values already marked are
+    unchanged, and an event flagged `t0` is assigned the value at zero gaps. `plain` stores the original value for the
+    symbolic checks."""
     states = set(S)
     sym_of = {str(x): x for x in S}
     out = [list(evs) for evs in ev]
@@ -179,12 +179,12 @@ def _series_events(S, ic, ev, chain_of, ln):
     return out
 
 
-class _NotExpandableError(Exception):
-    """An event value term that _series_events() cannot write as a series."""
+class _NotExpandableError(RouteError):
+    """An event value term without a series representation in _series_events()."""
 
 
 def _state_events(ev, states, atoms):
-    """The first event value with an atom of `atoms(value)` that reads `states`, else None."""
+    """The first event with an atom of `atoms(value)` that depends on `states`, and this atom, else None."""
     for evs in ev:
         for e in evs:
             for a in atoms(spy.sympify(e["value"])):
@@ -194,7 +194,7 @@ def _state_events(ev, states, atoms):
 
 
 def _canon_exp_base(b):
-    """(r, k) with b = r^k, r = E or a positive rational that is no perfect power, else None."""
+    """(r, k) with b = r^k, r = E or a positive rational that is not a perfect power, else None."""
     if b == spy.E:
         return spy.E, 1
     b = spy.nsimplify(b, rational=True)
@@ -273,6 +273,20 @@ def _terms_independent(atoms):
     return spy.Matrix(rows).rank() == m + nb
 
 
+# the largest integer power of a shared exponential leaf of log leaves; an atom past it gets a separate leaf
+_MAX_POWER = 1 << 12
+
+
+def _beyond_power(terms, den, key):
+    """Whether a term q*t of `terms` yields a power above _MAX_POWER of the leaf with denominator den[key(t)]."""
+    return any(key(t) in den and abs(q * den[key(t)]) > _MAX_POWER for t, q in terms.items())
+
+
+def _symbol_logs(u, states):
+    """Whether `u` contains the logarithm of an expression in symbols other than `states`."""
+    return any(not (L.args[0].is_number or L.args[0].free_symbols & states) for L in spy.sympify(u).atoms(spy.log))
+
+
 class _ExpCtx:
     """Fresh symbols and constant leaves of one rewrite: e^(1/L0) as `ec`, log(p) as one leaf per prime."""
 
@@ -280,9 +294,11 @@ class _ExpCtx:
         self.taken = set(taken)
         self.ec = self.fresh("_e_", positive=True)
         self.ln_sym = {}
+        # leaves V = log(p) of exponents, shared by the dynamics and the leaf level
+        self.logs, self.log_of = [], {}
 
     def fresh(self, stem, **kw):
-        """A new symbol from `stem`, with underscores appended until unused, marked as taken."""
+        """A new symbol from `stem`, with underscores appended until the name is unused; the name is then reserved."""
         nm = stem
         while nm in self.taken:
             nm += "_"
@@ -290,7 +306,7 @@ class _ExpCtx:
         return spy.Symbol(nm, **kw)
 
     def ln_of(self, r):
-        """log(r) through one leaf per prime."""
+        """log(r) as a combination of one leaf per prime."""
         out = spy.Integer(0)
         for pr, e in _log_basis(r).items():
             if pr == 1:
@@ -307,7 +323,7 @@ class _ExpCtx:
         return spy.exp(e) if r == spy.E else r**e
 
     def const(self, r, c0):
-        """r^c0, None when it is irrational and not a power of e."""
+        """r^c0, None if it is irrational and not a power of e."""
         if c0 == 0:
             return spy.Integer(1)
         if r == spy.E:
@@ -372,7 +388,7 @@ def _exp_leaf_canon(exprs, ctx, held=None):
     """{'exprs', 'atoms', 'logs'} over leaves W = r^(tau/L) and V = log(p), or {'why': ...}."""
     exprs = [ctx.numbers(e) for e in exprs]
     held = held if held is not None else [set()] * len(exprs)
-    atoms, logs, log_of = [], [], {}
+    atoms, logs, log_of = [], ctx.logs, ctx.log_of
     for e, hs in zip(exprs, held):
         if any((be := _exp_atom(a)) is not None and be[1].free_symbols & hs for a in e.atoms(spy.exp, spy.Pow)):
             return {"why": "an event value with the exponential of a state is not supported"}
@@ -416,12 +432,28 @@ def _exp_leaf_canon(exprs, ctx, held=None):
         for pc, _ in pieces.values():
             for key, q in pc.items():
                 den[key] = spy.ilcm(den.get(key, 1), spy.Rational(q).q)
+        vs = {lf["V"] for lf in logs}
+        whole = {
+            at
+            for at, (pc, _) in pieces.items()
+            if _beyond_power(pc, den, lambda k: k) and any(k[1].free_symbols & vs for k in pc)
+        }
+        den = {}
+        for at, (pc, _) in pieces.items():
+            for key, q in pc.items():
+                if at not in whole:
+                    den[key] = spy.ilcm(den.get(key, 1), spy.Rational(q).q)
         key_w = {}
         for (r, t), L in sorted(den.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
             W = ctx.fresh("_ew%d_" % (len(atoms) + 1), positive=True)
             key_w[(r, t)] = W
             atoms.append({"W": W, "r": r, "tau": t, "L": L})
         repl = {}
+        for at in sorted(whole, key=str):
+            r, c0, terms = found.pop(at)
+            W = ctx.fresh("_ew%d_" % (len(atoms) + 1), positive=True)
+            atoms.append({"W": W, "r": r, "tau": c0 + sum((q * t for t, q in terms.items()), spy.Integer(0)), "L": 1})
+            repl[at] = W
         for at, (r, c0, _terms) in found.items():
             v = ctx.const(r, c0)
             pc, cst = pieces[at]
@@ -454,13 +486,14 @@ def _exp_leaf_canon(exprs, ctx, held=None):
 
 
 def _exponent_logs(vals, ctx, held, leaves, leaf_of):
-    """The values with each exponent logarithm over leaves V = log(p) per irreducible factor p, added to `leaves`."""
+    """The values with each logarithm in an exponent expressed in leaves V = log(p), one per irreducible factor p,
+    which are added to `leaves`."""
 
     def as_logs(u):
         num, den = spy.fraction(spy.together(u))
         out = spy.Integer(0)
         for part, sgn in ((num, 1), (den, -1)):
-            c, facs = spy.factor_list(part)
+            c, facs = factor_list(part)
             # a negative content is absorbed by negating a factor of odd multiplicity
             odd = next((i for i, (_, m) in enumerate(facs) if m % 2), None)
             if c < 0 and odd is not None:
@@ -547,6 +580,19 @@ def _apply_exp_recast(S, per_cond, ev_per, tm_per, taken, chain_of=None, at_rest
                     found[at] = dec
         if not found:
             break
+        # an exponent with logarithms of symbols gets one auxiliary state r^u for the whole exponent u,
+        # the logarithms of state-free factors in u as leaves
+        n_old = len(aux)
+        repl = {}
+        for at in sorted(found, key=str):
+            if not _symbol_logs(_exp_atom(at)[1], states):
+                continue
+            r, c0, terms = found.pop(at)
+            u = c0 + sum((q * t for t, q in terms.items()), spy.Integer(0))
+            e = _exponent_logs([spy.exp(u, evaluate=False)], ctx, [states], ctx.logs, ctx.log_of)[0]
+            X = ctx.fresh("_ex%d_" % (len(aux) + 1))
+            aux.append({"X": X, "r": r, "phi": e.args[0] if isinstance(e, spy.exp) else u})
+            repl[at] = X
         den = {}
         for r, _c0, terms in found.values():
             for t, q in terms.items():
@@ -557,7 +603,6 @@ def _apply_exp_recast(S, per_cond, ev_per, tm_per, taken, chain_of=None, at_rest
             X = ctx.fresh("_ex%d_" % (len(aux) + 1))
             key_x[(r, t)] = X
             aux.append({"X": X, "r": r, "phi": t / D})
-        repl = {}
         for at, (r, c0, terms) in found.items():
             v = const(r, c0)
             for t, q in terms.items():
@@ -568,13 +613,13 @@ def _apply_exp_recast(S, per_cond, ev_per, tm_per, taken, chain_of=None, at_rest
             repl[at] = v
         f = [[e.xreplace(repl) for e in fc] for fc in f]
         g = [[e.xreplace(repl) for e in gc] for gc in g]
-        new_aux = aux[len(aux) - len(key_x) :]
+        new_aux = aux[n_old:]
         for c in range(K):
             rhs_of = dict(zip(S, f[c]))
             for a in new_aux:
                 phi = a["phi"]
                 dphi = sum(spy.diff(phi, s) * rhs_of[s] for s in phi.free_symbols & states)
-                f[c].append(spy.expand(a["X"] * ctx.ln_of(a["r"]) * dphi))
+                f[c].append(expand_small(a["X"] * ctx.ln_of(a["r"]) * dphi))
                 ic_sub = {s: ic[c][str(s)] for s in phi.free_symbols & states}
                 ic[c][str(a["X"])] = rpow(a["r"], phi.xreplace(ic_sub))
                 fss[c].append(spy.Integer(0))
@@ -763,8 +808,8 @@ def _trig_value(fn, factors, k, rest):
 
 
 def _shared(fn):
-    """`fn` memoized on the argument, so that equal expressions give one result object, which the scans below
-    visit once."""
+    """`fn` memoized on the argument, so that equal expressions yield the same result object, which the
+    subsequent scans visit once."""
     memo = {}
 
     def g(e):
@@ -777,7 +822,7 @@ def _shared(fn):
 
 
 def _once(exprs):
-    """The expressions with repeated objects left out, in their order."""
+    """The expressions without repeated objects, in the original order."""
     seen = set()
     for e in exprs:
         if id(e) not in seen:
@@ -802,7 +847,7 @@ def _trig_find(exprs, in_scope, why):
 
 
 def _trig_den(found, keep):
-    """Per term t that `keep` takes the least D with q*D integer over all atoms."""
+    """Per term t accepted by `keep` the least D with q*D integer over all atoms."""
     den = {}
     for _c0, _cp, terms in found.values():
         for t, q in terms.items():
@@ -865,7 +910,7 @@ def _apply_trig_recast(S, per_cond, ev_per, tm_per, taken, chain_of=None, at_res
                 key = (a["X"], tuple(rhs_of[s] for s in inside))
                 if key not in dmemo:
                     dphi = sum(spy.diff(phi, s) * rhs_of[s] for s in inside)
-                    dmemo[key] = spy.expand((1 + a["X"] ** 2) * dphi / 2)
+                    dmemo[key] = expand_small((1 + a["X"] ** 2) * dphi / 2)
                 f[c].append(dmemo[key])
                 ic_sub = {s: ic[c][str(s)] for s in phi.free_symbols & states}
                 ic[c][str(a["X"])] = spy.tan(phi.xreplace(ic_sub) / 2)
@@ -1041,7 +1086,7 @@ def _apply_const_recast(S, per_cond, ev_per, tm_per, taken):
 
 
 def _merge_recast(a, b):
-    """Two recast results as one: b applied after a."""
+    """The composition of two recast results: b applied after a."""
     if a is None or b is None:
         return b if a is None else a
     back = dict(a["back"])
@@ -1058,7 +1103,7 @@ def _merge_recast(a, b):
 
 
 def _tidy_logs(e):
-    """Common factors pulled out and each numeric sum of logs as one log."""
+    """`e` with common factors extracted and each numeric sum of logarithms combined into one logarithm."""
     e = spy.factor_terms(spy.cancel(e))
     return e.replace(lambda x: x.is_Add and x.is_number and x.has(spy.log), lambda x: spy.logcombine(x, force=True))
 
@@ -1104,7 +1149,7 @@ def drop_monomial_content(vector, skip=None):
 
 
 def exp_backsub_expr(expr, names, values):
-    """A component in the exponential leaves back in the model symbols."""
+    """A component in the exponential leaves, expressed in the model symbols."""
 
     def as_list(v):
         return list(v) if isinstance(v, (list, tuple)) else [v]
@@ -1159,9 +1204,9 @@ def trig_full_angle(vector, skip=None):
         for sn, cs in rels:
             num = spy.expand(num).subs(sn**2, 1 - cs**2)
             den = spy.expand(den).subs(sn**2, 1 - cs**2)
-        v = spy.factor(spy.cancel(num / den))
+        v = factor(spy.cancel(num / den))
         if spy.count_ops(v) < 200:
-            v = spy.factor(spy.trigsimp(v))
+            v = factor(spy.trigsimp(v))
         out[k] = str(v)
     return out
 
@@ -1187,7 +1232,7 @@ def _has_func(e):
 
 
 def _func_derivative(a, u):
-    """phi'(u) of the atom a = phi(u); None for the power, whose rhs is c*W*u'/u."""
+    """phi'(u) of the atom a = phi(u); None for a power, which has the right-hand side c*W*u'/u."""
     t = type(a)
     if t is spy.log:
         return 1 / u
@@ -1207,7 +1252,7 @@ def _func_derivative(a, u):
 
 
 def _engine_holds(constants=(), degrees=()):
-    """True if every prime holds the roots and denominators, else raises NeedPrimesError."""
+    """True if the roots and denominators exist modulo every prime, else raises NeedPrimesError."""
     from ..gfp import NeedPrimesError, all_primes, holds_roots
 
     if not all(holds_roots(constants, q, degrees) for q in all_primes()):
@@ -1216,7 +1261,7 @@ def _engine_holds(constants=(), degrees=()):
 
 
 def _is_sqrt_rational(e):
-    """Whether e is rational in the symbols it reads and roots that the engine's primes hold."""
+    """Whether e is rational in the symbols it contains and in roots that exist modulo the primes of the engine."""
     e = spy.sympify(e)
     roots = [a for a in e.atoms(spy.Pow) if a.exp.is_Rational and not a.exp.is_Integer]
     for a in roots:
@@ -1351,7 +1396,7 @@ def _apply_func_recast(S, per_cond, ev_per, tm_per, taken, chain_of=None, at_res
         num, den = spy.fraction(spy.together(u))
         out = spy.Integer(0)
         for part, sgn in ((num, 1), (den, -1)):
-            c, facs = spy.factor_list(part)
+            c, facs = factor_list(part)
             # a negative content is absorbed by negating a factor of odd multiplicity
             odd = next((i for i, (_, m) in enumerate(facs) if m % 2), None)
             if c < 0 and odd is not None:

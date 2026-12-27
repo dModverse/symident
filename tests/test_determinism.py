@@ -14,7 +14,7 @@ import symident as si
 
 def result(m, **kw):
     d = si.detect(m, reconstruct=True, cores=int(sys.argv[1]), **kw).to_dict()
-    d["info"].pop("elapsed", None)
+    d["info"].pop("seconds", None)
     d["info"].pop("timing", None)
     return d
 
@@ -64,9 +64,9 @@ def _runs(settings):
 @pytest.mark.parametrize("settings", [[(1, 1), (2, 1), (1, 4)]])
 def test_same_result_in_every_process(settings):
     outs = _runs(settings)
-    general = [s for s in outs[0][0]["symmetries"] if s["type"] == "general"]
+    general = [s for s in outs[0][0]["symmetries"] if s["weights"] is None]
     assert general and general[0]["explicit"]
-    assert not [s for s in outs[0][1]["symmetries"] if s["type"] == "general"][0]["explicit"]
+    assert not [s for s in outs[0][1]["symmetries"] if s["weights"] is None][0]["explicit"]
     for o in outs[1:]:
         assert o == outs[0]
 
@@ -78,26 +78,6 @@ def test_session_seeds_depend_on_seed_model_and_stage_only():
     assert s.seed("point", 1) == 7274323681973122755
     assert s.rng("x", "a", 2).random() == s.rng("x", "a", 2).random()
     assert len({Session(0, "m").seed("p"), Session(1, "m").seed("p"), Session(0, "n").seed("p"), s.seed("q")}) == 4
-
-
-INH = dict(
-    odes={"R": "-kR*R", "S": "kact*R/(1 + kinh*I) - kd*S", "I": "b + ks*S - dI*I"},
-    observables={"z": "s2*S"},
-    events=[
-        {"var": "R", "time": 0, "value": "d0", "method": "add"},
-        {"var": "R", "time": 1, "value": "d1", "method": "add"},
-    ],
-    conditions={"rows": ["a", "b"], "cols": {"d0": [1, 2], "d1": [1, 1]}},
-)
-
-
-def _detect(**kw):
-    import symident as si
-
-    d = si.detect(si.Model(**INH), reconstruct=True, equilibrate=True, **kw).to_dict()
-    d["info"].pop("elapsed", None)
-    d["info"].pop("timing", None)
-    return d
 
 
 def test_the_reconstruction_takes_no_time_limit():

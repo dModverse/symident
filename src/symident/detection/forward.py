@@ -6,7 +6,7 @@ import time
 import numpy as np
 
 from .. import _core, state
-from ..errors import SYMPY_FAILS, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, swallow, sympy_fail
 from ..gfp import (
     all_primes,
     invmod,
@@ -96,7 +96,7 @@ _UNION_CAP = 48
 
 
 def _fit_entry(primes, bankU_rows, reli_cols, mons, vals_of, vars_):
-    """Rational fit of one entry at every prime and the lift; None without a fit."""
+    """Rational fit of one entry at every prime and the lift; None if no fit exists."""
     n_mon = mons.shape[0]
     ref_free = None
     coef_res = np.zeros((2 * n_mon, len(primes)), dtype=np.int64)
@@ -116,7 +116,7 @@ def _fit_entry(primes, bankU_rows, reli_cols, mons, vals_of, vars_):
         coef_res[:, jp] = mulmod(raw, invmod(dn, pp), pp)
     try:
         rec = sym_rat_recon_big(coef_res, [int(p) for p in primes])
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "forward lift")
         return None
     if rec is None or any(d == "0" for d in rec["den"]):
@@ -252,7 +252,7 @@ def perprime_forward(
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         ts = None
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "forward rate choice")
         ts = None
     if ts is None or not ts.get("ok"):
@@ -357,7 +357,7 @@ def perprime_forward(
             resc = [int(bank["V"][jp][0, c9]) for jp in range(len(primes))]
             try:
                 rc = sym_rat_recon_big(np.array([resc], dtype=np.int64), [int(p) for p in primes])
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "forward lift")
                 rc = None
             if rc is None or rc["den"][0] == "0":
@@ -431,7 +431,8 @@ def perprime_forward_shared(
     select_fn=None,
     map_fn=None,
 ):
-    """Every residual direction on the forward route: one transversal, one bank."""
+    """The residual directions on the forward route, with the anchors that share a transversal evaluated on one bank of
+    samples; None without a kernel, a base point or an anchor."""
     rprimes = all_primes()
     n_prime_fwd = max(2, min(3, len(rprimes) - 1))
     P1 = rprimes[0]
@@ -570,7 +571,8 @@ def perprime_forward_shared(
             return changed(pt)
 
         def bisect(lis, seed):
-            """Leaves that move each entry, by halving the groups that move one, a level at a time."""
+            """Fill `rel_by` with the leaves on which each entry depends, by repeated bisection of the groups that
+            change an entry, level by level."""
             level = [(lis, seed)]
             while level:
                 if map_fn is None:
@@ -718,7 +720,7 @@ def perprime_forward_shared(
                     resc = [val_of(bank, jp, a, c9, 1)[0] for jp in range(len(primes))]
                     try:
                         rc = sym_rat_recon_big(np.array([resc], dtype=np.int64), [int(p) for p in primes])
-                    except Exception as exc:
+                    except ROUTE_FAILS as exc:
                         swallow(exc, "forward lift")
                         rc = None
                     if rc is None or rc["den"][0] == "0":
@@ -778,7 +780,7 @@ def perprime_forward_shared(
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "forward rate choice")
             return None
         return ts if ts is not None and ts.get("ok") else None

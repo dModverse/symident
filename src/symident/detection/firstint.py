@@ -1,11 +1,11 @@
-"""No nonconstant rational first integral: a certificate at one point of the parameters, from the eigenvalues of the
-Jacobian at an equilibrium (docs/method/global.rst, "Several experiments").
+"""Certificate for the absence of nonconstant rational first integrals at one point of the parameters, from the
+eigenvalues of the Jacobian at an equilibrium (docs/method/global.rst, "Several experiments").
 
 At an equilibrium whose eigenvalues are linearly independent over Z the system has no nonconstant rational first
 integral (Cong, Llibre and Zhang 2011, Theorem 1), and a first integral of bounded degree at a generic point of the
-parameters would give one at every point, since the points with one form a closed set defined over Q. The
+parameters would imply one at every point, since the points with one form a closed set defined over Q. The
 independence is proven exactly: per diagonal block of the Jacobian the Galois group of the characteristic polynomial
-is 2-transitive, shown by the cycle types of Frobenius elements at primes of degree one (Dedekind), the splitting
+is 2-transitive, established by the cycle types of Frobenius elements at primes of degree one (Dedekind), the splitting
 fields of the blocks differ, and the traces of the blocks are linearly independent over Q."""
 
 import math
@@ -15,6 +15,8 @@ from fractions import Fraction
 import sympy as spy
 
 from .. import session
+from ..errors import RouteError
+from ..sym.factor import factor_list
 from ..sym.numfield import NumberField, charpoly_mod, cycle_type, order_of, rank_over_q
 from ..sym.parse import model_sympify
 
@@ -28,8 +30,8 @@ _MAX_POINTS = 120
 _DRAWS = 3
 
 
-class _OpenError(Exception):
-    """The test does not settle the question at this equilibrium."""
+class _OpenError(RouteError):
+    """The test is inconclusive at this equilibrium."""
 
 
 def _diff(P, j):
@@ -43,7 +45,7 @@ def _diff(P, j):
 
 
 def _value(K, P, vals, pw):
-    """A sparse polynomial at the values `vals` (elements of K), with the power table `pw`."""
+    """The value of a sparse polynomial at `vals` (elements of K), with the power table `pw`."""
     acc = K.zero
     for m, c in P.items():
         term = K.rational(c)
@@ -114,9 +116,9 @@ def _galois(K, J, blocks, laws):
     """Per block of the Jacobian J over K: the multiplicity of the eigenvalue 0 and the cycle types that prove a
     2-transitive Galois group of the rest of the characteristic polynomial over K, and per pair of blocks with rests
     of degree at least two a prime at which the orders of the Frobenius elements differ, so that the splitting fields
-    differ. The characteristic polynomials are taken modulo primes of degree one only: reduction commutes with them.
-    The multiplicities are those at a prime where they add up to the `laws`, which give as many zero eigenvalues;
-    raises _OpenError where the primes read do not show them."""
+    differ. The characteristic polynomials are computed modulo primes of degree one only; they commute with the
+    reduction. The multiplicities are those at a prime where they add up to the number `laws` of conservation laws, each
+    of which implies one zero eigenvalue. Raises _OpenError where the primes tested do not establish these facts."""
     zeros, need, pairs = None, {}, {}
     seen = 0
     for p in _primes(_FIRST_PRIME):
@@ -189,7 +191,7 @@ def _galois(K, J, blocks, laws):
     return zeros, need, pairs
 
 
-def _text(K, a):
+def _text(a):
     """An element of K as text in s, the generator of K."""
     if len(a) == 1:
         return str(a[0])
@@ -201,8 +203,8 @@ def _text(K, a):
 
 def _test(K, J, names, laws=0):
     """The certificate at one equilibrium with Jacobian J over K, or _OpenError with the reason. With `laws`
-    conservation laws, the eigenvalue 0 of that multiplicity, the Jacobian on the level set of the laws, is left
-    out."""
+    conservation laws, the eigenvalue 0 of that multiplicity is excluded, which corresponds to the Jacobian on the level
+    set of the laws."""
     blocks = _sccs(len(J), _edges(K, J))
     traces = [K.zero for _ in blocks]
     for b, B in enumerate(blocks):
@@ -220,7 +222,7 @@ def _test(K, J, names, laws=0):
     out = []
     for b in keep:
         r = need.get(b)
-        e = {"states": [names[i] for i in blocks[b]], "degree": len(blocks[b]) - zeros[b], "trace": _text(K, traces[b])}
+        e = {"states": [names[i] for i in blocks[b]], "degree": len(blocks[b]) - zeros[b], "trace": _text(traces[b])}
         if zeros[b]:
             e["zero_eigenvalues"] = zeros[b]
         if r is not None:
@@ -235,8 +237,8 @@ def _test(K, J, names, laws=0):
 
 
 def _jacobian(K, F, U, allv):
-    """The Jacobian of the states U at the values `allv` over K, at an equilibrium: there each entry is the
-    derivative of the numerator over the denominator."""
+    """The Jacobian of the states U at the values `allv` over K, at an equilibrium, where each entry is the derivative
+    of the numerator divided by the denominator."""
     pw, J = {}, []
     for i in U:
         N, D = F[i]
@@ -251,8 +253,8 @@ def _edges(K, J):
 
 
 def _attempt(K, F, U, allv, names, laws, d):
-    """(blocks and pairs of _test(), None, None) at the point `allv`, else (None, why, degree), the degree of a
-    field of the parameters to draw again in, or None."""
+    """(blocks and pairs of _test(), None, None) at the point `allv`, else (None, why, degree), with the degree of the
+    field of the parameters for a new draw, or None."""
     try:
         J = _jacobian(K, F, U, allv)
         return _test(K, J, names, laws), None, None
@@ -286,7 +288,8 @@ def _proven(K, point, alpha, sym, fixed, reads, st, equilibrium, laws, got, t0):
 
 
 def _field_poly(rng, d):
-    """A monic irreducible integer polynomial of degree d, lowest degree first: irreducible modulo a prime."""
+    """A monic integer polynomial of degree d, lowest degree first, irreducible since it is irreducible modulo a
+    prime."""
     while True:
         w = [rng.randint(-5, 5) for _ in range(d)] + [1]
         if w[0] == 0:
@@ -298,7 +301,7 @@ def _field_poly(rng, d):
 
 def _equilibria(F, U, fixed, theta, alpha, nonzero, level=()):
     """(equilibria, why): the equilibria of the states U over Q (the field of alpha when given), as
-    [(K, {variable: element})], each Galois orbit one field, smallest first; None and the reason where msolve finds
+    [(K, {variable: element})], each Galois orbit one field, smallest first; None and the reason where msolve yields
     none or a family."""
     from .discrete import _msolve
 
@@ -319,13 +322,21 @@ def _equilibria(F, U, fixed, theta, alpha, nonzero, level=()):
             spy.Integer(0),
         )
 
-    eqs, dens = [], spy.Integer(1)
+    from . import work
+
+    eqs, dens = [], spy.Poly(1, *syms, a)
     for i in U:
         N, D = F[i]
         num = spy.expand(expr(N))
         eqs.append(num)
-        dens = dens * expr(D)
-    sat = dens * (spy.prod(syms) if nonzero else 1)
+        den = spy.Poly(expr(D), *syms, a)
+        if len(dens.terms()) * len(den.terms()) > work.cap("saturation_products"):
+            return None, (
+                f"the product of the denominators passes the cap saturation_products of "
+                f"{work.cap('saturation_products'):,} products of terms"
+            )
+        dens = dens * den
+    sat = dens.as_expr() * (spy.prod(syms) if nonzero else 1)
     msnames = names + (["a"] if alpha is not None else [])
     allsyms = syms + ([a] if alpha is not None else [])
     gens = allsyms + [spy.Symbol("si_w")]
@@ -351,8 +362,6 @@ def _equilibria(F, U, fixed, theta, alpha, nonzero, level=()):
     lines.append(ms(spy.Symbol("si_w") * sat - 1))
     data = _msolve(msnames, 0, lines, ["-P", "1"])
     if data is None:
-        from . import work
-
         why = work.msolve_too_large(msnames + ["si_w"], lines)
         return None, "msolve did not solve the balances" + (f": {why}" if why else "")
     if data[0] == 1:
@@ -367,7 +376,7 @@ def _equilibria(F, U, fixed, theta, alpha, nonzero, level=()):
     T = spy.Symbol("t")
     elim = spy.Poly(list(reversed([int(c) for c in par[1][0][1]])), T)
     out = []
-    for fac, _ in spy.factor_list(spy.sqf_part(elim))[1]:
+    for fac, _ in factor_list(spy.sqf_part(elim))[1]:
         if fac.degree() > _MAX_DEGREE:
             continue
         K = NumberField([int(c) for c in reversed(fac.all_coeffs())])
@@ -391,10 +400,10 @@ def _equilibria(F, U, fixed, theta, alpha, nonzero, level=()):
 
 
 def _linear_point(F, U, fixed, nt, ns, rng, alpha):
-    """(K, x, theta): an equilibrium x at random values of K away from zero and parameters theta that make it one:
-    the parameters in products of parameters held at random values until the balances are linear in the others,
-    those and the free ones of the others at random elements of K (Q, or Q(alpha)), the rest solved over K. None
-    where the balances have no solution at x or force a parameter to zero."""
+    """(K, x, theta): a point x with random values of K away from zero and parameters theta for which x is an
+    equilibrium. Parameters in products of parameters are fixed at random values until the balances are linear in the
+    others; these and the free ones of the others are random elements of K (Q, or Q(alpha)), and the balances are solved
+    over K for the rest. None where the balances have no solution at x or require a parameter to be zero."""
     K = NumberField(alpha) if alpha is not None else NumberField([0, 1])
 
     def draw():
@@ -488,7 +497,7 @@ def _linear_point(F, U, fixed, nt, ns, rng, alpha):
 def certificate(series, laws=()):
     """{"proven": True, ...} where the states of the first condition of `series` with free starts have no nonconstant
     rational first integral at a generic point of the parameters, constants and constant inputs, proven at one point
-    by the eigenvalues at an equilibrium; {"proven": False, "why": ...} where the test does not settle it. With the
+    by the eigenvalues at an equilibrium; {"proven": False, "why": ...} where the test is inconclusive. With the
     conservation `laws` ({state: coefficient}, as from conservation_laws()), the system on a generic level set of
     the laws: every rational first integral is then a function of the laws."""
     t0 = time.monotonic()
@@ -544,13 +553,13 @@ def certificate(series, laws=()):
             out.update(
                 _proven(
                     K,
-                    {p: _text(K, tv[k]) for k, p in enumerate(params)},
+                    {p: _text(tv[k]) for k, p in enumerate(params)},
                     alpha,
                     spy.Symbol("s"),
                     fixed,
                     reads,
                     st,
-                    {names[j]: _text(K, xv[i]) for j, i in enumerate(U)},
+                    {names[j]: _text(xv[i]) for j, i in enumerate(U)},
                     laws,
                     got,
                     t0,
@@ -609,7 +618,7 @@ def certificate(series, laws=()):
                     fixed,
                     reads,
                     st,
-                    {names[j]: _text(K, xj) for j, xj in enumerate(x)},
+                    {names[j]: _text(xj) for j, xj in enumerate(x)},
                     laws,
                     got,
                     t0,

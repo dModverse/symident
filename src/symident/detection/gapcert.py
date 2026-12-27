@@ -5,13 +5,17 @@ import random
 import numpy as np
 import sympy as spy
 
-from .. import _core
+from .. import _core, session
 from ..errors import SYMPY_FAILS, sympy_fail
-from ..sym.parse import model_sympify
+from ..sym.exact import too_large
+from ..sym.parse import model_sympify, nodes, term_count
+from . import work
 from .bound import field_degrees, lie_row_degree, rows_degree
 
 # size of a Lie derivative (count_ops) past which no bound is attempted
 _OPS = 20000
+# terms of all Lie derivatives of one bound together before like terms are collected, and of their gradients
+_FAMILY_TERMS = 5 * 10**5
 
 
 def _lines(lines):
@@ -22,23 +26,25 @@ def _lines(lines):
     return out
 
 
-def _nodes(e, cap):
-    """The number of nodes of `e`, counted up to `cap`: a size without the assumptions count_ops asks."""
-    n, stack = 0, [e]
-    while stack:
-        n += 1
-        if n > cap:
-            break
-        stack.extend(stack.pop().args)
-    return n
-
-
-def _lie(e, F):
+def _lie(e, F, meter):
     d = sum((spy.diff(e, x) * fx for x, fx in F.items()), spy.Integer(0))
-    # the size cap applies to the tree before the expansion, which is cheap to measure
-    if _nodes(d, 4 * _OPS) > 4 * _OPS:
+    # the size cap applies to the tree and the terms before the expansion, which are cheap to count
+    if nodes(d, 4 * _OPS) > 4 * _OPS or term_count(d) > _OPS:
         raise OverflowError("a Lie derivative grows past the size cap")
+    _charge(meter, term_count(d))
     return spy.expand(d)
+
+
+def _charge(meter, n):
+    if meter.spend(n):
+        session.note("limits", meter.reason())
+        raise OverflowError(meter.reason())
+
+
+def _gradients(jets, W, meter):
+    """The gradients of the expanded functions `jets` in the symbols `W`, charged with one unit per term and symbol."""
+    _charge(meter, len(W) * sum(len(spy.Add.make_args(g)) for g in jets))
+    return [[spy.diff(g, w) for w in W] for g in jets]
 
 
 def _values(rows, env, p):
@@ -87,15 +93,16 @@ def _plateau_term(F, fam, W, top):
     return sum(min((k + 1) * max(1, len(fam)), n) * lie_row_degree(md, k) for k in range(min(n + 1, top) + 1))
 
 
-def _stationary(F, fam, W, p, rng, top):
-    """Order past which the rows d_W L_F^k of `fam` add nothing generically, the functions up to it, _plateau_term()."""
+def _stationary(F, fam, W, p, rng, top, meter):
+    """The order beyond which the rows d_W L_F^k of `fam` do not increase the rank generically, the functions up to this
+    order, and _plateau_term()."""
     term = _plateau_term(F, fam, W, top)
     gen = {w: spy.Integer(rng.randrange(2, p)) for w in W}
     jets, out, rows, prev = list(fam), [], [], -1
     for k in range(top + 1):
-        if any(spy.count_ops(g) > _OPS for g in jets):
+        if any(too_large(g, _OPS) for g in jets):
             raise OverflowError("a Lie derivative grows past the size cap")
-        vals = _values([[spy.diff(g, w) for w in W] for g in jets], gen, p)
+        vals = _values(_gradients(jets, W, meter), gen, p)
         if vals is None:
             return None
         rows += vals
@@ -104,14 +111,15 @@ def _stationary(F, fam, W, p, rng, top):
             return k - 1, out, term
         prev = r
         out += jets
-        jets = [_lie(g, F) for g in jets]
+        jets = [_lie(g, F, meter) for g in jets]
     return None
 
 
 class _Chain:
     """The coefficient rows of one chain over the states and parameters of the first segment of the chain."""
 
-    def __init__(self, tapes, chain, n_lie, p, rng):
+    def __init__(self, tapes, chain, n_lie, p, rng, meter):
+        self.meter = meter
         segs = [tapes[i] for i in chain]
         Fs = [{spy.Symbol(x): v for x, v in _lines(t.get("model_lines")).items()} for t in segs]
         hs = [list(_lines(t.get("obs_lines")).values()) for t in segs]
@@ -121,8 +129,8 @@ class _Chain:
             g = h
             for _ in range(n_lie + 1):
                 fam.append(spy.expand(g))
-                g = _lie(g, Fs[-1])
-                if spy.count_ops(g) > _OPS:
+                g = _lie(g, Fs[-1], meter)
+                if too_large(g, _OPS):
                     raise OverflowError("a Lie derivative grows past the size cap")
         for s in range(len(segs) - 2, -1, -1):
             E = _event_map(segs[s + 1], list(Fs[s]))
@@ -131,7 +139,7 @@ class _Chain:
                 fam = base
                 break
             W = self._vars(Fs[s], base)
-            st = _stationary(Fs[s], base, W, p, rng, 2 * len(W) + 4)
+            st = _stationary(Fs[s], base, W, p, rng, 2 * len(W) + 4, meter)
             if st is None:
                 raise OverflowError("no stationary order within the cap")
             fam = st[1]
@@ -152,10 +160,10 @@ class _Chain:
     def rows(self, k):
         """The rows d_W L_{F1}^i g up to order k."""
         while len(self.orders) <= k:
-            if any(spy.count_ops(g) > _OPS for g in self.jets):
+            if any(too_large(g, _OPS) for g in self.jets):
                 raise OverflowError("a Lie derivative grows past the size cap")
-            self.orders.append([[spy.diff(g, w) for w in self.W] for g in self.jets])
-            self.jets = [_lie(g, self.F) for g in self.jets]
+            self.orders.append(_gradients(self.jets, self.W, self.meter))
+            self.jets = [_lie(g, self.F, self.meter) for g in self.jets]
         return [r for o in self.orders[: k + 1] for r in o]
 
 
@@ -176,7 +184,8 @@ def _gap_bound(tapes, chains, znames, n_lie, p, rng, cap):
         ):
             return {"bound": None, "why": "an event time with a free symbol"}
     try:
-        cs = [_Chain(tapes, c, n_lie, p, rng) for c in chains]
+        meter = work.Meter("the family of the gap bound", _FAMILY_TERMS, "terms of Lie derivatives")
+        cs = [_Chain(tapes, c, n_lie, p, rng, meter) for c in chains]
     except (OverflowError, LookupError, *SYMPY_FAILS) as exc:
         if not isinstance(exc, (OverflowError, LookupError)):
             sympy_fail(exc)

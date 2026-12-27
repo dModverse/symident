@@ -1,19 +1,25 @@
-"""Unknown inputs in the count of discrete symmetries: jet chains with free starts, unknowns of the fiber that are no
+"""Unknown inputs in the count of discrete symmetries: jet chains with free starts, unknowns of the fiber that are not
 coordinates, and the verified count with them (docs/method/conditions.rst, "Unknown and known inputs")."""
 
 import math
+import random
 
 import sympy as spy
 
 from .. import session
+from ..errors import SYMPY_FAILS
 from ..gfp import PRIMES
 from ..rexpr import get_symbols
+from ..sym.exact import capped_cancel
 from ..sym.parse import model_sympify
+from ..sym.taylor import NoSeriesError, output_series
+
+_ZERO = spy.Integer(0)
 
 
 def unknown_chain(f, g, ic, unknown, length, unsupported, what):
     """(f, ic, jets): the right-hand sides with each unknown input a chain of `length` jet states, their starts free
-    (None), and per jet name the input and the order; ValueError for a setting the count does not handle."""
+    (None), and per jet name the input and the order; raises a ValueError for a setting not supported by the count."""
     from .core import _input_jets
 
     if unsupported:
@@ -32,11 +38,40 @@ def _chains(seg):
     return out
 
 
+def _reach_orders(h, F, chains, cap):
+    """{input: k}, k <= `cap` the least order at which the right-hand sides connect the observable `h` to a jet of the
+    input: no Lie derivative below k depends on the input."""
+    seen, out = set(h.free_symbols), {}
+    for k in range(cap + 1):
+        out.update({w: k for w, c in chains.items() if w not in out and seen & set(c)})
+        more = seen.union(*[F[x].free_symbols for x in seen if x in F])
+        if more == seen or len(out) == len(chains):
+            break
+        seen = more
+    return out
+
+
+def _depends(h, F, chain, k):
+    """Whether the k-th Lie derivative of `h` depends on a jet of `chain`, shown by two values modulo a prime at points
+    that differ in these jets only; False where the values agree or none exists."""
+    p, rng = PRIMES[0], random.Random(k)
+    syms = sorted(set(F).union(h.free_symbols, *[e.free_symbols for e in F.values()]), key=str)
+    pt = {x: rng.randrange(2, p) for x in syms}
+    moved = {x: rng.randrange(2, p) if x in chain else v for x, v in pt.items()}
+    try:
+        a, b = (output_series(F, [h], q, k + 1, p)[0][k] for q in (pt, moved))
+    except (NoSeriesError, ZeroDivisionError, *SYMPY_FAILS):
+        return False
+    return a != b
+
+
 def relative_degrees(series, cap):
-    """Per observable row of the series {input: r}, r the least order whose Lie derivative of the observable reads a
-    jet of the input, by symbolic derivatives over Q up to `cap`; an input not read up to `cap` is left out. The
-    derivative of order r + m reads jets up to order m and the jet of order m with the coefficient of the input in
-    the derivative of order r, which is not zero."""
+    """Per observable row of the series {input: r}, r the least order at which the Lie derivative of the observable
+    depends on a jet of the input, up to `cap`; an input without such an order is omitted. The derivative of order
+    r + m contains jets up to order m, and the jet of order m with the coefficient of the input in the derivative of
+    order r, which is nonzero. r is the least order at which the right-hand sides connect the two if the derivative
+    has two values there, else it is read off the derivatives over Q; where these exceed the caps of capped_cancel(),
+    the order of the connection, a lower bound, stands."""
     have = getattr(series, "_reldeg", None)
     if have is not None and have[0] >= cap:
         return have[1]
@@ -46,23 +81,33 @@ def relative_degrees(series, cap):
         chains = _chains(seg)
         F = {spy.Symbol(k): model_sympify(str(v)) for k, v in seg["f"].items()}
         for h in seg["g"].values():
-            e, r = spy.cancel(model_sympify(str(h))), {}
-            for k in range(cap + 1):
-                fs = e.free_symbols
-                for w, c in chains.items():
-                    if w not in r and fs & set(c):
-                        r[w] = k
-                if len(r) == len(chains) or k == cap:
-                    break
-                e = spy.cancel(sum((spy.diff(e, x) * F[x] for x in fs if x in F), spy.Integer(0)))
+            e = model_sympify(str(h))
+            r = _reach_orders(e, F, chains, cap)
+            left = {w: chains[w] for w, k in r.items() if not _depends(e, F, chains[w], k)}
+            r = {w: k for w, k in r.items() if w not in left} | _derived_degrees(e, F, left, r, cap)
             out.append(r)
     series._reldeg = (cap, out)
     return out
 
 
+def _derived_degrees(e, F, chains, least, cap):
+    """The relative degrees of the inputs `chains` from the Lie derivatives of `e` over Q up to `cap`; `least` for the
+    inputs left where a derivative exceeds the caps."""
+    out = {}
+    for k in range(cap + 1 if chains else 0):
+        e = capped_cancel(e if k == 0 else sum((spy.diff(e, x) * F[x] for x in e.free_symbols if x in F), _ZERO))
+        if e is None:
+            session.note("limits", f"unknown inputs: the Lie derivative of order {k} exceeds the caps of cancel()")
+            return {w: least[w] for w in chains} | out
+        out.update({w: k for w, c in chains.items() if w not in out and e.free_symbols & set(c)})
+        if len(out) == len(chains):
+            break
+    return out
+
+
 def unread_jets(series, orders):
-    """The (part, state) of the jets of unknown inputs above the orders that the output coefficients up to `orders`
-    read: the coefficient of order n of an observable of relative degree r reads the jets up to n - r."""
+    """The (part, state) of the jets of unknown inputs above the orders that occur in the output coefficients up to
+    `orders`: the coefficient of order n of an observable of relative degree r depends on the jets up to n - r."""
     rd = relative_degrees(series, max(orders))
     top = {}
     for r, n in zip(rd, orders):
@@ -99,8 +144,8 @@ def _rank_mod(rows, p):
 
 def isolated(fib, p):
     """(ok, jets): whether the output coefficients up to the orders of the fiber have a Jacobian in the coordinates and
-    the input jets they read of full column rank at a random point modulo p, and the number of those jets. Then the
-    points of the fiber are isolated in the coordinates and these jets (Step 1 of the verified count)."""
+    the input jets that occur in them of full column rank at a random point modulo p, and the number of those jets. Then
+    the points of the fiber are isolated in the coordinates and these jets (Step 1 of the verified count)."""
     from .discrete import _Dual
 
     series = fib.series
@@ -163,8 +208,8 @@ def _degrees(fib):
 
 
 def count_certificate(fib, k, out):
-    """discrete.count_certificate() for a model with unknown inputs: the jets of the inputs at the point drawn with
-    the coordinates, the points isolated in the coordinates and the jets that the output reads, and the Bezout number
+    """discrete.count_certificate() for a model with unknown inputs: the jets of the inputs at the point drawn with the
+    coordinates, the points isolated in the coordinates and the jets on which the output depends, and the Bezout number
     of the whole system."""
     from .discrete import _MIN_BITS, _VERIFIED_AIM, _VERIFIED_BITS, q_count
 
@@ -230,15 +275,15 @@ def preserved(fib, sig, points=2, deeper=0):
         if sysd is None:
             return False
         for block in sysd["blocks"]:
-            if not _gb_count(block["names"], p, block["eqs"], 60.0):
+            if not _gb_count(block["names"], p, block["eqs"]):
                 return False
     return True
 
 
 def input_state_map(parts, sig, states):
-    """[map] of the states and the unknown inputs that proves sigma, or None: phi takes a state that starts at a
-    coordinate named like the state to the image of that coordinate and keeps the others, and psi, the value of each
-    input, is solved from F(phi(x), sigma(theta), psi) = Dphi(x) F(x, theta, w) and h(phi(x), sigma(theta), psi) =
+    """[map] of the states and the unknown inputs that proves sigma, or None: phi maps a state that starts at a
+    coordinate of the same name to the image of that coordinate and leaves the others unchanged, and psi, the value of
+    each input, is solved from F(phi(x), sigma(theta), psi) = Dphi(x) F(x, theta, w) and h(phi(x), sigma(theta), psi) =
     h(x, theta, w) where these are linear in psi; every identity holds over Q(x, theta, w), and phi maps the given
     initial values. (phi(x(t)), psi(t)) is then a solution at sigma(theta) with the output of the solution at theta."""
     from ..errors import SYMPY_FAILS, sympy_fail

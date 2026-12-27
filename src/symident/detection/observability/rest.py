@@ -5,21 +5,26 @@ import copy
 import os
 import time
 
+import flint
 import numpy as np
 import sympy as spy
 
 from ... import _core, session, state
-from ...errors import SYMPY_FAILS, InputError, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, BalanceSizeError, InputError, swallow, sympy_fail
 from ...gfp import PRIMES, exp_rows, random_point, uniform_point, verify_prime
 from ...par import process_map
 from ...sym.continuation import continue_resting_state
+from ...sym.factor import factor_list
 from ...sym.gfpoly import _compile_linear_plan
+from ...sym.modp import _eval_terms
 from ...sym.msolve import MsolveMissingError, msolve_threads
-from ...sym.restforward import solve_forward_modular
+from ...sym.restforward import JOINT, solve_forward_modular
 from ...sym.steady import (
+    H2,
     _branch_key,
-    _conjugate,
     _ss_compile,
+    conjugate,
+    conjugate_proven,
     pin_branch,
     resting_kind,
     solve_steady_state_modular,
@@ -28,18 +33,43 @@ from ..bound import balance_degrees
 from ..forward import SolveRates
 
 
+def _cramer_degree(polys, states):
+    """A degree bound for det(A) and the Cramer numerators of balances A x + b; None unless affine and square."""
+    polys = [P for P in polys if P != 0]
+    if not states or len(polys) != len(states):
+        return None
+    dA, db = 0, 0
+    try:
+        for P in polys:
+            Q = spy.Poly(P, *states)
+            if Q.total_degree() > 1:
+                return None
+            for mono, c in Q.terms():
+                d = int(spy.Poly(c, *sorted(c.free_symbols, key=str)).total_degree()) if c.free_symbols else 0
+                if sum(mono):
+                    dA = max(dA, d)
+                else:
+                    db = max(db, d)
+    except (spy.PolynomialError, *SYMPY_FAILS) as exc:
+        if not isinstance(exc, spy.PolynomialError):
+            sympy_fail(exc)
+        return None
+    n = len(states)
+    return max(n * dA, (n - 1) * dA + db)
+
+
 class RestingStates:
     """Resting-state solves of a joint system, mixed into JointSystem, whose constructor sets their attributes."""
 
     def zero_of(self, ci):
-        """States condition ci forces to zero at rest."""
+        """The states that condition ci forces to zero at rest."""
         if ci < len(self.run.cond_zero_states):
             z = self.run.cond_zero_states[ci] or []
             return [s for s in z if s in self.state_names and s not in self.held_state_params]
         return []
 
     def held_of(self, ci):
-        """The held states of condition `ci`: the solve-held ones and those it forces to zero."""
+        """The held states of condition `ci`: those held by the solve and those the condition forces to zero."""
         return list(dict.fromkeys(self.solve_held + self.zero_of(ci)))
 
     def joint_pv(self, point, p):
@@ -66,7 +96,7 @@ class RestingStates:
         )
 
     def solve_raw(self, p, pv, ci):
-        """The modular steady state of condition `ci` at the values `pv`, or None on failure."""
+        """The modular steady state of condition `ci` at the values `pv` (`ok` False without one), None on an error."""
         run = self.run
         ev_c = run.t0events[ci] if ci < len(run.t0events) and run.t0events[ci] else None
         t0 = time.monotonic()
@@ -89,7 +119,7 @@ class RestingStates:
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             out = None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "resting-state solve")
             out = None
         self.solve_secs[0] += time.monotonic() - t0
@@ -99,21 +129,22 @@ class RestingStates:
         return out
 
     def curve_mode(self):
-        """Whether reconstruction and checks take curves of the resting variety (continued conditions, kernels at
-        eps = 1) instead of points where every condition is solved directly."""
+        """Whether reconstruction and checks use curves of the resting variety (continued conditions, kernels at eps
+        = 1) instead of points at which every condition is solved directly."""
         if self.curve is None:
             self.curve = self._curve_needed()
         return self.curve
 
     def direct_caps(self):
-        """The short caps of msolve for direct solves in curve mode: a point past them is skipped like a pole."""
+        """The short caps of msolve for direct solutions in curve mode: a point beyond them is skipped like a pole."""
         from .. import work
 
         return work.quick_msolve() if self.curve else contextlib.nullcontext()
 
     def _curve_needed(self):
-        """Curves where every resting condition can be continued and a direct solve at a random point needs msolve
-        past the short caps of msolve; the switches RESTCURVE and NORESTCURVE decide first."""
+        """Whether every resting condition can be continued and a direct solution at a random point exceeds the short
+        caps of msolve, so that curves are required; NORESTCURVE excludes them, RESTCURVE omits the test of the
+        direct solution."""
         if state.env("NORESTCURVE") or not self.equil_conds:
             return False
         if not all(self.cont_eligible(ci) for ci in self.equil_conds):
@@ -136,7 +167,7 @@ class RestingStates:
     _ROUTE = ("cont_off", "fwd_on", "fwd_rates", "fwd_banned", "fwd_sel")
 
     def route_state(self):
-        """The settings that solves change and later solves read."""
+        """The settings that are modified by solves and used by later ones."""
         return {k: copy.copy(getattr(self, k)) for k in self._ROUTE}
 
     def set_route_state(self, st):
@@ -253,8 +284,8 @@ class RestingStates:
         return self._seed(point, p, sol, ci)
 
     def at_check_point(self, sol, p, ci):
-        """Whether a resting state solved modulo the verification prime counts: no zero state where the balances are
-        not solved by linear elimination."""
+        """Whether a resting state solved modulo the verification prime is accepted: no zero state where the balances
+        are not solved by linear elimination."""
         if self.rest_system(ci, pinned=False)[3]:
             return True
         held = set(self.held_names)
@@ -263,7 +294,7 @@ class RestingStates:
     def rest_jacobian_regular(self, ci, point, q, tries=8):
         """Whether the resting Jacobian of condition `ci` is invertible at a resting point: the base point modulo the
         first engine prime, else the first of `tries` points uniform modulo `q` that solve; in curve mode the seed of
-        a lift, which the Newton steps need it invertible at."""
+        a lift, at which the Newton steps require an invertible Jacobian."""
         if self.curve:
             sc0 = self.solve_cond(point, PRIMES[0], ci)
             if sc0 is not None and sc0.get("cont"):
@@ -283,6 +314,11 @@ class RestingStates:
         M = np.array([[int(x) % p for x in row] for row in jx], dtype=np.int64)
         return M.shape[0] == M.shape[1] and int(_core.sym_rref_mod(M.astype(np.float64), p)["rank"]) == M.shape[0]
 
+    def solve_fwd(self, *args, **kw):
+        """solve_forward_modular() with the cores of a call that runs alone assigned to msolve."""
+        with msolve_threads(self.run.cores_call):
+            return solve_forward_modular(*args, **kw)
+
     def forward_rest(self, point, p, ci):
         """A resting point of condition `ci` drawn forward: states and parameters from `point`, the turnover rates and
         the states of the plan solved from the balances; None where the solve is singular or does not apply."""
@@ -299,7 +335,7 @@ class RestingStates:
         for h in self.held_names:
             sv[h] = rd(self.held_param_of[h])
         try:
-            sol = solve_forward_modular(
+            sol = self.solve_fwd(
                 self.models[ci],
                 list(self.real_state_names),
                 list(self.solve_param_names),
@@ -312,7 +348,7 @@ class RestingStates:
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "forward resting point")
             return None
         if state.env("FWDDIAG") and (sol is None or not sol.get("ok")):
@@ -322,8 +358,9 @@ class RestingStates:
         return self._seed(point, p, sol, ci, rates=sol["rates"])
 
     def on_forward_component(self, point, p, ci, fwd):
-        """Whether condition `ci`, continued to `point`, rests on the component the forward solve of `fwd` parametrizes:
-        the balances are regular in the unknowns of that solve along the continuation, over GF(p)((eps))."""
+        """Whether the resting state of condition `ci`, continued to `point`, lies on the component parametrized by
+        the forward solve of `fwd`: the balances are regular in the unknowns of that solve along the continuation,
+        over GF(p)((eps))."""
         sc0 = self.solve_cond(point, p, ci)
         if sc0 is None or not sc0.get("cont"):
             return False
@@ -331,6 +368,8 @@ class RestingStates:
         jx, jt, xcols = sol["df_jx"], sol["df_jt"], list(sol["df_state_cols"])
         cols = []
         for u in fs["state_solve"]:
+            if u == JOINT:
+                continue
             if u not in xcols:
                 return False
             cols.append([r[xcols.index(u)] for r in jx])
@@ -351,7 +390,7 @@ class RestingStates:
     def cert_bases(self, point, p, tries=8):
         """(bases, drawn): per resting condition the start of the Lie order certificate, the resting point at `point`
         where the condition is solved there, else a resting point drawn forward on the component of the continuation
-        to `point`; `drawn` whether any is drawn. A string says why there is none."""
+        to `point`; `drawn` whether any is drawn. A string states the reason where none is available."""
         out, drawn = [], False
         for ci in self.equil_conds:
             sc0 = self.solve_cond(point, p, ci)
@@ -378,7 +417,7 @@ class RestingStates:
 
     def rest_system(self, ci, pinned=True):
         """(balances, states, parameters, linear) of the resting solve of condition `ci`: held pivots as parameters,
-        with `pinned` each split balance replaced by the factor the session pinned."""
+        with `pinned` each split balance replaced by the factor pinned in the session."""
         held = tuple(sorted(self.held_names))
         c = _ss_compile(
             list(self.models[ci]),
@@ -398,18 +437,27 @@ class RestingStates:
             linear = _compile_linear_plan(polys, states, params)[0]
         return polys, states, params, linear
 
-    def rest_degree(self, ci, point):
-        """{"bezout", "jac"} of the resting balances of condition `ci` when every root the solves take lies on one
-        component over Q(theta), else {"why"}."""
+    def rest_degree(self, ci, point, eliminate=True):
+        """{"bezout", "jac", "extra"} of the resting balances of condition `ci` when every root selected by the
+        solves lies on one component over Q(theta), else {"why"}; `eliminate` solves linear states before the
+        conjugacy test."""
         polys, states, params, linear = self.rest_system(ci)
         k = self.equil_conds.index(ci) + 1
         bd = balance_degrees(polys)
         if bd is None:
             return {"why": f"the resting balances of condition {k} have no degree bound"}
-        if not linear:
+        # balances affine in the states rest at one point per regular parameter value, a single component
+        e = _cramer_degree(polys, states)
+        if not linear and e is None:
             pv = self.joint_pv(point, PRIMES[0])
             vals = dict(pv["param_vals"], **(pv["held_vals"] or {}))
-            conj = _conjugate(tuple(polys), tuple(states), {s: int(vals.get(str(s), 0)) for s in params})
+            if any(str(s) not in vals for s in params):
+                return {"why": f"the resting balances of condition {k} read a coordinate without a sample value"}
+            at = {s: int(vals[str(s)]) for s in params}
+            proven = conjugate_proven(tuple(polys), tuple(states), at, eliminate)
+            conj = True if proven else conjugate(tuple(polys), tuple(states), at, eliminate)
+            if conj is True and not proven:
+                return {"why": f"the resting states of condition {k} are conjugate over Q(theta) only " + H2}
             if conj is not True:
                 return {
                     "why": f"the resting states of condition {k} have "
@@ -419,7 +467,11 @@ class RestingStates:
                         else "branches that are not decided over Q(theta)"
                     )
                 }
-        return {"bezout": bd[0], "jac": bd[1]}
+        if e is not None and 1 + e < bd[0]:
+            # x = adj(A) b / det(A): a form of degree D in the coordinates and states composes to degree D (1 + e),
+            # and the solve leaves the graph only where det(A), of degree at most e, vanishes
+            return {"bezout": 1 + e, "jac": bd[1], "extra": e}
+        return {"bezout": bd[0], "jac": bd[1], "extra": bd[0]}
 
     def solve_cond_fwd(self, point, p, ci, solve_rates):
         """States from the point and the turnover rates solved linearly (every prime)."""
@@ -442,7 +494,7 @@ class RestingStates:
         sol = self.fwd_solve_cache.get(key)
         if sol is None:
             try:
-                sol = solve_forward_modular(
+                sol = self.solve_fwd(
                     self.models[ci],
                     list(self.real_state_names),
                     list(self.solve_param_names),
@@ -457,7 +509,7 @@ class RestingStates:
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 sol = None
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "forward seed")
                 sol = None
             if len(self.fwd_solve_cache) > 2000:
@@ -474,7 +526,8 @@ class RestingStates:
         return (p, tuple(v for n, v in jp["param_vals"].items() if n not in z), tuple((jp["held_vals"] or {}).values()))
 
     def fwd_seed(self, point, p):
-        """The first condition solved forward, at Z = 0 under the diagonal start; rates written into the point."""
+        """The first condition solved forward, at Z = 0 under the diagonal start; the rates are written into the
+        point."""
         run = self.run
         diag = self.diag
         sv = {nm: (0 if run.slot(nm) is None else int(point[run.slot(nm)]) % p) for nm in self.real_state_names}
@@ -490,7 +543,7 @@ class RestingStates:
         def solve():
             fr = self.fwd_rates
             try:
-                return solve_forward_modular(
+                return self.solve_fwd(
                     self.models[self.fwd_cond],
                     list(self.real_state_names),
                     list(self.solve_param_names),
@@ -506,7 +559,7 @@ class RestingStates:
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 return None
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "forward seed")
                 return None
 
@@ -585,7 +638,7 @@ class RestingStates:
         )
 
     def cont_active(self, ci):
-        """Whether condition `ci` is eligible for continuation and the continuation is not switched off."""
+        """Whether condition `ci` is eligible for continuation and the continuation is enabled."""
         return self.cont_eligible(ci) and not self.cont_off[ci]
 
     def cont_trace(self, ci, success):
@@ -596,16 +649,16 @@ class RestingStates:
         print(f"[sym] condition {ci + 1}: " + ("continued" if success else "continuation failed, solved directly"))
 
     def cont_params(self, ci):
-        """The parameters condition `ci` is continued along."""
+        """The parameters along which condition `ci` is continued."""
         if self.diag is not None:
             return [z for z in self.diag.Z if z in set(self.model_params[ci])]
         base = set(self.model_params[self.fwd_cond])
         return [n for n in self.model_params[ci] if n not in base]
 
     def curve_base(self, point, p):
-        """(moved, x0) in curve mode: a forward seed at Z = 0 with resting states x0 and the parameters off Z that the
-        line to `point` moves, from their values at the seed; the registered seed that moves the fewest, else the
-        seed of the point itself, whose rates move. None where no seed applies."""
+        """(moved, x0) in curve mode: a forward seed at Z = 0 with resting states x0 and the parameters off Z that
+        change along the line to `point`, with their values at the seed; the registered seed with the fewest such
+        parameters, else the seed of the point itself, whose rates change. None where no seed applies."""
         key = (p, np.asarray(point[: self.run.n_leaves], dtype=np.int64).tobytes())
         if key in self.curve_seeds:
             return self.curve_seeds[key]
@@ -633,7 +686,7 @@ class RestingStates:
         return best
 
     def _register_base(self, point, p, x0):
-        """A forward seed as a base of curves: the first ones kept, then the latest."""
+        """Register a forward seed as a base of curves; the first seeds and the most recent ones are retained."""
         jp = self.joint_pv(point, p)
         z = set(self.diag.Z)
         bases = self.curve_bases.setdefault(p, [])
@@ -645,7 +698,7 @@ class RestingStates:
 
     def cont_cond(self, point, p, ci):
         """Condition ci continued along the parameters of ci from the first condition; in curve mode a point off the
-        forward seed is reached on a line from a seed, along Z and the parameters where the two differ."""
+        forward seed is reached on a line from a seed, along Z and the parameters in which the two differ."""
         run = self.run
         pv = self.joint_pv(point, p)
         key = ("cont", self.solve_key(p, pv, ci), self.cont_t)
@@ -689,7 +742,7 @@ class RestingStates:
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 sol = None
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "continuation")
                 sol = None
             success = sol is not None and sol.get("ok") and self.in_torus(sol, ci)
@@ -726,7 +779,7 @@ class RestingStates:
         return {"sol": sol, "ptc": ptc, "ser": ser, "cont": True}
 
     def in_torus(self, sol, ci):
-        """Whether a continued rest leaves the zero set of the diagonal start."""
+        """Whether a continued resting state leaves the zero set of the diagonal start."""
         if self.diag is None:
             return True
         return all(
@@ -746,8 +799,9 @@ class RestingStates:
         }
 
     def rest_chart(self, point, p):
-        """InputError where the resting values of the states inside non-rational terms do not vary independently of
-        the parameters inside these terms at `point`, the condition for drawing the leaves at rest independently."""
+        """Raise an InputError where the resting values of the states inside non-rational terms do not vary
+        independently of the parameters inside these terms at `point`, which is required for drawing the leaves at
+        rest independently."""
         rel = getattr(self, "exp_rel", None)
         if rel is None or not self.run.multi.get("rest_aux") or getattr(self, "chart_checked", False):
             return
@@ -794,7 +848,7 @@ class RestingStates:
                 )
 
     def sat_prep(self, point, P1=None, rounds=8):
-        """A point with every resting state solved at P1; failed conditions redraw their private parameters."""
+        """A point with every resting state solved at P1; for failed conditions the private parameters are redrawn."""
         run = self.run
         P1 = PRIMES[0] if P1 is None else P1
         point = np.array(point, dtype=np.int64)
@@ -811,6 +865,7 @@ class RestingStates:
                     self.rest_chart(point, P1)
                     return point
             run.ss_why = "joint solve failed for condition " + ", ".join(str(c + 1) for c in dict.fromkeys(failed))
+            run.ss_why += self.free_rest_note(failed[0])
             redraw = list(dict.fromkeys(n for ci in failed for n in self.private_of[ci]))
             if any(len(self.private_of[ci]) == 0 for ci in failed):
                 return None
@@ -824,11 +879,49 @@ class RestingStates:
                 )
         return None
 
+    def free_rest_note(self, ci):
+        """Where the Jacobian of the resting balances of condition `ci` in the states is singular at a random point
+        modulo a prime, a note that names the states of the kernel, which the balances do not determine; else ""."""
+        notes = self.__dict__.setdefault("free_notes", {})
+        if ci in notes:
+            return notes[ci]
+        notes[ci] = ""
+        held = tuple(sorted(self.held_names))
+        try:
+            c = _ss_compile(
+                list(self.models[ci]),
+                list(self.real_state_names),
+                list(self.solve_param_names),
+                set(self.held_of(ci)),
+                held,
+            )
+        except BalanceSizeError:
+            return ""
+        states, gens, jx = [str(x) for x in c[1]], c[5], c[6]
+        keep = [i for i, x in enumerate(states) if x not in set(held)]
+        if not keep:
+            return ""
+        p = PRIMES[0]
+        pt = [int(v) % p for v in uniform_point(len(gens), p, session.current().seed("free rest note", ci))]
+        M = flint.nmod_mat(len(keep), len(keep), p)
+        for a, i in enumerate(keep):
+            for b, j in enumerate(keep):
+                M[a, b] = _eval_terms(jx[i][j], pt, p)
+        K, nk = M.nullspace()
+        if nk == 0:
+            return ""
+        free = sorted({states[keep[a]] for a in range(len(keep)) for k in range(nk) if int(K[a, k])})
+        notes[ci] = (
+            f"; the Jacobian of the resting balances in the states has rank {len(keep) - nk} of {len(keep)} at a "
+            f"random point modulo p, and the kernel moves {', '.join(free)}, which the balances leave free"
+        )
+        return notes[ci]
+
 
 def _pinned_factor(P, pin, states):
     """The first pinned factor of the balance `P`, else `P`."""
     try:
-        fs = [F for F, _ in spy.factor_list(P)[1] if F.free_symbols & set(states)]
+        fs = [F for F, _ in factor_list(P)[1] if F.free_symbols & set(states)]
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return P

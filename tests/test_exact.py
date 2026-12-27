@@ -18,14 +18,6 @@ REGIME = {"f": ["x = -k*x + b", "z = c*x - d*z"], "g": ["y = s*z"]}
 SCALE = {"x": "x", "z": "z", "b": "b", "c": "0", "s": "-s"}
 
 
-@pytest.fixture
-def without_support_lift(monkeypatch):
-    """The proofs without the lift solved on the support, which proves the directions of the models below."""
-    from symident.detection import fields
-
-    monkeypatch.setattr(fields, "support_lift", lambda *a: None)
-
-
 def test_a_symmetry_and_its_lift_pass():
     assert certify(regime_identities(REGIME, SCALE))["ok"] is True
     assert certify(initial_identities(["x = x0", "z = 0"], dict(SCALE, x0="x0")))["ok"] is True
@@ -37,6 +29,31 @@ def test_the_initial_lift_reads_the_start_on_the_states():
     lift = initial_lift({"T": "T", "k1": "-k1", "k2": "k1"}, ["A = T - B", "B = B"], ["A", "B"])
     assert lift == {"T": "T", "k1": "-k1", "k2": "k1", "A": "A + B"}
     assert initial_lift(SCALE, ["x = x0", "z = 0"], ["x", "z"]) is None
+
+
+def test_an_identity_with_a_root_cancels_by_the_relation_of_the_root():
+    import sympy as spy
+
+    from symident.sym.exact import _zero
+
+    a, b = spy.symbols("a b", positive=True)
+    root = spy.sqrt(a**2 + b / (a + 1))
+    assert _zero((a + root) * (a - root) + b / (a + 1)) is True
+    assert _zero(root - a) is not True
+
+
+def test_the_initial_lift_leaves_a_large_radical_start_unsolved(monkeypatch):
+    import sympy as spy
+
+    from symident.sym import exact
+
+    def solve(*a, **k):
+        raise AssertionError("solved")
+
+    monkeypatch.setattr(exact.spy, "solve", solve)
+    root = "sqrt(" + " + ".join(f"k{i}*T^{i}" for i in range(1, 40)) + ")"
+    assert spy.count_ops(spy.sympify(root)) > exact.RADICAL_SOLVE_CAP
+    assert initial_lift({"T": "T", "k1": "-k1"}, [f"A = {root}"], ["A"]) is None
 
 
 def test_a_wrong_field_fails_with_the_identity_named():
@@ -178,7 +195,7 @@ def test_closed_forms_of_the_symbolic_engine_are_proven():
     assert r.info["rank_status"] == {
         "status": "proven",
         "why": "Lie order proven sufficient, exact kernel",
-        "probability": None,
+        "error_bound": None,
     }
     # exponentials of single coordinates and a logarithm of a number enter as symbols
     m = si.Model({"x": "-exp(lk)*x + exp(lb)"}, {"y": "log10(s*x)"}, trafo={"x": "10^lx", "s": "10^ls"})
@@ -201,8 +218,8 @@ def test_without_a_certified_lie_order_the_symbolic_engine_proves_by_lifts():
     assert st["status"] == "lower bound" and st["why"].endswith("stay below the generic rank")
 
 
-def test_a_direction_of_the_reachable_set_says_why_it_stays_below_exact(without_support_lift):
-    r = si.detect(_fields_model(), reconstruct=True)
+def test_a_direction_of_the_reachable_set_says_why_it_stays_below_exact():
+    r = si.detect(_unlifted_model(), reconstruct=True)
     (p,) = r.info["proof"]
     assert p["reason"].startswith("lift of the closed form: [Y, F] on")
     assert "output is not a polynomial in t" in p["reason"]
@@ -246,29 +263,27 @@ def test_directions_below_exact_get_the_bound():
     # the scaling of the whole model is exact without a field proof
     assert "verified" in {s.level for s in r.symmetries} <= {"exact", "verified"}
     assert {p["reason"] for p in r.info["proof"]} == {"switched off (NOFIELDS)"}
-    assert 0 < r.info["bound"]["probability"] < 1e-5 and r.info["bound"]["points"] == 2
+    assert 0 < r.info["closed_form_bound"]["probability"] < 1e-5 and r.info["closed_form_bound"]["points"] == 2
 
 
-def test_the_regime_detections_of_the_combined_lift_keep_to_their_budget(without_support_lift):
-    m = si.Model(
-        {"A": "-(ka + kb)*A", "B1": "ka*A - k1*B1", "B2": "kb*A - k2*B2", "C": "k3*B1 + k4*B2 - kc*C^2"},
-        {"y": "C"},
-        trafo={"A": "A0", "B1": "0", "B2": "0", "C": "0"},
-        fixed=["A0"],
-    )
+def test_the_regime_detections_of_the_combined_lift_keep_to_their_budget():
+    m = _unlifted_model()
     r = si.detect(m, reconstruct=True, control=si.reconst_control(exact_work_cap=1))
     assert any(lim.startswith("exact proof: work") for lim in r.info["limits"])
     assert all("above exact_work_cap=1" in p["reason"] for p in r.info["proof"])
-    assert [s.level for s in si.detect(m, reconstruct=True).symmetries] == ["exact"]
+    # within the budget the combined lift runs
+    r = si.detect(m, reconstruct=True)
+    assert r.info["limits"] == []
+    assert all("no combination of the regime fields" in p["reason"] for p in r.info["proof"])
 
 
-def test_unproven_directions_are_listed_and_printed_with_their_level(without_support_lift):
-    r = si.detect(_fields_model(), reconstruct=True)
-    assert [s.level for s in r.unproven()] == ["verified"] and r.unproven()[0].explicit
+def test_unproven_directions_are_listed_and_printed_with_their_level():
+    r = si.detect(_unlifted_model(), reconstruct=True)
+    assert [s.level for s in r.unproven] == ["verified"] and r.unproven[0].explicit
     text = repr(r)
     assert "X₁  (verified)" in text and "not proven" in text and "probability at most" in text
     exact = si.detect(si.Model({"x": "k1 - k2*x"}, {"y": "s*x"}), reconstruct=True)
-    assert exact.unproven() == [] and "exact = proven over Q." in repr(exact)
+    assert exact.unproven == [] and "exact = proven over Q." in repr(exact)
 
 
 def test_the_bound_covers_events_after_the_start():
@@ -280,14 +295,14 @@ def test_the_bound_covers_events_after_the_start():
     m = si.Model({"A": "-k*A"}, {"y": "(a + b)*A"}, trafo={"A": "0"}, events=ev)
     with si.switches(NOFIELDS=True):
         r = si.detect(m, reconstruct=True)
-    assert "verified" in [s.level for s in r.unproven()]
-    assert 0 < r.info["bound"]["probability"] < 1e-6
+    assert "verified" in [s.level for s in r.unproven]
+    assert 0 < r.info["closed_form_bound"]["probability"] < 1e-6
     # an event time in the parameters enters the degree as a rational function of them, but the
     # gap order has no rank bound with a moving boundary
     m = si.Model({"A": "-k*A"}, {"y": "(a + b)*A"}, trafo={"A": "0"}, events=[dict(ev[0]), dict(ev[1], time="tau")])
     with si.switches(NOFIELDS=True):
         r = si.detect(m, reconstruct=True)
-    assert r.info["bound"]["degree"] > 0 and r.info["bound"]["probability"] is None
+    assert r.info["closed_form_bound"]["degree"] > 0 and r.info["closed_form_bound"]["probability"] is None
     assert r.info["gap_certified"] is False and any("free symbol" in lim for lim in r.info["limits"])
 
 
@@ -295,7 +310,7 @@ def test_the_bound_holds_in_the_recast_coordinates_of_a_symbolic_exponent():
     m = si.Model({"x": "v*u^n/(K^n + u^n) - d*x", "u": "-e*u"}, {"y": "x"})
     with si.switches(NOFIELDS=True):
         r = si.detect(m, reconstruct=True)
-    assert r.unproven() and 0 < r.info["bound"]["probability"] < 1e-5
+    assert r.unproven and 0 < r.info["closed_form_bound"]["probability"] < 1e-5
     # the lift in the recast states E = u**n, L = log(u) proves it: n*log(u/K) and n*e stay
     assert [s.level for s in si.detect(m, reconstruct=True).symmetries] == ["exact", "exact"]
 
@@ -308,10 +323,10 @@ def test_a_gauged_detection_keeps_the_proofs_and_bound_of_its_second_pass():
         conditions={"rows": ["a", "b"], "cols": {"u": [1, 2]}},
     )
     with si.switches(NOFIELDS=True):
-        r = si.detect(m, reconstruct=True, gauge=None)
-    ver = {tuple(s.support) for s in r.symmetries if s.type == "general" and s.level == "verified"}
+        r = si.detect(m, reconstruct=True, gauge="auto")
+    ver = {tuple(s.support) for s in r.symmetries if s["weights"] is None and s.level == "verified"}
     assert ver and ver <= {tuple(p["support"]) for p in r.info["proof"]}
-    assert 0 < r.info["bound"]["probability"] < 1e-5
+    assert 0 < r.info["closed_form_bound"]["probability"] < 1e-5
 
 
 def test_the_rank_status_says_how_far_the_number_of_directions_holds():
@@ -330,7 +345,7 @@ def test_the_rank_status_says_how_far_the_number_of_directions_holds():
     )
     r = si.detect(m, reconstruct=True)
     st = r.info["rank_status"]
-    assert st["status"] == "verified" and 0 < st["probability"] < 1e-5
+    assert st["status"] == "verified" and 0 < st["error_bound"] < 1e-5
     assert "The rank is verified, not proven" in repr(r)
     r = si.detect(
         si.Model({"x1": "-k*x1 + a*(x2 - x1)", "x2": "-k*x2 + a*(x1 - x2)"}, {"y": "x1"}, trafo={"x1": "1", "x2": "1"}),
@@ -383,7 +398,7 @@ def test_a_gap_order_below_its_bound_leaves_the_rank_a_lower_bound():
     )
     assert r.info["rank_status"] == {
         "status": "lower bound",
-        "probability": None,
+        "error_bound": None,
         "why": "the gap order is not proven sufficient",
     }
     assert any(lim.startswith("gap order: ") for lim in r.info["limits"])
@@ -403,11 +418,11 @@ def test_a_gap_order_below_its_bound_leaves_the_rank_a_lower_bound():
 def test_the_bound_needs_proven_orders():
     for x0 in (None, "0"):
         r = si.detect(_late_switch(x0), reconstruct=True, control=CAP1)
-        assert r.unproven() and r.info["bound"]["probability"] is None
-        assert r.info["bound"]["why"].endswith(", and the check runs at the order reached")
+        assert r.unproven and r.info["closed_form_bound"]["probability"] is None
+        assert r.info["closed_form_bound"]["why"].endswith(", and the check runs at the order reached")
         text = " ".join(repr(r).split())
         assert "checked = in the kernel at random points" in text and "no bound on the chance" in text
-        assert {s.level for s in r.unproven()} == {"checked"}
+        assert {s.level for s in r.unproven} == {"checked"}
 
 
 def _fields_model():
@@ -422,25 +437,34 @@ def _fields_model():
     )
 
 
+def _unlifted_model():
+    # a nonlinear back rate: no lift proves the direction, the invariant fields verify it
+    f = {"A": "-k1*A*B + k2*C^2", "B": "-k1*A*B + k2*C^2", "C": "k1*A*B - k2*C^2"}
+    return si.Model(
+        f,
+        {"Aobs": "alpha*A"},
+        trafo={"k1": "k2*C^2/(A*B)"},
+        events=[{"var": "A", "time": 0, "value": "1", "method": "add"}],
+    )
+
+
 def test_a_direction_through_a_start_event_is_proven_by_the_lift_on_the_support():
     r = si.detect(_fields_model(), reconstruct=True)
     assert [s.level for s in r.symmetries] == ["exact"] and r.info["rank_proof"] == "proven symmetries"
 
 
-def test_a_rank_through_invariant_fields_is_verified(without_support_lift):
-    r = si.detect(_fields_model(), reconstruct=True)
+def test_a_rank_through_invariant_fields_is_verified():
+    r = si.detect(_unlifted_model(), reconstruct=True)
     assert r.info["rank_fields"] == 1 and r.info["rank_proven"] is None
     b = r.info["rank_fields_bound"]
     assert b["prime"] not in PRIMES and b["points"] == 2 and b["degree"] > 0
-    assert r.info["rank_status"]["status"] == "verified" and r.info["rank_status"]["probability"] == b["probability"]
+    assert r.info["rank_status"]["status"] == "verified" and r.info["rank_status"]["error_bound"] == b["probability"]
     assert 0 < b["probability"] < 1e-10
     assert "invariant fields hold the kernel at every order" in " ".join(repr(r).split())
     assert "rank: verified (1 directions, invariant fields at random points, probability" in str(r.summary())
 
 
-def test_a_field_wrong_over_q_but_right_modulo_the_engine_prime_does_not_verify_the_rank(
-    monkeypatch, without_support_lift
-):
+def test_a_field_wrong_over_q_but_right_modulo_the_engine_prime_does_not_verify_the_rank(monkeypatch):
     from symident.detection import fields
     from symident.detection.observability import analysis, proof, reconstruct
 
@@ -456,7 +480,7 @@ def test_a_field_wrong_over_q_but_right_modulo_the_engine_prime_does_not_verify_
     # every module that binds field_setup, so none loaded during the run keeps the patch
     for mod in (fields, analysis, proof, reconstruct):
         monkeypatch.setattr(mod, "field_setup", shifted)
-    r = si.detect(_fields_model(), reconstruct=True)
+    r = si.detect(_unlifted_model(), reconstruct=True)
     assert r.info["rank_fields"] is None and r.info["rank_fields_bound"] is None
     assert "invariant fields" not in r.info["rank_status"]["why"]
 
@@ -612,6 +636,33 @@ def test_a_lift_quadratic_in_the_states_is_solved_on_the_support():
     assert ex["ok"] is True and ex["states"] == {"z": "x**2"}
 
 
+def test_a_transfer_between_copies_of_a_subnetwork_is_lifted_on_the_copies():
+    from symident.detection.fields import exact_direction
+
+    # A and B bind E alike and only their sums are seen: the start moves from B to A along the copies
+    f = [
+        "A = -k1*A*E + k2*AE",
+        "B = -k1*B*E + k2*BE",
+        "AE = k1*A*E - (k2 + k3)*AE",
+        "BE = k1*B*E - (k2 + k3)*BE",
+        "E = -k1*E*(A + B) + k2*(AE + BE) - k4*E",
+    ]
+    ic = ["A = a0", "B = b0", "AE = 0", "BE = 0", "E = e0"]
+    ex = exact_direction(_light(f, ["y = AE + BE", "y2 = E"], ic), {"a0": "1", "b0": "-1"}, [[0]], False)
+    assert ex["ok"] is True and set(ex["states"]) == {"A", "B", "AE", "BE"}
+
+
+def test_a_lift_on_the_set_of_a_first_integral_is_proven_there():
+    from symident.detection.fields import exact_direction
+
+    # the offset takes the total of A and B, which holds only on the solutions from the start
+    f = ["A = -k*A*u + m*B", "B = k*A*u - m*B"]
+    field = {"T0": "-T0", "s": "s", "off": "c*T0"}
+    light = _light(f, ["y1 = off + c*(A + B)", "y2 = s*B"], ["A = T0", "B = 0"])
+    ex = exact_direction(light, field, [[0]], False)
+    assert ex["ok"] is True and ex["states"] == {"A": "-A", "B": "-B"}
+
+
 def test_a_conserved_total_reads_the_initial_value_on_all_its_states():
     regime = ["A = -k1*A + k2*B", "B = k1*A - k2*B"]
     lift = initial_lift({"T": "T", "k1": "-k1", "k2": "k1"}, ["A = T", "B = 0"], ["A", "B"], regime)
@@ -649,6 +700,18 @@ def test_resting_variety_directions_are_exact_with_events_on_a_driven_state(name
     r = _rest_with_events(names, ev)
     assert [d["level"] for d in r.symmetries].count("exact") == len(r.symmetries) >= 3
     assert not r.info["proof"]
+
+
+def test_a_rate_of_a_state_on_the_zero_face_after_the_start_is_exact():
+    # z rests at zero, and the stimulus reaches it only through v, which also rests at zero
+    f = {"x": "a - b*x + kr*z", "z": "kp*stim*v - kz*z", "v": "-kv*v", "stim": "0"}
+    ev = [
+        {"var": "stim", "time": 0, "value": "1", "method": "replace"},
+        {"var": "x", "time": 1, "value": "d1", "method": "add"},
+    ]
+    r = si.detect(si.Model(f, {"y": "s*x"}, events=ev, inputs=["stim"]), equilibrate=True, reconstruct=True, cores=1)
+    assert {"kz": "kz"} in [s.generator for s in r.symmetries]
+    assert [s.level for s in r.symmetries] == ["exact"] * len(r.symmetries)
 
 
 def test_a_field_whose_lines_the_flow_keeps_and_one_whose_bracket_holds_it_are_exact():
@@ -692,7 +755,7 @@ def test_directions_with_an_unknown_input_are_exact_through_their_lines():
     assert [s.level for s in r.symmetries] == ["exact"] * 5
 
 
-def test_an_unknown_input_under_a_log_chart_and_free_powers_is_exact():
+def test_an_unknown_input_under_a_log_recast_and_free_powers_is_exact():
     r = si.detect(
         si.Model(
             {"x1": "k01 + k1/(1 + (x2/(1 + w1))^ntetr) - x1", "x2": "k02 + k2/(1 + (x1/(1 + w2))^nlaci) - x2"},
@@ -746,3 +809,181 @@ def test_a_monomial_of_the_base_functions_past_the_term_products_is_not_formed(m
     monkeypatch.setattr(ioproj, "_JET_PRODUCTS", 8)
     with pytest.raises(ioproj.JetTooLargeError):
         ioproj.products(J, base, [(2, 1)])
+
+
+def test_a_scaling_with_a_radical_start_is_exact_by_a_diagonal_lift():
+    # the start is quasi-homogeneous under the scaling, so the lift xi_x = g x is solved from the regime alone
+    m = si.Model({"x": "b - k*x^2"}, {"y": "s*x"}, trafo={"x": "2*a/(1 + sqrt(1 + 4*k*a))"})
+    r = si.detect(m, reconstruct=True, cores=1)
+    assert r.rank == 3 and [s.level for s in r.symmetries] == ["exact"]
+
+
+def test_a_resting_output_past_the_state_cap_is_proven_without_the_closed_form_of_the_states():
+    import sympy as spy
+
+    from symident.detection.observability.proof import _REST_STATES
+    from symident.sym.exact import affine_in, certify, rate_parametrization, rest_identities_sparse
+
+    n = _REST_STATES + 1
+    xs = spy.symbols(f"x1:{n + 1}")
+    a, k = spy.symbols(f"a1:{n + 1}"), spy.symbols(f"k1:{n + 1}")
+    # a cycle: the balances couple every state, affine in the states
+    F = {xs[i]: a[i] - k[i] * xs[i] + k[i - 1] * xs[i - 1] for i in range(n)}
+    obs = [xs[0] + xs[1]]
+    assert affine_in(list(F.values()), list(xs))
+    par = rate_parametrization(list(F.values()), list(a) + list(k))
+    assert par is not None and len(par["params"]) == n
+    # the inflows and outflows of every state scaled together keep the resting states in place
+    keep = {str(p): str(p) for p in a + k}
+    ids = rest_identities_sparse([(F, list(xs), obs)], keep, par["sub"])
+    assert ids is not None and certify(ids)["ok"] is True
+    # an inflow alone moves the resting states: no proof by this route
+    assert rest_identities_sparse([(F, list(xs), obs)], {"a1": "1"}, par["sub"]) is None
+    assert not affine_in([a[0] - k[0] * xs[0] * xs[1]], list(xs))
+
+
+def test_a_state_its_chain_keeps_at_zero_from_rest_drops_out_of_the_lift():
+    # x1 rests at zero where H = 0 and x2 where H = 1, and no regime produces them there
+    odes = {
+        "x1": "H*(a + b*S) - k*exp(H*d)*x1",
+        "x2": "(1 - H)*(a + b*S) - k*exp(H*d)*xi*x2",
+        "S": "-r*S",
+        "z": "c*(x1 + x2) - g*z",
+    }
+    ev = [{"var": "S", "time": 0, "value": "1", "method": "replace"}]
+    m = si.Model(odes, {"y": "s*z"}, events=ev, conditions={"rows": ["h", "m"], "cols": {"H": [1, 0]}})
+    r = si.detect(m, reconstruct=True, equilibrate=True)
+    assert [s.level for s in r.symmetries] == ["exact"] * 3
+    assert r.info["rank_proof"] == "proven symmetries"
+
+
+def test_a_state_an_event_or_a_regime_moves_off_zero_stays_in_the_lift():
+    from symident.detection.fields import _chain_zeros
+    from symident.sym.parse import model_sympify
+
+    eqs = [{x: model_sympify(e) for x, e in (("x1", "-k*x1"), ("x2", "b*S - k*x2"), ("x3", "-k*x3"))}]
+    ev = [[{"var": "x3", "value": "1"}]]
+    assert _chain_zeros(eqs, [1], [[0]], ev, [["x1", "x2", "x3"]]) == {0: {"x1"}}
+
+
+def test_a_translation_of_starts_is_proven_on_the_totals():
+    odes = {
+        "Fc": "-kIm*Fc + kEx*Fn",
+        "Fn": "kIm*Fc - kEx*Fn - kAs*Fn*P + kDi*C",
+        "P": "kDi*C - kAs*Fn*P",
+        "C": "kAs*Fn*P - kDi*C",
+        "Y": "kSy1 + kSy2*C - d*Y",
+    }
+    m = si.Model(odes, {"y": "Y"}, trafo={"Fc": "fc0", "Fn": "fn0", "P": "p0", "C": "c0", "Y": "0"})
+    r = si.detect(m, reconstruct=True, cores=2)
+    gens = [s for s in r.symmetries if s["weights"] is None]
+    assert len(gens) == 1 and gens[0].level == "exact"
+    assert r.info["rank_status"]["status"] == "proven"
+
+
+def test_an_underdetermined_start_system_is_solved_one_unknown_per_equation():
+    import sympy as spy
+
+    from symident.sym.exact import _solve
+
+    ks = spy.symbols("k0:30")
+    x, y = spy.symbols("x y")
+    big = sum(k for k in ks[3:])
+    eqs = [x - ks[0] * ks[1] / (ks[2] + big), y - ks[2] ** 2 * ks[1]]
+    (sol,) = _solve(eqs, list(ks))
+    assert len(sol) == 2
+    assert all(spy.simplify(e.subs(sol)) == 0 for e in eqs)
+
+
+def test_a_scaling_with_a_weight_in_invariant_parameters_is_exact():
+    # the weight r*s of a is a product of two exponents that the scaling leaves fixed
+    m = si.Model({"x": "-d*x", "y": "a*x^(r*s) - e*y"}, {"o1": "c*x", "o2": "y"})
+    r = si.detect(m, reconstruct=True)
+    scal = [s for s in r.symmetries if "c" in s.support]
+    assert len(scal) == 1 and scal[0].level == "exact"
+
+
+def test_a_scaling_of_the_states_of_one_condition_with_a_weight_in_parameters_is_exact():
+    # g and h act in the second condition only, and the exponent differs: state weights differ between conditions
+    m = si.Model(
+        {"x": "q*p - d*x", "y": "h*a*(x/v)^k - e*y"},
+        {"o1": "s*x", "o2": "y"},
+        trafo={"x": "0", "y": "0"},
+        conditions={"rows": ["A", "B"], "cols": {"q": [1, "g"], "h": [1, "h"], "k": ["k", "k*m"], "s": ["s1", "s2"]}},
+    )
+    r = si.detect(m, reconstruct=True)
+    assert len(r.symmetries) == 3 and all(s.level == "exact" for s in r.symmetries)
+
+
+def test_a_direction_through_a_power_with_an_estimated_exponent_lifts_onto_the_recast_state():
+    # the start of the recast state z^n is an atom of the initial value z0, which the direction moves
+    m = si.Model(
+        {"z": "v0 + b*v1 - k*z", "a": "b*Vp - a*z^n/(Kd^n + z^n)"},
+        {"y1": "s*z", "y2": "a"},
+        trafo={"z": "z0", "a": "a0"},
+    )
+    r = si.detect(m, reconstruct=True, cores=2)
+    gens = [s for s in r.symmetries if "Kd" in s.support]
+    assert len(gens) == 1 and gens[0].level == "exact"
+    assert r.info["rank_status"]["status"] == "proven"
+
+
+def test_the_quotients_by_flint_are_those_of_sympy():
+    import random
+
+    import sympy as spy
+
+    from symident.sym.exact import bounded_cancel, bounded_lcm, solve_square
+
+    x, y, k, V = syms = spy.symbols("x y k V")
+    rng = random.Random(4)
+
+    def poly():
+        return 1 + sum(rng.choice([-3, 1, 2, spy.Rational(1, 2)]) * rng.choice(syms) * rng.choice(syms) for _ in "ab")
+
+    for _ in range(30):
+        a, b, c, d = (poly() for _ in range(4))
+        for e in (a / b + c / d, a * c / (b * c), (x - a) / (a - x)):
+            assert bounded_cancel(e) == spy.cancel(e)
+        assert bounded_lcm(spy.expand(a * c), spy.expand(b * c)) == spy.lcm(spy.expand(a * c), spy.expand(b * c))
+    A, b = spy.Matrix([[x / k, 1, 0], [V, y / (x + k), x], [0, k, 1 / V]]), spy.Matrix([1, x / y, k])
+    assert all(spy.cancel(e) == 0 for e in A * spy.Matrix(solve_square(A, b)) - b)
+
+
+def test_a_zero_test_and_a_degree_need_no_common_denominator():
+    import sympy as spy
+
+    from symident.sym.exact import linear_in, vanishes
+
+    x = spy.Symbol("x")
+    # 2^16 terms over the common denominator
+    s = sum(spy.Symbol(f"V{i}") / (spy.Symbol(f"K{i}") + spy.Symbol(f"s{i}")) for i in range(16))
+    assert vanishes(s) is False and vanishes(x * s - s * x) is True
+    assert linear_in(spy.fraction(spy.together(-x * s))[0], x) is True
+    assert linear_in(x**2 + 1, x) is False and linear_in((x + 1) ** 2 - x**2, x) is True
+    assert vanishes(spy.sqrt(x + 1) ** 3 - (x + 1) * spy.sqrt(x + 1)) is True and vanishes(spy.exp(x) - 1) is False
+
+
+def test_common_roots_away_from_the_axes():
+    import sympy as spy
+
+    from symident.sym.steady import _common_root
+
+    x, y, a, b = spy.symbols("x y a b")
+    assert _common_root(a * x + b, x * y - 1) is True
+    # b (x - 1) = 0 and b (x - 2) = 0 meet at b = 0 only
+    assert _common_root(b * x - b, b * x - 2 * b) is False
+    # x = -b/a leaves the monomial a b^2, or a factor that divides b + a y
+    assert _common_root(a * x + b, a**2 * x**2) is False
+    assert _common_root(a * x + a * y + b, spy.expand((a * y + b) * (y + 1))) is True
+    assert _common_root(a * x + a * y + b, spy.expand((a * y + b) * y)) is False
+
+
+def test_a_large_rational_exponent_is_decided_by_a_value():
+    import sympy as spy
+
+    from symident.sym.exact import vanishes
+
+    a, b = spy.symbols("a b")
+    e = spy.exp(a * spy.log(b) * spy.Rational(10**12 + 1, 10**9 + 7))
+    assert vanishes(e - 1) is False and vanishes(e * b - b * e) is True

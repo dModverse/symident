@@ -1,4 +1,4 @@
-"""The conditions that change the rank: chosen at a random point, with the directions proven on the others."""
+"""The conditions that change the rank: selected at a random point, with the directions proven on the others."""
 
 from fractions import Fraction
 
@@ -6,7 +6,7 @@ import numpy as np
 import sympy as spy
 
 from ... import _core, session, state
-from ...errors import SYMPY_FAILS, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, swallow, sympy_fail
 from ...gfp import PRIMES, random_point
 from ...par import process_map
 from ...sym.parse import model_sympify
@@ -32,7 +32,7 @@ def resting(multi, implicit_steady_state):
 
 
 def eligible(multi, n_gaps, implicit_steady_state):
-    """Whether the conditions are chosen before the analysis: many conditions of one segment each, without unknown
+    """Whether the conditions are selected before the analysis: many conditions of one segment each, without unknown
     inputs or recast atoms, each with the Lie orders at which the coordinates reach the output; at rest without
     conserved totals and without leaves of non-rational terms."""
     tapes = multi.get("tapes") or []
@@ -61,8 +61,9 @@ def _reach(t):
 
 
 def taking_order(tapes):
-    """(order, first): the conditions one of each structure in turn, a structure being the set of coordinates that
-    reach the output; `first` marks the first condition in the order that reaches a coordinate."""
+    """(order, first, count): the conditions one of each structure in turn, a structure being the set of coordinates
+    that reach the output; `first` marks the first condition in the order that reaches a coordinate, `count` is the
+    number of structures."""
     groups = {}
     for i, t in enumerate(tapes):
         groups.setdefault(_reach(t).tobytes(), []).append(i)
@@ -79,9 +80,9 @@ def taking_order(tapes):
 
 
 def choose(multi, cores, nt=None, kept=()):
-    """The conditions whose rows at a random point raise the rank of the rows of the conditions before them, and the
-    first reader of each coordinate (sym_obs_cover), the conditions `kept` first; None where the kernel fails at
-    every point tried."""
+    """The conditions whose rows at a random point increase the rank of the rows of the preceding conditions, and the
+    first condition that depends on each coordinate (sym_obs_cover), with the conditions `kept` first; None where the
+    kernel fails at every point drawn."""
     tapes = multi["tapes"]
     order, first, n_struct = taking_order(tapes)
     if kept:
@@ -119,7 +120,7 @@ def choose(multi, cores, nt=None, kept=()):
 
 def choose_resting(an, order, first, n_struct):
     """choose() for conditions at rest, from the Analysis `an` of all of them: the rows of each condition on the
-    shared coordinates once the resting states of the condition, solved at the point itself, are eliminated; None
+    shared coordinates after elimination of the resting states of the condition, solved at the point itself; None
     where a resting state is not solved."""
     sys, run = an.sys, an.run
     if sys.equil_conds != list(range(len(run.tapes))):
@@ -164,8 +165,8 @@ def choose_resting(an, order, first, n_struct):
 
 
 def restrict(multi, kept):
-    """`multi` with the tapes of the conditions `kept`; the scaling groups of a shared tape are kept whole, so that an
-    exact scaling holds for every condition."""
+    """`multi` with the tapes of the conditions `kept`; the scaling groups of a shared tape are kept whole, so that
+    an exact scaling applies to every condition."""
     out = dict(multi, tapes=[multi["tapes"][i] for i in kept])
     if multi.get("scaling_groups") and not multi.get("scaling_tapes"):
         pos = {c: j for j, c in enumerate(kept)}
@@ -218,7 +219,8 @@ def _proportional_scaling(d, ws, coords):
 
 def _annihilated(multi, conds, fields, nt, cores):
     """Per condition of `conds`, per field, whether the field annihilates every row of the condition up to Lie order
-    `nt` at a random point; None for a field that does not evaluate there."""
+    `nt` at a random point; None for a condition without the rows, None as a whole where a field cannot be evaluated
+    there."""
     znames = list(multi["znames"])
     leaves = list(multi["leaf_names"])
     P = PRIMES[1]
@@ -251,15 +253,14 @@ def _annihilated(multi, conds, fields, nt, cores):
 
 
 def cover(multi, result, kept, cores, rest=None):
-    """The directions of `result`, found on the conditions `kept`, on every other condition of `multi`.
+    """The directions of `result`, determined on the conditions `kept`, checked on every other condition of `multi`.
 
-    A direction is a symmetry of a condition whose output no coordinate of the support reaches, of every condition
-    where the direction is proportional to an exact scaling of the whole model, and where the lift of the closed form
-    is proven on the condition.
-    {"ok": True, "how"} where every direction holds on every condition; {"ok": False, "add"} with the conditions
-    where a direction is not shown; None where a direction has no closed form or no proof on `kept`. With `rest`, the
-    conditions start at rest, and `rest(conds, d)` proves the output identities of `d` at the resting states of the
-    conditions `conds` where a direction has no lift."""
+    A direction is a symmetry of a condition whose output does not depend on a coordinate of the support, of every
+    condition where the direction is proportional to an exact scaling of the whole model, and where the lift of the
+    closed form is proven on the condition. {"ok": True, "how"} where every direction is established on every
+    condition; {"ok": False, "add"} with the conditions where a direction is not established; None where a direction
+    has no closed form or no proof on `kept`. With `rest`, the conditions start at rest, and `rest(conds, d)` proves
+    the output identities of `d` at the resting states of the conditions `conds` where a direction has no lift."""
     dropped = [c for c in range(len(multi["tapes"])) if c not in set(kept)]
     how = {"support": 0, "scaling": 0, "lift": 0, "rest": 0}
     dirs = result.get("non_identifiable") or []
@@ -330,13 +331,13 @@ def cover(multi, result, kept, cores, rest=None):
 
 
 def _holds(out):
-    """Whether a proof result is a success."""
+    """Whether a proof result is successful."""
     return isinstance(out, dict) and out.get("ok") is True
 
 
 def _bisect(conds, proven, cap=_SINGLE):
-    """The conditions of `conds` where `proven(part)` fails on the singleton, by halving the parts that fail; past
-    `cap` failing parts, all conditions of the parts left."""
+    """The conditions of `conds` for which `proven(part)` fails on the singleton, by bisection of the failing parts;
+    beyond `cap` failing parts, all conditions of a failing part."""
     bad, todo = [], [list(conds)]
     while todo:
         part = todo.pop()
@@ -354,7 +355,7 @@ def _bisect(conds, proven, cap=_SINGLE):
 
 def _lifted(multi, pending, dirs, cores, at_rest=False):
     """The directions of `pending` ({direction: conditions}) whose lift of the closed form is proven on all of their
-    conditions at once, `at_rest` where the conditions start at rest."""
+    conditions simultaneously, `at_rest` where the conditions start at rest."""
     from .proof import representatives
 
     out = set()
@@ -365,7 +366,7 @@ def _lifted(multi, pending, dirs, cores, at_rest=False):
     pos = {c: i for i, c in enumerate(conds)}
     try:
         setup = field_setup(sub, [[i] for i in range(len(conds))], cores, fields=[{}])
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "selection proof")
         return out
     try:

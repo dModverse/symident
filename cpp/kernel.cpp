@@ -1,13 +1,13 @@
-// Exact GF(p) kernel for the analytic observability path of detect().
-// Builds the observability-identifiability matrix by a Taylor-mode construction
-// over a finite field (Lie derivatives as truncated power series in time,
-// parameter gradients as forward-mode dual numbers), reduces it, and supports
-// the rational reconstruction used by the Python side. Primes are < 2^31 so
-// residue products stay below 2^62 in uint64; the CRT product of four primes
-// stays below 2^124 in unsigned __int128 (symRatRecon only; compilers without
-// __int128 leave it out and the Python side reconstructs with arbitrary precision).
+// Exact GF(p) kernel for the analytic observability path of detect(). The
+// observability-identifiability matrix is constructed in Taylor mode over a finite field (Lie
+// derivatives as truncated power series in time, parameter gradients as forward-mode dual numbers)
+// and reduced; the kernel also provides the rational reconstruction used by the Python side. Primes
+// are < 2^31, so residue products stay below 2^62 in uint64; the CRT product of four primes stays
+// below 2^124 in unsigned __int128 (symRatRecon only; compilers without __int128 omit it, and the
+// Python side reconstructs with arbitrary precision).
 
 #include "kernel.h"
+#include "omp_guard.h"
 
 #include <vector>
 #include <memory>
@@ -38,8 +38,8 @@ using namespace Rcpp;
 typedef uint64_t u64;
 #if defined(__SIZEOF_INT128__) && !defined(SYMIDENT_NO_INT128)
 #define SYMIDENT_HAVE_INT128 1
-// __int128 (GCC/Clang extension) for the CRT of symRatRecon; __extension__ keeps
-// -Wpedantic quiet without suppressing it globally.
+// __int128 (GCC/Clang extension) for the CRT of symRatRecon; __extension__ suppresses the
+// -Wpedantic diagnostic for these declarations only.
 __extension__ typedef __int128 i128;
 __extension__ typedef unsigned __int128 u128;
 #endif
@@ -82,8 +82,8 @@ struct Barrett {
   }
 };
 
-// Residues below 2^32 multiply within 64 bits (the primes are < 2^31), which a
-// hardware division reduces; an unreduced argument is reduced first. Same value.
+// A product of residues below 2^32 fits into 64 bits (the primes are < 2^31) and is reduced by one
+// hardware division; an unreduced argument is reduced first, with the same result.
 inline u64 mulmod(u64 a, u64 b, u64 p) {
   if (((a | b) >> 32) == 0) return (a * b) % p;
   return ((a % p) * (b % p)) % p;
@@ -101,17 +101,6 @@ u64 powmod(u64 a, u64 e, u64 p) {
 }
 
 inline u64 invmod(u64 a, u64 p) { return powmod(a % p, p - 2, p); }
-
-// The first exception thrown inside an OpenMP loop, rethrown after the loop: an
-// exception that leaves a parallel region terminates the process.
-struct OmpGuard {
-  std::exception_ptr ex;
-  void capture() {
-    #pragma omp critical(omp_guard)
-    { if (!ex) ex = std::current_exception(); }
-  }
-  void rethrow() const { if (ex) std::rethrow_exception(ex); }
-};
 
 // The q-th root of a modulo p for an odd q prime to p - 1, where x -> x^q is a bijection:
 // a^(1/q mod (p - 1)); false when q shares a factor with p - 1.
@@ -164,8 +153,8 @@ inline std::vector<std::string> to_svec(const CharacterVector& v) {
   return o;
 }
 
-// Parse a signed decimal integer to the residue modulo p (handles arbitrary length
-// without overflow); anything but digits after the sign is an error.
+// Residue modulo p of a signed decimal integer of arbitrary length, computed without overflow; any
+// character other than a digit after the sign is an error.
 u64 parse_mod(const std::string& s, u64 p) {
   size_t i = 0;
   bool neg = false;
@@ -208,12 +197,11 @@ inline void dual_mul_acc(u64* o, const u64* X, const u64* Y, int w, u64 p) {
 }
 
 // ---- Multivariate truncated power series over K formal gap lengths ----
-// A "polyseries" is a flat array of nMono monomial coefficients, each a width-w
-// dual number [value, d/dz_1, ...]. Monomials are the multi-indices mu in N^K with
-// total degree |mu| <= Mtot, ordered by increasing total degree. It holds the
-// exact dependence of a propagated state on the (generic) inter-event gap lengths
-// Delta t_i; the rank over GF(p) later treats each monomial as a separate row (a
-// polynomial in the gaps vanishes for generic gaps iff every coefficient does).
+// A "polyseries" is a flat array of nMono monomial coefficients, each a width-w dual number [value,
+// d/dz_1, ...]. Monomials are the multi-indices mu in N^K with total degree |mu| <= Mtot, ordered
+// by increasing total degree. A polyseries represents the exact dependence of a propagated state on
+// the (generic) inter-event gap lengths Delta t_i; in the rank over GF(p) each monomial is a
+// separate row (a polynomial in the gaps vanishes for generic gaps iff every coefficient does).
 struct PolyBasis {
   int K, Mtot, nMono, w;
   int serAxis, Tser;                           // a series axis with a separate order, or -1
@@ -222,15 +210,15 @@ struct PolyBasis {
   std::vector<std::vector<std::pair<int,int> > > decomp;  // decomp[s] = {(a,b): a+b == s}
   std::map<std::vector<int>, int> slotOf;
 
-  // the gap axes within the total degree Mtot, the series axis within Tser
+  // whether mu satisfies the bounds: total degree Mtot on the gap axes, degree Tser on the series axis
   bool within(const std::vector<int>& mu) const {
     int td = 0;
     for (int i = 0; i < K; ++i) if (i != serAxis) td += mu[i];
     return td <= Mtot && (serAxis < 0 || mu[serAxis] <= Tser);
   }
 
-  // slot of idx[a] with `axis` incremented by k (promoting a time-order into a
-  // gap axis), or -1 if it overflows the degree budget
+  // slot of idx[a] with `axis` incremented by k (a time order promoted into a gap axis), or -1 if
+  // the degree bounds are exceeded
   int shiftSlot(int a, int axis, int k) const {
     std::vector<int> mu = idx[a];
     mu[axis] += k;
@@ -257,7 +245,7 @@ struct PolyBasis {
         decomp[s].push_back(std::make_pair(a, b));
       }
   }
-  // emit the K-compositions of `remaining` (total degree d) from axis pos within the budgets
+  // appends the K-compositions of `remaining` (total degree d) from axis pos that satisfy the bounds
   void enumerate(int remaining, int pos, int d, std::vector<int>& mu) {
     if (pos == K - 1) { mu[pos] = remaining; if (within(mu)) idx.push_back(mu); return; }
     for (int v = 0; v <= remaining; ++v) {
@@ -285,8 +273,8 @@ inline void poly_mul_acc(u64* out, const u64* A, const u64* B,
   }
 }
 
-// B = 1 / A as a polyseries of duals (A's constant monomial must have nonzero
-// value). Computed monomial by monomial in increasing total degree.
+// B = 1 / A as a polyseries of duals, computed monomial by monomial in increasing total degree; the
+// constant monomial of A must have a nonzero value.
 inline bool poly_inv(u64* B, const u64* A, const PolyBasis& pb, u64 p) {
   int w = pb.w;
   std::fill(B, B + (size_t)pb.nMono * w, (u64)0);
@@ -312,9 +300,9 @@ inline bool poly_inv(u64* B, const u64* A, const PolyBasis& pb, u64 p) {
   return true;
 }
 
-// B = f(A) for a series A without constant value and f = exp, log(1 + .), sin or cos (the
-// opcode): A is nilpotent, so the Taylor sum ends where A^k vanishes, past the total degree
-// plus one.
+// B = f(A) for a series A with vanishing constant value and f = exp, log(1 + .), sin or cos
+// (selected by the opcode). A is nilpotent, so the Taylor sum terminates where A^k vanishes, beyond
+// the total degree plus one.
 inline bool poly_nilpotent(u64* B, const u64* A, int f, const PolyBasis& pb, u64 p) {
   size_t blk = (size_t)pb.nMono * pb.w;
   if (A[0] % p != 0) return false;
@@ -341,8 +329,8 @@ inline bool poly_nilpotent(u64* B, const u64* A, int f, const PolyBasis& pb, u64
   return true;
 }
 
-// B = sqrt(A) for a series with a residue constant term, from B*B = A monomial by
-// monomial: 2 B_0 B_m = A_m - sum of B_a B_b over a, b != 0.
+// B = sqrt(A) for a series whose constant term is a quadratic residue, computed monomial by
+// monomial from B*B = A: 2 B_0 B_m = A_m - sum of B_a B_b over a, b != 0.
 inline bool poly_sqrt(u64* B, const u64* A, const PolyBasis& pb, u64 p) {
   int w = pb.w;
   std::fill(B, B + (size_t)pb.nMono * w, (u64)0);
@@ -371,8 +359,8 @@ inline bool poly_sqrt(u64* B, const u64* A, const PolyBasis& pb, u64 p) {
   return true;
 }
 
-// B = A^(1/q) for an odd q prime to p - 1, by Newton on B^q = A from the root of the
-// constant term: B <- B - (B^q - A) / (q B^(q - 1)), doubling the exact degree each step.
+// B = A^(1/q) for an odd q prime to p - 1, by Newton iteration on B^q = A from the root of the
+// constant term: B <- B - (B^q - A) / (q B^(q - 1)); each step doubles the exact degree.
 inline bool poly_root(u64* B, const u64* A, u64 q, const PolyBasis& pb, u64 p) {
   int w = pb.w;
   size_t blk = (size_t)pb.nMono * w;
@@ -440,10 +428,11 @@ std::vector<int> rref_mod(std::vector<std::vector<u64> >& A, u64 p) {
   return pivots;
 }
 
-// ---- Reduced echelon basis, rows added a batch at a time ----
-// Basis rows live on the non-pivot columns `cols` (ascending), 1 at the pivot of the row, 0 at the other pivots.
-// A batch is reduced by the basis in parallel, echelonized, and clears the basis at the new pivots; the reduced
-// form of a row space is unique, so the result does not depend on the batching.
+// ---- Reduced echelon basis, extended in batches of rows ----
+// Basis rows are stored on the non-pivot columns `cols` (ascending), with entry 1 at the pivot of the row and 0 at
+// the other pivots. A batch is reduced by the basis in parallel and brought to echelon form, and the new pivot
+// columns are eliminated from the basis. The reduced form of a row space is unique, so the result is independent of
+// the batching.
 struct RrefBasis {
   int nz;
   u64 p;
@@ -455,8 +444,8 @@ struct RrefBasis {
   }
   int rank() const { return (int)piv.size(); }
 
-  // the rows of X (nz residues each, reduced below p) added; X is consumed. With `from`, the indices of the rows
-  // of X that are independent of the basis and of the rows of X before them, ascending
+  // adds the rows of X (nz residues each, reduced below p); X is consumed. `from` receives the ascending
+  // indices of the rows of X that are independent of the basis and of the preceding rows of X
   void add(std::vector<std::vector<u64> >& X, int threads, std::vector<int>* from = nullptr) {
     if (X.empty() || cols.empty()) return;
     int m = (int)X.size(), nf = (int)cols.size(), r = rank();
@@ -494,8 +483,8 @@ struct RrefBasis {
       }
     }
     guard_.rethrow();
-    // echelon of the reduced rows among themselves, a chunk at a time: the rows of a chunk are reduced by
-    // the new rows of the earlier chunks in parallel, then by each other in order
+    // echelon form of the reduced rows among themselves, computed in chunks: the rows of a chunk
+    // are reduced by the new rows of the preceding chunks in parallel, then by each other in order
     std::vector<std::vector<u64> > E;
     std::vector<int> epiv;                       // position in `cols` of each new pivot
     auto reduce_by = [&](std::vector<u64>& y, size_t k0, size_t k1) {
@@ -532,7 +521,7 @@ struct RrefBasis {
     }
     if (E.empty()) return;
     int q = (int)E.size();
-    // the new rows reduced at each other's pivots
+    // mutual reduction of the new rows at the new pivots
     int nThr4 = std::max(1, std::min(threads, q));
     for (int k = 0; k < q; ++k) {
       const u64* ek = E[k].data();
@@ -547,7 +536,7 @@ struct RrefBasis {
           if (ek[n]) el[n] = br.red(el[n] + nfac * ek[n]);
       }
     }
-    // the old rows cleared at the new pivots
+    // elimination of the new pivots from the previous rows
     int nThr2 = std::max(1, std::min(threads, r));
     #pragma omp parallel for num_threads(nThr2) schedule(dynamic, 16) if (nThr2 > 1)
     for (int j = 0; j < r; ++j) {
@@ -561,7 +550,7 @@ struct RrefBasis {
           if (e[n]) bj[n] = br.red(bj[n] + nfac * e[n]);
       }
     }
-    // the new pivots leave the free columns
+    // removal of the new pivots from the free columns
     std::vector<char> isNew(nf, 0);
     for (int k = 0; k < q; ++k) isNew[epiv[k]] = 1;
     std::vector<int> keep;
@@ -582,7 +571,7 @@ struct RrefBasis {
     cols.swap(nc);
   }
 
-  // the basis as full rows ordered by pivot column, as rref_mod returns them
+  // the basis as full rows ordered by pivot column, in the format of rref_mod
   void full(std::vector<std::vector<u64> >& R, std::vector<int>& pivots) const {
     int r = rank();
     std::vector<int> ord(r);
@@ -600,10 +589,10 @@ struct RrefBasis {
 };
 
 // ---- Rank over GF(p)((eps)) of rows truncated at eps^N ----
-// A series row holds nz entries, each a truncated power series: coefficient d of
-// entry c at c*N + d. Rows are reduced with a pivot of minimal valuation over the
-// whole remaining block, which keeps every entry exact modulo eps^N. The number of
-// pivots found is a lower bound of the rank that grows to it with N.
+// A series row has nz entries, each a truncated power series: coefficient d of entry c is stored at
+// c*N + d. Rows are reduced with a pivot of minimal valuation over the whole remaining block, which
+// preserves exactness of every entry modulo eps^N. The number of pivots is a lower bound of the
+// rank and increases to the rank with N.
 inline int ser_val(const u64* a, int n) {
   for (int d = 0; d < n; ++d) if (a[d]) return d;
   return n;
@@ -620,11 +609,11 @@ inline void ser_inv(u64* B, const u64* A, int n, u64 p) {
   }
 }
 
-// In place: the first `rank` rows of A become the echelon rows. Columns with
-// mask[c] == 0 are ignored.
-// With `carry`, the columns outside the mask are updated as well. `prec` is each row's precision
-// (all N when absent); a reduced row is exact to min(prec_i, prec_r), ties in valuation
-// go to the more precise pivot. `cprec` receives the precision in the columns outside the mask.
+// In-place reduction: the first `rank` rows of A become the echelon rows. Columns with mask[c] == 0
+// are ignored; with `carry` they are updated as well, without pivots. `prec` is the precision of
+// each row (all N when absent); a reduced row is exact to min(prec_i, prec_r), and ties in
+// valuation are resolved in favor of the more precise pivot. `cprec` receives the precision in the
+// columns outside the mask.
 int rref_series_mod(std::vector<std::vector<u64> >& A, int nz, int N, u64 p,
                     const std::vector<char>& mask, int threads = 1, bool carry = false,
                     std::vector<int>* prec = nullptr, std::vector<int>* cprec = nullptr) {
@@ -638,11 +627,12 @@ int rref_series_mod(std::vector<std::vector<u64> >& A, int nz, int N, u64 p,
   std::vector<int>& CP = *cprec;
   std::vector<u64> uinv(N);
   std::vector<size_t> nzc;
+  int bvMax = 0;
   auto swapRows = [&](int i, int j) {
     std::swap(A[i], A[j]); std::swap(P[i], P[j]); std::swap(CP[i], CP[j]); };
   while (r < nr) {
     int bi = -1, bc = -1, bv = N;
-    // a row with no entry left in the eligible columns moves behind the active block
+    // a row without a nonzero entry in the eligible columns is moved behind the active block
     for (int i = r; i < nr && !(bv == 0 && P[bi] == N); ) {
       int rv = P[i], rc = -1;
       for (int c = 0; c < nz && rv > 0; ++c) {
@@ -656,6 +646,7 @@ int rref_series_mod(std::vector<std::vector<u64> >& A, int nz, int N, u64 p,
     }
     if (bi < 0) break;
     swapRows(r, bi);
+    bvMax = std::max(bvMax, bv);
     int n = P[r] - bv;
     ser_inv(uinv.data(), A[r].data() + (size_t)bc * N + bv, n, p);
     // below the pivot, used columns are zero and column bc becomes zero
@@ -694,7 +685,7 @@ int rref_series_mod(std::vector<std::vector<u64> >& A, int nz, int N, u64 p,
         }
         std::fill(row + off, row + off + N, (u64)0);
         int CPn = std::min(CP[i], std::min(CPr, nq));
-        // coefficients past the precision are unknown: zero them
+        // coefficients beyond the precision are unknown and set to zero
         if (Pn < N || CPn < N)
           for (int c = 0; c < nz; ++c) {
             int lim = (used[c] && !piv[c]) ? CPn : Pn;
@@ -709,6 +700,8 @@ int rref_series_mod(std::vector<std::vector<u64> >& A, int nz, int N, u64 p,
     used[bc] = 1; piv[bc] = 1;
     ++r;
   }
+  // the unknown part O(eps^P) of a row without pivot is divided by pivots of valuation up to bvMax
+  for (size_t i = r; i < A.size(); ++i) CP[i] = std::max(0, std::min(CP[i], P[i] - bvMax));
   return r;
 }
 
@@ -756,9 +749,9 @@ LSer ls_axpy(const LSer& a, const LSer& b, u64 sgn, u64 p) {
   return o;
 }
 
-// The value at eps = 1 of the series c (n known coefficients) by the smallest Pade form
-// N/D, D(0) = 1, with n at least twice the number of unknowns plus one and every coefficient
-// consistent. False if none exists or D(1) = 0.
+// The value at eps = 1 of the series c (n known coefficients), computed by the smallest Pade form
+// N/D, D(0) = 1, for which n is at least twice the number of unknowns plus one and every
+// coefficient is consistent. False if no such form exists or D(1) = 0.
 static bool pade_at_one(const std::vector<u64>& c, int n, u64 p, u64& val) {
   for (int tot = 0; 2 * (tot + 1) + 1 <= n; ++tot) {
     for (int dd = 0; dd <= tot; ++dd) {
@@ -800,19 +793,20 @@ static bool pade_at_one(const std::vector<u64>& c, int n, u64 p, u64& val) {
   return false;
 }
 
-// Kernel of the series echelon rows U (rank r, entries mod eps^N) at eps = 1: each vector
-// by back substitution in Laurent series from eps^0, accepted only if every entry is a
-// rational function determined by the known coefficients (pade_at_one).
+// Kernel of the series echelon rows U (rank r, row t known mod eps^prec[t], all N when absent) at
+// eps = 1. Each vector is computed by back substitution in Laurent series from eps^0 and accepted
+// only if every entry is a rational function determined by the known coefficients (pade_at_one).
 bool series_kernel_at_one(const std::vector<std::vector<u64> >& U, int r, int nz, int N,
-                          u64 p, std::vector<std::vector<u64> >& K) {
-  std::vector<int> pc(r, -1), pv(r, N);
+                          u64 p, std::vector<std::vector<u64> >& K, const std::vector<int>* prec = nullptr) {
+  std::vector<int> P = prec ? *prec : std::vector<int>(r, N);
+  std::vector<int> pc(r, -1), pv(P.begin(), P.begin() + r);
   std::vector<char> isPiv(nz, 0);
   for (int t = 0; t < r; ++t) {
-    // the pivot of row t: the entry of minimal valuation among columns no earlier
-    // row pivots on, ties to the lowest column (as rref_series_mod chose it)
+    // the pivot of row t: the entry of minimal valuation among the columns without an earlier
+    // pivot, ties to the lowest column (the choice of rref_series_mod)
     for (int c = 0; c < nz; ++c) {
       if (isPiv[c]) continue;
-      int v = ser_val(U[t].data() + (size_t)c * N, N);
+      int v = ser_val(U[t].data() + (size_t)c * N, P[t]);
       if (v < pv[t]) { pv[t] = v; pc[t] = c; }
     }
     if (pc[t] < 0) return false;
@@ -828,11 +822,11 @@ bool series_kernel_at_one(const std::vector<std::vector<u64> >& U, int r, int nz
       LSer acc; acc.lo = 0; acc.prec = LS_EXACT;
       for (int c = 0; c < nz; ++c) {
         if (c == pc[t] || x[c].c.empty()) continue;
-        LSer u; u.lo = 0; u.prec = N;
+        LSer u; u.lo = 0; u.prec = P[t];
         u.c.assign(U[t].begin() + (size_t)c * N, U[t].begin() + (size_t)(c + 1) * N);
         acc = ls_axpy(acc, ls_mul(u, x[c], p), 1, p);
       }
-      int v = pv[t], n = N - v;
+      int v = pv[t], n = P[t] - v;
       std::vector<u64> uinv(n);
       ser_inv(uinv.data(), U[t].data() + (size_t)pc[t] * N + v, n, p);
       LSer ui; ui.lo = -v; ui.prec = n - v; ui.c = uinv;
@@ -849,7 +843,11 @@ bool series_kernel_at_one(const std::vector<std::vector<u64> >& U, int r, int nz
       for (size_t i = 0; i < e.c.size(); ++i)
         if (e.lo + (int)i < e.prec && e.c[i]) deg = e.lo + (int)i - m;
       int known = e.prec >= LS_EXACT ? LS_EXACT : e.prec - m;
-      if (deg < 0) continue;
+      if (deg < 0) {
+        // the zero series counts as a constant with one unknown
+        if (known < 3) return false;
+        continue;
+      }
       if (known >= 2 * (deg + 1) + 1) {
         for (size_t i = 0; i < e.c.size(); ++i)
           if (e.lo + (int)i < e.prec) k1[c] = addmod(k1[c], e.c[i], p);
@@ -864,7 +862,7 @@ bool series_kernel_at_one(const std::vector<std::vector<u64> >& U, int r, int nz
     }
     K.push_back(k1);
   }
-  // the vectors at eps = 1 must stay independent
+  // the vectors at eps = 1 are required to be independent
   std::vector<std::vector<u64> > KK = K;
   if ((int)rref_mod(KK, p).size() != (int)K.size()) return false;
   return true;
@@ -892,9 +890,9 @@ void annihilator_rows(const std::vector<std::vector<u64> >& K, int nz, u64 p,
   R = rows;
 }
 
-// Restrict the gap monomials to the line Delta_i = lineC[i] * eps: rows arrive in
-// groups of nMono (one per monomial of one time-order row) and each group becomes a
-// series row, monomial mu contributing lineC^mu at eps^|mu|.
+// Restriction of the gap monomials to the line Delta_i = lineC[i] * eps. The rows are ordered in
+// groups of nMono (one row per monomial at one time order); each group yields one series row, to
+// which monomial mu contributes lineC^mu at eps^|mu|.
 void rows_to_line(const std::vector<std::vector<u64> >& rows, size_t from,
                   const PolyBasis& pb, const std::vector<u64>& lineC, int nz, int N,
                   u64 p, std::vector<std::vector<u64> >& srows, bool keepZero = false) {
@@ -924,9 +922,9 @@ void rows_to_line(const std::vector<std::vector<u64> >& rows, size_t from,
   }
 }
 
-// Line mode: per group of nMono rows and gap monomial g, one series row holds the
-// coefficient of g + j e_ser in column c at c*N + j. The rows from `from` on are
-// compacted to their gap monomials.
+// Line mode: each group of nMono rows and gap monomial g yields one series row, with the
+// coefficient of g + j e_ser in column c at c*N + j. The rows from index `from` on are compacted to
+// their gap monomials.
 void rows_to_series_axis(std::vector<std::vector<u64> >& rows, size_t from,
                          const PolyBasis& pb, int nz, int N,
                          std::vector<std::vector<u64> >& srows, bool keepZero = false) {
@@ -981,8 +979,8 @@ std::string i128_to_string(i128 v) {
   return s;
 }
 
-// Recover n/d with x = n * d^{-1} (mod M), |n|, |d| <= sqrt(M/2); returns false
-// if no such bounded rational exists.
+// Reconstruction of n/d with x = n * d^{-1} (mod M), |n|, |d| <= sqrt(M/2); false if no such
+// bounded rational number exists.
 bool rational_reconstruct(u128 x, u128 M, i128& num, i128& den) {
   x %= M;
   if (x == 0) { num = 0; den = 1; return true; }
@@ -998,13 +996,17 @@ bool rational_reconstruct(u128 x, u128 M, i128& num, i128& den) {
   if (den < 0) { num = -num; den = -den; }
   u128 an = (u128)(num < 0 ? -num : num);
   if (an > bound || (u128)den > bound) return false;
-  return true;
+  // a common factor contains a prime of M at which the fraction does not reproduce the residue
+  u128 a = an, b = (u128)den;
+  while (b) { u128 r = a % b; a = b; b = r; }
+  return a == 1;
 }
 #endif
 
-// Evaluate the initial-condition tape at time order 0 only. icVal has one width-w
-// dual vector per slot; leaves [0, nLeaves) are pre-filled with their value and
-// dual, instruction i writes slot nLeaves + i. Returns false on a zero reciprocal.
+// Evaluates the initial-condition tape at time order 0. icVal has one width-w dual vector per slot;
+// leaves [0, nLeaves) are initialized with value and dual, instruction i writes slot nLeaves + i.
+// Returns false for a zero reciprocal, a root that is zero or has no residue, exp, log1p, sin or
+// cos of a nonzero value, and any other instruction.
 bool eval_ic_order0(std::vector<std::vector<u64> >& icVal,
                     const std::vector<int>& icOp, const std::vector<int>& icA,
                     const std::vector<int>& icB, const std::vector<u64>& icCval,
@@ -1059,7 +1061,7 @@ bool eval_ic_order0(std::vector<std::vector<u64> >& icVal,
         break;
       }
       case OP_EXPN: case OP_LOG1P: case OP_SINN: case OP_COSN: {
-        // a dual number without value: exp(a) = 1 + a, log(1 + a) = sin(a) = a, cos(a) = 1
+        // a dual number with value zero: exp(a) = 1 + a, log(1 + a) = sin(a) = a, cos(a) = 1
         const u64* pa = icVal[icA[i]].data();
         if (pa[0] % p != 0) return false;
         bool cosine = icOp[i] == OP_COSN;
@@ -1067,6 +1069,8 @@ bool eval_ic_order0(std::vector<std::vector<u64> >& icVal,
         o[0] = icOp[i] == OP_EXPN || cosine ? 1 : 0;
         break;
       }
+      default:
+        return false;
     }
   }
   return true;
@@ -1083,7 +1087,7 @@ bool build_obs_rows(std::vector<std::vector<u64> >& val,
   int m = (int)stateSlots.size();
   std::vector<std::vector<u64> > invA0(nInstr);
   bool fail = false;
-  // values constant in time: zero past order 0, so a product with one takes a single term
+  // values constant in time: zero beyond order 0, so a product with such a value reduces to a single term
   std::vector<char> tconst(instrBase + nInstr, 0);
   {
     std::vector<char> isState(instrBase, 0);
@@ -1139,7 +1143,7 @@ bool build_obs_rows(std::vector<std::vector<u64> >& val,
           break;
         }
         default:
-          fail = true;                      // a power of a state at 0: the polyseries path
+          fail = true;                      // a power of a state at 0 requires the polyseries path
       }
       if (fail) break;
     }
@@ -1164,20 +1168,20 @@ bool build_obs_rows(std::vector<std::vector<u64> >& val,
 }
 
 // ---- Laurent series in time of polyseries blocks ----
-// An output such as a ratio of two states that both start at 0 is analytic for t > 0, but the
-// tape of the output divides by a series without constant value. Such instructions are evaluated after the
-// state recursion, one instruction at a time, as Laurent series: block j is the coefficient of
-// t^(lo + j), every coefficient below t^prec is known, and blocks past c are zero. A reciprocal
-// splits the operand a = t^v0 (U + M) with U a series whose constant block has a unit value
-// (v0 the first order with a nonzero value at the constant monomial) and M the terms below t^v0,
-// which lie in the nilpotent ideal of the dual lanes and the monomials of positive degree:
-// 1/a = t^-v0 U^-1 sum_e (-M U^-1)^e, a finite sum.
+// An output such as a ratio of two states that both start at 0 is analytic for t > 0, but the tape
+// of the output divides by a series with vanishing constant value. Such instructions are evaluated
+// after the state recursion, one at a time, as Laurent series: block j is the coefficient of t^(lo
+// + j), every coefficient below t^prec is known, and blocks beyond c are zero. For a reciprocal,
+// the operand is decomposed as a = t^v0 (U + M). The constant block of the series U has a unit
+// value (v0 is the first order with a nonzero value at the constant monomial), and M consists of
+// the terms below t^v0, which lie in the nilpotent ideal of the dual lanes and the monomials of
+// positive degree: 1/a = t^-v0 U^-1 sum_e (-M U^-1)^e, a finite sum.
 const int LB_EXACT = 1 << 28;
 struct LBlk { int lo, prec; std::vector<u64> c; };
 
 inline int lb_len(const LBlk& a, int blk) { return (int)(a.c.size() / blk); }
 
-// drop leading zero blocks below the precision, so that lo is the valuation
+// removes leading zero blocks below the precision, so that lo is the valuation
 inline void lb_norm(LBlk& a, int blk) {
   int n = lb_len(a, blk), j = 0;
   while (j < n) {
@@ -1235,8 +1239,8 @@ inline LBlk lb_mul(const LBlk& a, const LBlk& b, const PolyBasis& pb, u64 p) {
   return o;
 }
 
-// 1/a, false where no order below the precision has a unit value (more orders are needed) or
-// the constant block cannot be inverted
+// 1/a; false if no order below the precision has a unit value (more orders are required) or the
+// constant block is not invertible
 inline bool lb_inv(LBlk& out, const LBlk& a, const PolyBasis& pb, u64 p) {
   int blk = pb.nMono * pb.w, la = lb_len(a, blk), j0 = -1;
   for (int j = 0; j < la; ++j)
@@ -1265,8 +1269,8 @@ inline bool lb_inv(LBlk& out, const LBlk& a, const PolyBasis& pb, u64 p) {
     LBlk M;
     M.lo = a.lo - v0; M.prec = LB_EXACT;
     M.c.assign(a.c.begin(), a.c.begin() + (size_t)j0 * blk);
-    // M in the dual lanes only squares to zero; with monomials of positive degree the ideal
-    // vanishes past the total degree plus the dual lane
+    // M^2 = 0 if M is confined to the dual lanes; with monomials of positive degree the ideal
+    // vanishes beyond the total degree plus the dual lane
     bool dualOnly = true;
     for (int j = 0; j < j0 && dualOnly; ++j)
       for (int mo = 0; mo < pb.nMono; ++mo)
@@ -1286,16 +1290,15 @@ inline bool lb_inv(LBlk& out, const LBlk& a, const PolyBasis& pb, u64 p) {
   return true;
 }
 
-// Polyseries version of build_obs_rows: every value is a width-(nMono*w) block (a
-// truncated power series in the gap lengths, each monomial a dual). Runs to time
-// order Nrun and emits z-gradient rows for orders 0..Ntemit and all gap monomials.
-// `val` slots are pre-sized to (Nrun+1)*blk with states seeded at order 0.
-// A reciprocal of a series without constant value outside the right-hand sides (an output
-// that is 0/0 at the start) is evaluated after the recursion as a Laurent series; where the
-// truncation needs more orders, the recursion is run again further. Rows of negative order
-// (poles of the dual lanes, e.g. along a state of the start) go to `preRows` as
-// (output, -order, monomial, lanes...); without it, a pole fails. `deferredOut` is set where an
-// instruction is taken as a Laurent series.
+// Polyseries version of build_obs_rows: every value is a width-(nMono*w) block (a truncated power
+// series in the gap lengths, each monomial a dual). The recursion runs to time order Nrun, and
+// z-gradient rows are emitted for orders 0..Ntemit and all gap monomials. `val` slots are pre-sized
+// to (Nrun+1)*blk with states seeded at order 0. A reciprocal of a series with vanishing constant
+// value outside the right-hand sides (an output that is 0/0 at the start) is evaluated after the
+// recursion as a Laurent series; if the truncation requires more orders, the recursion is repeated
+// to a higher order. Rows of negative order (poles of the dual lanes, e.g. along a state of the
+// start) are appended to `preRows` as (output, -order, monomial, lanes...); without this argument,
+// a pole is a failure. `deferredOut` is set if an instruction is evaluated as a Laurent series.
 bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
                          const std::vector<int>& op, const std::vector<int>& a,
                          const std::vector<int>& b, const std::vector<u64>& cval,
@@ -1312,7 +1315,7 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
   int w = pb.w, nM = pb.nMono, blk = nM * w, nz = w - 1;
   std::vector<std::vector<u64> > invA0(nInstr);
   bool fail = false;
-  // instructions the right-hand sides read; the others may be deferred to Laurent series
+  // instructions on which the right-hand sides depend; the others may be deferred to Laurent series
   std::vector<char> fcone(nInstr, 0), deferred(nInstr, 0);
   {
     int nSlot = instrBase + nInstr;
@@ -1327,11 +1330,11 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
   }
   bool anyDeferred = false;
   auto isDef = [&](int slot) { return slot >= instrBase && deferred[slot - instrBase]; };
-  // P = x^a of a state x that starts at 0 (OP_SPOW). With x = c t^k (1 + ...), P = S Q where
-  // S = (c t^k)^a is a formal variable on axis `axis` of the basis and Q = (x / (c t^k))^a a
-  // series; a coefficient of t^n S^m stands for t^(n - k m + k m a). The time index n is the
-  // exponent at a = 1, so S counts k orders and P at order n reads x up to order n: Q follows
-  // from A = x / (c t^k) by n Q_n = A_0^-1 sum_{j=1..n} (a j + j - n) A_j Q_(n-j).
+  // P = x^a of a state x that starts at 0 (OP_SPOW). With x = c t^k (1 + ...), P = S Q where S = (c
+  // t^k)^a is a formal variable on axis `axis` of the basis and Q = (x / (c t^k))^a a series; a
+  // coefficient of t^n S^m represents t^(n - k m + k m a). The time index n is the exponent at a =
+  // 1, so S accounts for k orders and P at order n depends on x up to order n. Q is computed from A
+  // = x / (c t^k) by n Q_n = A_0^-1 sum_{j=1..n} (a j + j - n) A_j Q_(n-j).
   struct SPowAx {
     int axis, kv;
     std::vector<u64> c, cinv, ex, A0inv;
@@ -1360,10 +1363,10 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
     o[0] = vi;
     for (int c = 1; c < w; ++c) o[c] = submod(0, mulmod(x[c], vi2, p), p);
   };
-  // Lane ranges: [lo, hi) of the nonzero dual lanes of a value at one order and
-  // monomial, found when first read (a value is final once an instruction reads it).
-  // Products run over these ranges only and add unreduced: each product is below
-  // p^2 < 2^62, the sum is kept below a multiple of p under 2^63 and reduced once.
+  // Lane ranges: [lo, hi) of the nonzero dual lanes of a value at one order and monomial,
+  // determined at the first read (a value is final once an instruction reads it). Products are
+  // restricted to these ranges and accumulated unreduced: each product is below p^2 < 2^62, the sum
+  // is kept below a multiple of p under 2^63 and reduced once.
   int nVal = (int)val.size();
   std::vector<std::vector<int> > rlo(nVal), rhi(nVal);
   auto rangeOf = [&](int v, int k, int mo, int& lo, int& hi) {
@@ -1380,9 +1383,9 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
   const u64 LIM = (((u64)1 << 63) / p) * p;
   const Barrett br(p);
   std::vector<u64> acc(blk);
-  // values constant in time: the leaves (slots below instrBase that hold no state) and the
-  // instructions formed from them alone. Their coefficients past time order 0 are zero, so a
-  // product with one takes a single term and the instruction is not formed again.
+  // values constant in time: the leaves (slots below instrBase without a state) and the instructions formed
+  // from them alone. The coefficients beyond time order 0 are zero, so a product with such a value reduces to
+  // a single term and the instruction is evaluated only at order 0.
   std::vector<char> tconst(nVal, 0);
   {
     std::vector<char> isState(instrBase, 0);
@@ -1476,12 +1479,12 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
           if (k == 0) x.ex.assign(ev, ev + w);
           else
             for (int c = 0; c < blk; ++c)
-              if (ev[(size_t)k * blk + c]) { fail = true; break; }   // the exponent is constant
+              if (ev[(size_t)k * blk + c]) { fail = true; break; }   // the exponent must be constant in time
           if (fail) break;
           const u64* xb = val[a[i]].data() + (size_t)k * blk;
           if (x.kv < 0) {
             if (xb[0] % p == 0) {
-              // below the first order with a value, a dual or another axis is not generic
+              // a dual or another axis below the first order with a value is not generic
               for (int c = 0; c < blk; ++c) if (xb[c]) { fail = true; break; }
               break;
             }
@@ -1582,11 +1585,12 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
       LBlk r;
       if (op[i] == OP_ADD) r = lb_add(get(a[i]), get(b[i]), blk, p);
       else if (op[i] == OP_MUL) r = lb_mul(get(a[i]), get(b[i]), pb, p);
+      else if (op[i] != OP_INV) return false;
       else if (!lb_inv(r, get(a[i]), pb, p)) { more = true; break; }
       L[instrBase + i] = r;
     }
-    // every output known below the order `need` (Nrun + 1 of the first call), else the
-    // recursion runs further
+    // every output must be known below the order `need` (Nrun + 1 of the first call); otherwise the
+    // recursion is repeated to a higher order
     int deficit = 0;
     if (more) deficit = Nrun + 1;
     else
@@ -1619,7 +1623,7 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
         if (t >= 0) { std::copy(src, src + blk, g + (size_t)t * blk); continue; }
         for (int mo = 0; mo < nM; ++mo) {
           if (src[(size_t)mo * w] % p) return false;   // a pole of the value: no series
-          // keyed by output, order and monomial, so that column blocks can be joined
+          // keyed by output, order and monomial for the assembly of column blocks
           std::vector<u64> row(nz + 3);
           row[0] = (u64)gi; row[1] = (u64)(-t); row[2] = (u64)mo;
           bool nzr = false;
@@ -1635,12 +1639,12 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
   if (preRows)
     for (auto& r : negRows) preRows->push_back(std::move(r));
   if (!sp.empty()) {
-    // the coefficient d of t^n S^m in the expansion of an output stands for d c^(m a)
-    // t^(n - k m + k m a), with the gradient c^(m a) (grad d + m d (a grad c / c + log c grad a))
-    // plus m k d log t grad a. Exponents with distinct (n, m) are independent functions for
-    // generic a, so the rows are the gradients with log c grad a dropped against the rows
-    // grad a of the log t terms, which the coefficients with m > 0 give. Rows run by output
-    // and monomial, then order, and each power adds one output of rows grad a.
+    // the coefficient d of t^n S^m in the expansion of an output represents d c^(m a) t^(n - k m +
+    // k m a), with the gradient c^(m a) (grad d + m d (a grad c / c + log c grad a)) plus m k d log
+    // t grad a. Exponents with distinct (n, m) are independent functions for generic a. The rows
+    // are therefore the gradients without the term log c grad a, which is eliminated by the rows
+    // grad a of the log t terms; the latter arise from the coefficients with m > 0. Rows are
+    // ordered by output and monomial, then by order, and each power adds one output of rows grad a.
     int nS = (int)sp.size();
     std::vector<int> firstK(nS, -1);
     std::vector<std::vector<u64> > pat;
@@ -1671,7 +1675,7 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
           rows.push_back(row);
         }
     }
-    // the rows grad a stand for the log t terms only where those span every power that occurs
+    // the rows grad a represent the log t terms only if the latter span every power that occurs
     std::vector<int> occ;
     for (int j = 0; j < nS; ++j) if (firstK[j] >= 0) occ.push_back(j);
     if (!occ.empty()) {
@@ -1713,12 +1717,12 @@ bool build_obs_rows_poly(std::vector<std::vector<u64> >& val,
   return true;
 }
 
-// One condition's tape as thread-safe plain C++: instructions and slots as ints,
-// constants and the IC map as decimal strings, an optional steady-state seed
-// icSeed as raw ints. Constants are reduced per prime in build_one_condition, so
-// one extraction serves every prime (the batch path relies on this).
-// A condition of a shared tape sets leaves: leaf ovSlot[i] takes the value and duals of leaf
-// ovSrc[i], or the constant ovNum[i]/ovDen[i] where ovSrc[i] < 0.
+// The tape of one condition in plain C++ types for thread-safe access: instructions and slots as
+// ints, constants and the IC map as decimal strings, an optional steady-state seed icSeed as raw
+// ints. Constants are reduced per prime in build_one_condition, so one extraction is valid for
+// every prime, as required by the batch path. A condition of a shared tape replaces leaves: leaf
+// ovSlot[i] is assigned the value and duals of leaf ovSrc[i], or the constant ovNum[i]/ovDen[i] if
+// ovSrc[i] < 0.
 struct CondRaw {
   std::vector<int> op, a, b, stateSlots, fOut, gOut, icLeaf, icOp, icA, icB, icOut;
   std::vector<std::string> cnum, cden, icCnum, icCden, icNum, icDen;
@@ -1759,8 +1763,8 @@ CondRaw extract_cond_raw(List tp, int nStates, int w) {
   return cd;
 }
 
-// The tapes of a call. A tape with an entry `base` holds the arrays of the earlier tape `base` and
-// only the leaves it sets, so that the arrays of a shared tape are read once.
+// The tapes of a call. A tape with an entry `base` refers to the arrays of the earlier tape `base`
+// and stores only the replaced leaves, so that the arrays of a shared tape are extracted once.
 struct TapeSet {
   std::vector<CondRaw> td;
   std::vector<int> base;
@@ -1782,7 +1786,7 @@ struct TapeSet {
     }
   }
   int size() const { return (int)td.size(); }
-  // tape t, assembled in `tmp` where it holds the arrays of a base
+  // tape t; a tape that refers to a base is assembled in `tmp`
   const CondRaw& get(int t, CondRaw& tmp) const {
     if (base[t] == t) return td[t];
     tmp = td[base[t]];
@@ -1792,7 +1796,7 @@ struct TapeSet {
   }
 };
 
-// The leaves of a condition: the shared leaf values with the leaves the condition sets replaced.
+// The leaves of a condition: the shared leaf values with the condition-specific replacements.
 struct LeafView {
   const std::vector<std::vector<u64> >& base;
   std::vector<int> at;
@@ -1820,8 +1824,8 @@ LeafView cond_leaves(const CondRaw& cd, const std::vector<std::vector<u64> >& le
   return v;
 }
 
-// The constants of a condition's tape modulo p and the start of each state as a dual of width w.
-// False on a vanishing denominator of a start value.
+// The constants of a condition's tape modulo p and the initial value of each state as a dual of
+// width w. False on a vanishing denominator of an initial value.
 bool cond_start(const CondRaw& cd, const std::vector<std::vector<u64> >& leafVal,
                 int nLeaves, int nStates, int w, u64 p, std::vector<u64>& cval,
                 std::vector<std::vector<u64> >& st0) {
@@ -1839,7 +1843,7 @@ bool cond_start(const CondRaw& cd, const std::vector<std::vector<u64> >& leafVal
     for (int i = 0; i < nIc; ++i)
       if (cd.icOp[i] == OP_CONST)
         icCval[i] = reduce_rational(cd.icCnum[i], cd.icCden[i], p);
-    // the leaves the initial-value tape reads
+    // the leaves that enter the initial-value tape
     icVal.assign(nLeaves + nIc, std::vector<u64>());
     auto need = [&](int s) { if (s >= 0 && s < nLeaves && icVal[s].empty()) icVal[s] = lv[s]; };
     for (int i = 0; i < nIc; ++i) {
@@ -1876,10 +1880,10 @@ bool cond_start(const CondRaw& cd, const std::vector<std::vector<u64> >& leafVal
   return true;
 }
 
-// Build one condition's observability rows at a single point/prime. leafVal holds
-// each leaf's value and dual already reduced mod p; the tape and IC constants are
-// reduced from their strings here, so the same CondRaw serves any prime. Returns
-// false on a vanishing denominator (tape reciprocal or reciprocal IC).
+// The observability rows of one condition at a single point and prime. leafVal contains the value
+// and dual of each leaf, already reduced mod p; the tape and IC constants are reduced from the
+// decimal strings here, so the same CondRaw is valid for any prime. Returns false on a vanishing
+// denominator of an initial value or a tape reciprocal without a Laurent series.
 bool build_one_condition(const CondRaw& cd,
                          const std::vector<std::vector<u64> >& leafVal,
                          int nLeaves, int nStates, int nz, int w, int Nt, u64 p,
@@ -1901,13 +1905,13 @@ bool build_one_condition(const CondRaw& cd,
     for (int c = 0; c < w; ++c) val[cd.stateSlots[i]][c] = st0[i][c];
 
   if (laurent) {
-    // one axis per power of a state at 0, within the total degree Nt (a power counts at
-    // least one order)
+    // one axis per power of a state at 0, within the total degree Nt (a power accounts for at least
+    // one order)
     int nS = 0;
     for (int i = 0; i < nInstr; ++i) if (cd.op[i] == OP_SPOW) ++nS;
     PolyBasis pb(nS > 0 ? nS : 1, nS > 0 ? Nt : 0, w);
     if (pb.nMono > 1) {
-      // the seeds at order 0 sit at monomial 0 of a wider block
+      // the seeds at order 0 are placed at monomial 0 of a wider block
       size_t blk = (size_t)pb.nMono * w;
       for (int sl = 0; sl < S; ++sl) {
         std::vector<u64> wide((size_t)(Nt + 1) * blk, 0);
@@ -1922,12 +1926,12 @@ bool build_one_condition(const CondRaw& cd,
   if (build_obs_rows(val, cd.op, cd.a, cd.b, cval, instrBase, cd.stateSlots,
                      cd.fOut, cd.gOut, nz, w, Nt, p, outRows))
     return true;
-  // a reciprocal without constant value: the polyseries path takes it as a Laurent series
+  // a reciprocal with vanishing constant value is evaluated as a Laurent series on the polyseries path
   return build_one_condition(cd, leafVal, nLeaves, nStates, nz, w, Nt, p, outRows, true);
 }
 
-// SYMIDENT_KERNEL_MODE: `forward` or `reverse` fixes the mode of the rows, `check` builds a call in
-// both and requires equal rows; otherwise the mode that sweeps fewer residues.
+// SYMIDENT_KERNEL_MODE: `forward` or `reverse` determines the mode of the rows, `check` builds a call in both
+// modes and requires equal rows; by default the mode that sweeps fewer residues is selected.
 enum { KM_AUTO, KM_FORWARD, KM_REVERSE, KM_CHECK };
 int kernel_mode() {
   const char* e = std::getenv("SYMIDENT_KERNEL_MODE");
@@ -1938,7 +1942,7 @@ int kernel_mode() {
   return KM_AUTO;
 }
 
-// rows of the two modes, equal modulo p, or an error naming the call
+// Requires the rows of the two modes to be equal modulo p; throws an error that names the call otherwise.
 void require_same_rows(const std::vector<std::vector<u64> >& fw,
                        const std::vector<std::vector<u64> >& rv, u64 p, const char* what) {
   bool same = fw.size() == rv.size();
@@ -1957,8 +1961,8 @@ inline void axpy_mod(u64* dst, const u64* src, u64 c, int n, const Barrett& br) 
 }
 
 // ---- Reverse mode of build_one_condition ----
-// A pass of the values alone, then adjoint sweeps over blocks of rows. Row r is output r % nOut at
-// order Nt - r / nOut, so the sweep down from order j covers a prefix of the rows.
+// One pass computes the values alone, followed by adjoint sweeps over blocks of rows. Row r is output r %
+// nOut at order Nt - r / nOut, so the sweep down from order j covers a prefix of the rows.
 struct RevPass {
   int nOut = 0, Nt = 0, S = 0, nMarked = 0;
   std::vector<std::vector<u64> > v;                     // Taylor values per slot
@@ -1970,15 +1974,15 @@ struct RevPass {
 
 enum { REV_OK, REV_FAIL, REV_FORWARD };
 
-// The orders ii of A in sum_ii A_ii B_(k-ii) where neither factor vanishes for being constant in time
+// The orders ii of A in sum_ii A_ii B_(k-ii) at which neither factor vanishes by constancy in time
 inline void conv_range(bool ca, bool cb, int k, int& j0, int& j1) {
   j0 = cb ? k : 0;
   j1 = ca ? 0 : k;
 }
 
-// The values and the adjoint cells of the reverse mode. REV_FAIL on a vanishing denominator of a
-// start value; REV_FORWARD for an operation other than CONST/ADD/MUL/INV or a reciprocal without
-// value at order 0, which the forward mode takes as a Laurent series.
+// The values and the adjoint cells of the reverse mode. REV_FAIL on a vanishing denominator of an
+// initial value; REV_FORWARD for an operation other than CONST/ADD/MUL/INV or a reciprocal with
+// value zero at order 0, which the forward mode evaluates as a Laurent series.
 int rev_values(const CondRaw& cd, const std::vector<std::vector<u64> >& leafVal,
                int nLeaves, int nStates, int w, int Nt, u64 p, RevPass& rp) {
   int nInstr = (int)cd.op.size(), instrBase = nLeaves + nStates;
@@ -2062,8 +2066,8 @@ int rev_values(const CondRaw& cd, const std::vector<std::vector<u64> >& leafVal,
       rp.nsq[i][k] = submod(0, s, p);
     }
   }
-  // the cells an adjoint reaches: a leaf or a start with a dual at order 0, a state past order 0,
-  // an instruction that is not a constant, past order 0 only where it varies in time
+  // the cells reached by an adjoint: a leaf or an initial state with a dual at order 0, a state
+  // beyond order 0, a non-constant instruction, beyond order 0 only if it varies in time
   auto live = [&](int s, int k) {
     if (s < instrBase) return isState[s] ? (k > 0 || !rp.d0[s].empty()) : (k == 0 && !rp.d0[s].empty());
     if (cd.op[s - instrBase] == OP_CONST) return false;
@@ -2106,7 +2110,7 @@ int rev_values(const CondRaw& cd, const std::vector<std::vector<u64> >& leafVal,
 }
 
 // The adjoint sweep over rows [r0, r1) of the order-descending numbering; `out` receives the
-// entries of each row over the nz columns.
+// entries of each row in the nz columns.
 void rev_sweep(const CondRaw& cd, const RevPass& rp, int nLeaves, int nStates, int nz,
                u64 p, int r0, int r1, std::vector<std::vector<u64> >& out) {
   int B = r1 - r0, Nt = rp.Nt, N1 = Nt + 1, nOut = rp.nOut;
@@ -2173,8 +2177,8 @@ void rev_sweep(const CondRaw& cd, const RevPass& rp, int nLeaves, int nStates, i
 
 double chain_block_bytes();
 
-// The rows of build_one_condition in reverse mode, in the order of the forward mode; REV_FAIL and
-// REV_FORWARD as rev_values.
+// The rows of build_one_condition computed in reverse mode, in the order of the forward mode;
+// REV_FAIL and REV_FORWARD as in rev_values.
 int build_one_condition_reverse(const CondRaw& cd,
                                 const std::vector<std::vector<u64> >& leafVal,
                                 int nLeaves, int nStates, int nz, int Nt, u64 p,
@@ -2184,8 +2188,8 @@ int build_one_condition_reverse(const CondRaw& cd,
   if (st != REV_OK) return st;
   int nRows = rp.nOut * (Nt + 1);
   if (nRows == 0) return REV_OK;
-  // rows per block: split over the threads, and bounded so that one block's adjoints stay within
-  // the budget of chain_block_bytes()
+  // rows per block: distributed over the threads and bounded so that the adjoints of one block stay
+  // within the budget of chain_block_bytes()
   double perRow = std::max(1.0, (double)rp.nMarked * 8.0);
   int Bmem = std::max(1, (int)(chain_block_bytes() / perRow));
   int Bt = threads > 1 ? (nRows + threads - 1) / threads : nRows;
@@ -2218,15 +2222,15 @@ bool reverse_pays(size_t nOut, int nz, int Nt) {
   return (double)nOut * (Nt + 2) < (double)(nz + 1);
 }
 
-// build_one_condition over column blocks on `threads` threads: each block holds the
-// value and a separate range of dual lanes, the rows are assembled over all columns. A steady-state
-// seed is laid out over all columns, so a seeded condition is built unblocked.
+// build_one_condition over column blocks on `threads` threads: each block contains the value and a
+// separate range of dual lanes, and the rows are assembled over all columns. A steady-state seed is
+// stored over all columns, so a seeded condition is built without blocks.
 bool build_one_condition_forward(const CondRaw& cd,
                                  const std::vector<std::vector<u64> >& leafVal,
                                  int nLeaves, int nStates, int nz, int Nt, u64 p,
                                  std::vector<std::vector<u64> >& outRows, int threads) {
-  // lanes per block: split over the threads, and bounded so that one block's Taylor
-  // values stay within the budget of chain_block_bytes()
+  // lanes per block: distributed over the threads and bounded so that the Taylor values of one
+  // block stay within the budget of chain_block_bytes()
   double perLane = (double)(nLeaves + nStates + cd.op.size()) * (Nt + 1) * 8.0;
   int Bmem = std::max(1, (int)(chain_block_bytes() / perLane) - 1);
   int nbT = std::min(threads, nz / 16);
@@ -2296,9 +2300,9 @@ bool build_one_condition_blocked(const CondRaw& cd,
   return true;
 }
 
-// One chain segment in thread-safe plain C++: the regime-substituted tape, the
-// reduced constants, and the optional first-segment steady-state seed, IC tape
-// and state-dose event map. Constants are reduced against the single call prime.
+// One chain segment in plain C++ types for thread-safe access: the regime-substituted tape, the
+// reduced constants, and optionally the steady-state seed or IC tape of the first segment and the
+// state-dose event map. Constants are reduced modulo the single prime of the call.
 struct SegRaw {
   std::vector<int> op, a, b, stateSlots, fOut, gOut;
   std::vector<u64> cval;
@@ -2313,9 +2317,9 @@ struct SegRaw {
   std::vector<u64> tmCval;
 };
 
-// A tape whose slots below `base` are leaves and states, rewritten to read leaf slot[i] from leaf
-// src[i], or from the constant cv[i] where src[i] < 0: the constants become instructions ahead of the
-// others. `outs` are further slot arrays of the tape, remapped alike.
+// Rewrites a tape whose slots below `base` are leaves and states: leaf slot[i] is replaced by leaf
+// src[i], or by the constant cv[i] if src[i] < 0, and the constants are prepended to the
+// instructions. `outs` are further slot arrays of the tape, remapped likewise.
 void rebind_leaves(std::vector<int>& op, std::vector<int>& a, std::vector<int>& b,
                    std::vector<u64>& cval, int base, const std::vector<int>& slot,
                    const std::vector<int>& src, const std::vector<u64>& cv,
@@ -2407,7 +2411,7 @@ SegRaw extract_seg_raw(List seg, int nLeaves, int nStates, int w, u64 p) {
         s.tmCval[i] = reduce_rational(tcn[i], tcd[i], p);
   }
   if (seg.containsElementNamed("leaf_slot")) {
-    // the leaves a condition of a shared tape sets
+    // the leaves replaced by a condition of a shared tape
     std::vector<int> slot = to_ivec(seg["leaf_slot"]), src = to_ivec(seg["leaf_src"]);
     std::vector<std::string> num = to_svec(seg["leaf_num"]), den = to_svec(seg["leaf_den"]);
     std::vector<u64> cv(slot.size(), 0);
@@ -2423,8 +2427,9 @@ SegRaw extract_seg_raw(List seg, int nLeaves, int nStates, int w, u64 p) {
   return s;
 }
 
-// A straight-line tape (CONST/ADD/MUL/INV) evaluated on polyseries blocks at time order
-// 0: V holds one block per slot, leaves [0, nLeaves) filled. False on a zero reciprocal.
+// Evaluates a straight-line tape (CONST/ADD/MUL/INV, roots, and exp, log1p, sin, cos of a series with
+// vanishing constant value) on polyseries blocks at time order 0. V contains one block per slot, with the
+// leaves [0, nLeaves) initialized. False on a zero reciprocal or a root without a residue.
 bool eval_tape_poly(std::vector<std::vector<u64> >& V, const std::vector<int>& op,
                     const std::vector<int>& a, const std::vector<int>& b,
                     const std::vector<u64>& cval, int nLeaves, const PolyBasis& pb,
@@ -2450,9 +2455,9 @@ bool eval_tape_poly(std::vector<std::vector<u64> >& V, const std::vector<int>& o
   return true;
 }
 
-// What the reverse mode reads of a value pass of a chain: per segment the Taylor values of every
-// slot, the orders run and whether a boundary row follows; per boundary the start of the next
-// segment before the events; whether an instruction was taken as a Laurent series.
+// Results of the value pass of a chain that the reverse mode requires: per segment the Taylor values of every
+// slot, the computed order and whether a boundary row follows; per boundary the start of the next segment
+// before the events; whether an instruction was evaluated as a Laurent series.
 struct ChainTrace {
   std::vector<std::vector<std::vector<u64> > > val;
   std::vector<int> nrun;
@@ -2461,10 +2466,10 @@ struct ChainTrace {
   char deferred = 0;
 };
 
-// Build one condition's chain (all segments) at a single point/prime, propagating
-// the state across each gap as a formal power series and applying state-dose
-// events to the propagated state. leafPt holds the leaf residues; the z-leaves seed a dual
-// unit. Returns false on a vanishing denominator. Reads only flat vectors, so threads may call it.
+// The rows of the chain of one condition (all segments) at a single point and prime. The state is propagated
+// across each gap as a formal power series, and state-dose events are applied to the propagated state. leafPt
+// contains the leaf residues; the z-leaves are seeded with unit duals. Returns false on a vanishing
+// denominator. Only flat vectors are read, so the function can be called from threads.
 bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
                      int nz, int w, const std::vector<int>& dualCol,
                      const std::vector<int>& leafPt, int Nt, int Mtot, u64 p,
@@ -2477,8 +2482,8 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
   int instrBase = nLeaves + nStates;
   int nSeg = (int)segs.size();
   int K = nSeg - 1; if (K < 1) K = 1;
-  // a continuation series in the leaves (coefficients of eps^1..eps^T) on one more axis,
-  // read on the line with coefficient 1; in line mode that axis has a separate order Tser
+  // a continuation series in the leaves (coefficients of eps^1..eps^T) on one additional axis,
+  // evaluated on the line with coefficient 1; in line mode that axis has a separate order Tser
   int serAxis = -1;
   if (ser) { serAxis = K; K += 1; }
   bool lineMode = ser && Tser >= 0;
@@ -2501,7 +2506,7 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
         leafVal[L][(size_t)pb.slotOf.at(mu) * w] = (*ser)[L][j - 1] % p;
       }
   }
-  // in line mode an event time must not move along the line: the gaps stay formal
+  // in line mode an event time must be constant along the line, since the gaps remain formal
   if (lineMode)
     for (int sj = 0; sj < nSeg; ++sj) {
       const SegRaw& sg = segs[sj];
@@ -2514,8 +2519,8 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
         if (pb.idx[mo][serAxis] > 0 && tv[(size_t)mo * w]) return false;
     }
 
-  // each segment's left boundary time with duals; the gaps between them set the
-  // line Delta_i = lineC[i] * eps along which the rank is taken
+  // the left boundary time of each segment with duals; the gaps between them define the line
+  // Delta_i = lineC[i] * eps along which the rank is computed
   std::vector<std::vector<u64> > tau(nSeg, std::vector<u64>(w, 0));
   std::vector<char> moves(nSeg, 0);
   for (int sj = 0; sj < nSeg; ++sj) {
@@ -2529,7 +2534,7 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
     tau[sj] = tmVal[sg.tmOut[0]];
     for (int c = 1; c < w; ++c) if (tau[sj][c]) moves[sj] = 1;
   }
-  // with a column block, which boundaries move is decided over all columns
+  // for a column block, the moving boundaries are determined over all columns
   if (movesIn) moves = *movesIn;
   bool anyMoves = false;
   for (int sj = 0; sj < nSeg; ++sj) if (moves[sj]) anyMoves = true;
@@ -2539,16 +2544,17 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
     lineC[i] = submod(tau[i + 1][0], tau[i][0], p);
     if (!lineC[i]) return false;
   }
-  // a moving boundary needs one time order more, for the time derivative
-  // output jet just before a moving boundary, continued in the old regime
+  // output jet immediately before a moving boundary, continued in the preceding regime
   std::vector<std::vector<u64> > leftJet;
 
+  if (nSeg > 0 && nStates > 0 && !segs[0].hasIcSeed && !segs[0].hasIcTape) return false;   // no start
   std::vector<std::vector<u64> > carry;
   for (int sj = 0; sj < nSeg; ++sj) {
     const SegRaw& seg = segs[sj];
     int nInstr = (int)seg.op.size();
     int Sn = instrBase + nInstr;
     int NtS = Nt;
+    // a moving boundary requires one additional time order for the time derivative
     int Nrun = (NtS > Mtot ? NtS : Mtot) + (anyMoves ? 1 : 0);
     std::vector<std::vector<u64> > val(Sn, std::vector<u64>((size_t)(Nrun + 1) * blk, 0));
     for (int L = 0; L < nLeaves; ++L)
@@ -2591,8 +2597,8 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
     bool keepZero = lane != nullptr || keepZeroSer;
     if (lineMode) rows_to_series_axis(rows, from, pb, nz, Ns, srows, keepZero);
     else rows_to_line(rows, from, pb, lineC, nz, Mtot + 1, p, srows, keepZero);
-    // where the output is not analytic across a moving boundary, the boundary time is
-    // itself read off the output: the gradient of the boundary time joins the rows
+    // if the output is not analytic across a moving boundary, the output determines the boundary
+    // time, and the gradient of the boundary time is added to the rows
     bool kink = false;
     if (sj > 0 && moves[sj]) {
       kink = leftJet.size() != seg.gOut.size();
@@ -2627,7 +2633,7 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
             for (int c = 0; c < w; ++c) d[c] = addmod(d[c], src[c], p);
           }
       }
-      // a gap whose length depends on the coordinates adds x'(Delta) dDelta
+      // a gap whose length depends on the coordinates contributes x'(Delta) dDelta
       if (moves[sj] || moves[sj + 1]) {
         std::vector<u64> dd(w, 0);
         for (int c = 1; c < w; ++c) dd[c] = submod(tau[sj + 1][c], tau[sj][c], p);
@@ -2663,7 +2669,7 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
       if (tr) tr->preEvents.push_back(carry);
       const SegRaw& nxt = segs[sj + 1];
       if (nxt.hasEv) {
-        // event values over the leaves and the states just before the events
+        // event values as functions of the leaves and the states immediately before the events
         int evBase = nLeaves + (nxt.evStates ? nStates : 0);
         std::vector<std::vector<u64> > evVal(evBase + nxt.evOp.size(), std::vector<u64>(blk, 0));
         for (int L = 0; L < nLeaves; ++L) evVal[L] = leafVal[L];
@@ -2691,8 +2697,8 @@ bool build_one_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
   return true;
 }
 
-// Which segment boundaries move with the coordinates: the duals of each segment's start
-// time over all columns.
+// The segment boundaries that move with the coordinates, determined from the duals of the start
+// time of each segment over all columns.
 bool chain_moves(const std::vector<SegRaw>& segs, int nLeaves, int w,
                  const std::vector<int>& dualCol, const std::vector<int>& leafPt, u64 p,
                  std::vector<char>& moves) {
@@ -2716,8 +2722,8 @@ bool chain_moves(const std::vector<SegRaw>& segs, int nLeaves, int w,
 }
 
 // ---- Reverse mode of build_one_chain ----
-// One value pass, then adjoint sweeps from the last segment to the first through the events and
-// the gap shifts. Rows run by descending segment, then order, so that each sweep covers a prefix.
+// One value pass, followed by adjoint sweeps from the last segment to the first through the events and the gap
+// shifts. Rows are ordered by descending segment, then by descending order, so that each sweep covers a prefix.
 int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
                             int nz, const std::vector<int>& dualCol,
                             const std::vector<int>& leafPt, int Nt, int Mtot, u64 p,
@@ -2726,7 +2732,7 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
                             const std::vector<std::vector<u64> >* ser, int threads, int Tser,
                             bool keepZeroSer) {
   int w = nz + 1, nSeg = (int)segs.size(), instrBase = nLeaves + nStates;
-  // the sweep takes an event value as a function of the leaves alone
+  // the sweep requires event values that depend on the leaves alone
   for (const SegRaw& sg : segs) {
     if (sg.evReadsStates) return REV_FORWARD;
     for (int o : sg.op)
@@ -2750,8 +2756,8 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
   int nM = pb.nMono, blkW = nM * w;
   int Ns = lineMode ? Tser + 1 : Mtot + 1;
 
-  // the sources of duals, in forward mode over all columns: the leaves, the boundary times, the
-  // start of the first segment and the event values
+  // the sources of duals, computed in forward mode over all columns: the leaves, the boundary
+  // times, the start of the first segment and the event values
   std::vector<std::vector<u64> > leafW(nLeaves, std::vector<u64>(blkW, 0));
   for (int L = 0; L < nLeaves; ++L) {
     long long pv = (long long)leafPt[L] % (long long)p; if (pv < 0) pv += p;
@@ -2768,8 +2774,8 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
   }
   std::unique_ptr<PolyBasis> pbW;
   if (ser) pbW.reset(new PolyBasis(K, Mtot, w, lineMode ? serAxis : -1, Tser));
-  // a side tape on the leaves: polyseries with a series, else order 0 at monomial 0; the slots
-  // from nLeaves to `base` are states the values do not read
+  // a side tape on the leaves: evaluated as polyseries if a series is given, otherwise at order 0
+  // and monomial 0; the slots from nLeaves to `base` are states that do not enter the values
   auto side = [&](const std::vector<int>& op, const std::vector<int>& a, const std::vector<int>& b,
                   const std::vector<u64>& cval, std::vector<std::vector<u64> >& V, int base) {
     if (ser) {
@@ -2821,8 +2827,8 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
     }
   }
 
-  // per segment: -(o*o) of each reciprocal, the values constant in time and the (slot, order)
-  // cells an adjoint reaches
+  // per segment: -(o*o) of each reciprocal, the values constant in time and the (slot, order) cells
+  // reached by an adjoint
   struct RevSeg {
     std::vector<std::vector<u64> > nsq;
     std::vector<char> tconst;
@@ -3070,7 +3076,7 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
             addDual(adjS[i].data() + (size_t)m * B, start[i].data() + (size_t)m * w);
         break;
       }
-      // the events into this segment, reversed; a scaling reads the start before it
+      // the events into this segment in reverse order; a scaling requires the state before the scaling
       int bnd = sj - 1;
       if (sg.hasEv) {
         int E = (int)sg.evVarIdx.size();
@@ -3124,8 +3130,8 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
   };
 
   if (Rtot == 0) return REV_OK;
-  // rows per block: split over the threads, and bounded so that one block's adjoints stay within
-  // the budget of chain_block_bytes()
+  // rows per block: distributed over the threads and bounded so that the adjoints of one block stay
+  // within the budget of chain_block_bytes()
   double perRow = std::max(1.0, (double)maxMarked * nM * 8.0);
   int Bmem = std::max(1, (int)(chain_block_bytes() / perRow));
   int Bt = threads > 1 ? (Rtot + threads - 1) / threads : Rtot;
@@ -3184,8 +3190,8 @@ int build_one_chain_reverse(const std::vector<SegRaw>& segs, int nLeaves, int nS
   return REV_OK;
 }
 
-// Reverse mode where the rows of a chain sweep fewer residues than the columns hold, as in
-// reverse_pays
+// Whether the rows of a chain in reverse mode sweep fewer residues than the columns in forward
+// mode, by the criterion of reverse_pays
 bool reverse_pays_chain(const std::vector<SegRaw>& segs, int nz, int Nt, int Mtot, bool hasSer,
                         int Tser) {
   bool line = hasSer && Tser >= 0;
@@ -3198,7 +3204,7 @@ bool reverse_pays_chain(const std::vector<SegRaw>& segs, int nz, int Nt, int Mto
   return rowsTot < (double)(nz + 1);
 }
 
-// Columns per block so that one block's Taylor values stay within `budget` bytes.
+// Number of columns per block for which the Taylor values of one block stay within `budget` bytes.
 int chain_block_size(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz,
                      int Nt, int Mtot, bool hasSer, double budget, int Tser = -1) {
   size_t Sn = 0;
@@ -3216,13 +3222,13 @@ int chain_block_size(const std::vector<SegRaw>& segs, int nLeaves, int nStates, 
 // the default of chain_block_bytes(), set by symSetBlockBytes
 std::atomic<long long> g_block_bytes(256LL * 1048576LL);
 
-// Taylor values per column block, bytes; SYMIDENT_BLOCKMB overrides (MB)
+// Budget for the Taylor values of one column block in bytes; overridden by SYMIDENT_BLOCKMB (in MB)
 double chain_block_bytes() {
   const char* e = std::getenv("SYMIDENT_BLOCKMB");
   return (e && *e) ? std::atof(e) * 1048576.0 : (double)g_block_bytes.load();
 }
 
-// Threads inside one chain when `outer` chains share `cores`; nesting is enabled for it.
+// Number of threads inside one chain when `outer` chains share `cores`; enables nested parallelism if above one.
 int chain_inner_threads(int cores, int outer) {
   int o = std::max(1, std::min(cores, outer));
   int inner = std::max(1, cores / o);
@@ -3232,14 +3238,14 @@ int chain_inner_threads(int cores, int outer) {
   return inner;
 }
 
-// build_one_chain over column blocks: each block holds the value and a separate range of dual
-// lanes, the rows are assembled over all columns. Rows and series rows keep the order
-// of the unblocked call, zero series rows dropped.
 int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz,
                const std::vector<int>& dualCol, const std::vector<int>& leafPt, int Nt, int Mtot, u64 p,
                std::vector<std::vector<u64> >& rows, std::vector<std::vector<u64> >& srows,
                int threads, bool keepZeroSer, const std::string& key);
 
+// build_one_chain over column blocks: each block contains the value and a separate range of dual
+// lanes, and the rows are assembled over all columns. Rows and series rows retain the order of the
+// unblocked call; zero series rows are dropped unless `keepZeroSer` is set.
 bool build_chain_forward(const std::vector<SegRaw>& segs, int nLeaves, int nStates,
                          int nz, const std::vector<int>& dualCol,
                          const std::vector<int>& leafPt, int Nt, int Mtot, u64 p,
@@ -3337,21 +3343,22 @@ bool build_chain_blocked(const std::vector<SegRaw>& segs, int nLeaves, int nStat
   return true;
 }
 
-// ---- Jets of one segment continued to higher orders ----
-// Taylor coefficients of a segment over a block of dual lanes, kept between calls so that a higher order
-// continues from the last one. Values a convolution reads keep every order, the others the current order only.
+// ---- Continuation of segment jets to higher orders ----
+// Taylor coefficients of a segment over a block of dual lanes, retained between calls so that a higher order
+// continues from the last computed one. Values that enter a convolution retain every order, the others only the
+// current order.
 struct LeanJets {
-  int s0 = 0, wb = 1, K = -1;              // lanes [s0, s0 + wb - 1), last order formed
+  int s0 = 0, wb = 1, K = -1;              // lanes [s0, s0 + wb - 1), last computed order
   int nM = 1;                              // monomials in the gap lengths per value
   std::shared_ptr<PolyBasis> pb;           // the monomials, with wb lanes
   std::vector<std::vector<u64> > H;        // per slot: the current order, or order 0
-  std::vector<std::vector<std::vector<u64> > > C;  // per slot that keeps every order: chunks of orders
+  std::vector<std::vector<std::vector<u64> > > C;  // per slot that retains every order: chunks of orders
   std::vector<std::vector<u64> > invA0;    // per reciprocal: 1/a at order 0
-  std::vector<std::vector<int> > rlo, rhi; // per kept slot, order and monomial: the nonzero lanes
+  std::vector<std::vector<int> > rlo, rhi; // per such slot, order and monomial: the nonzero lanes
   std::vector<std::vector<u64> > rows;     // per order, output and monomial: the lanes
   std::vector<u64> gVal;                   // per order, output and monomial: the value
   std::vector<u64> fVal;                   // the field at order 0, monomial 0
-  int keepEarly = -1;                      // the state orders kept for the next segment
+  int keepEarly = -1;                      // highest state order retained for the next segment
   std::vector<std::vector<std::vector<u64> > > early;  // per state and order up to keepEarly
   size_t bytes() const {
     size_t b = 0;
@@ -3369,7 +3376,7 @@ struct LeanTape {
   bool ok = true;
 };
 
-// The kept orders of a segment tape; ok = false for an operation other than CONST/ADD/MUL/INV.
+// The slots of a segment tape that retain every order; ok = false for an operation other than CONST/ADD/MUL/INV.
 LeanTape lean_tape(const SegRaw& seg, int nLeaves, int nStates) {
   LeanTape lt;
   int ib = nLeaves + nStates, nI = (int)seg.op.size(), S = ib + nI;
@@ -3390,8 +3397,8 @@ LeanTape lean_tape(const SegRaw& seg, int nLeaves, int nStates) {
   return lt;
 }
 
-// A block of lanes [s0, s1) at order 0: the leaves at their values with a unit lane per coordinate in
-// the block, state i at st[i] (per monomial the value, then the lanes over all nLane columns).
+// A block of lanes [s0, s1) at order 0: the leaves with their values and a unit lane per coordinate in the
+// block, state i with the start st[i] (per monomial the value, followed by the lanes over all nLane columns).
 LeanJets lean_block(const LeanTape& lt, const SegRaw& seg, int nLeaves, const std::vector<u64>& leaf,
                     const std::vector<int>& dualCol, const std::vector<std::vector<u64> >& st, int s0, int s1,
                     int nLane, int K = 1, int Mtot = 0) {
@@ -3422,7 +3429,7 @@ LeanJets lean_block(const LeanTape& lt, const SegRaw& seg, int nLeaves, const st
   return J;
 }
 
-// The orders K + 1 .. Nrun of the jets `J`; false where a reciprocal has no unit value at order 0.
+// Computes the orders K + 1 .. Nrun of the jets `J`; false if a reciprocal has no unit value at order 0.
 bool lean_extend(LeanJets& J, const LeanTape& lt, const SegRaw& seg, int Nrun, u64 p) {
   int ib = lt.instrBase, nI = (int)seg.op.size(), wb = J.wb, m = (int)seg.stateSlots.size();
   int nOut = (int)seg.gOut.size(), nM = J.nM;
@@ -3431,7 +3438,7 @@ bool lean_extend(LeanJets& J, const LeanTape& lt, const SegRaw& seg, int Nrun, u
   const Barrett br(p);
   const u64 LIM = (((u64)1 << 63) / p) * p;
   std::vector<u64> zero(blk, 0), acc(blk), tmp(blk);
-  // orders in chunks, so that a higher order adds chunks and copies none
+  // orders are stored in chunks, so that a higher order appends chunks without copying
   const int CH = 32;
   if (J.C.empty()) J.C.resize(J.H.size());
   for (size_t s = 0; s < J.H.size(); ++s)
@@ -3475,7 +3482,7 @@ bool lean_extend(LeanJets& J, const LeanTape& lt, const SegRaw& seg, int Nrun, u
     if (x0) for (int c = ly; c < hy; ++c) { u64 t = ac[c] + x0 * y[c]; ac[c] = t >= LIM ? t - LIM : t; }
     if (y0) for (int c = lx; c < hx; ++c) { u64 t = ac[c] + y0 * x[c]; ac[c] = t >= LIM ? t - LIM : t; }
   };
-  // acc += X * Y over the monomials; `xr`, `yr` give the lanes of a monomial
+  // acc += X * Y over the monomials; `xr`, `yr` return the lane range of a monomial
   auto pmul = [&](const u64* X, const u64* Y, auto xr, auto yr) {
     for (int am = 0; am < nM; ++am) {
       const u64* x = X + (size_t)am * wb;
@@ -3570,17 +3577,17 @@ bool lean_extend(LeanJets& J, const LeanTape& lt, const SegRaw& seg, int Nrun, u
   return true;
 }
 
-// Returns the freed heap of every thread to the system: the jets of many threads leave the arenas
-// fragmented, which counts against a limit on the address space. Called after the calls at high
-// orders only, since the walk over the arenas holds every thread.
+// Returns the freed heap of all threads to the system: the jets of many threads fragment the
+// arenas, which counts against a limit on the address space. Called only after computations at high
+// orders, since the traversal of the arenas blocks every thread.
 void release_heap() {
 #if defined(__GLIBC__)
   malloc_trim(0);
 #endif
 }
 
-// Taylor values of a slot over many orders are mapped and unmapped on their own rather than taken from
-// the arenas of the threads, where the freed ones stay.
+// Taylor values of a slot over many orders are mapped and unmapped individually rather than
+// allocated from the arenas of the threads, where freed blocks remain.
 struct MapLargeValues {
   MapLargeValues() {
 #if defined(__GLIBC__)
@@ -3589,7 +3596,7 @@ struct MapLargeValues {
   }
 } g_map_large_values;
 
-// Sessions of continued jets: one per key, the oldest dropped past a memory budget.
+// Sessions of continued jets, one per key; the oldest are dropped beyond a memory budget.
 struct SegSession {
   std::mutex mu;
   int nz = 0, nLane = 0, B = 0, nb = 0, nOut = 0;
@@ -3597,12 +3604,34 @@ struct SegSession {
   std::vector<std::vector<LeanJets> > segBlocks;   // a chain: the blocks of each segment
   std::vector<std::vector<u64> > basis;
   std::vector<int> pivCol, ranks;
-  size_t bytes = 0;
+  std::atomic<size_t> bytes{0};
   long long used = 0;
 };
 std::mutex g_sess_mu;
 std::map<std::string, std::shared_ptr<SegSession> > g_sess;
 long long g_sess_clock = 0;
+
+// Discards the jets of a session and the entry under `key` when an exception leaves the scope, since a
+// partially filled session must not be continued. Must be declared after the lock of the session.
+struct DropOnThrow {
+  const std::string& key;
+  SegSession* ss;
+  int active;
+  DropOnThrow(const std::string& k, SegSession* s) : key(k), ss(s), active(std::uncaught_exceptions()) {}
+  ~DropOnThrow() {
+    if (std::uncaught_exceptions() <= active) return;
+    ss->blocks.clear();
+    ss->segBlocks.clear();
+    ss->basis.clear();
+    ss->pivCol.clear();
+    ss->ranks.clear();
+    ss->bytes = 0;
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(g_sess_mu);
+    auto it = g_sess.find(key);
+    if (it != g_sess.end() && it->second.get() == ss) g_sess.erase(it);
+  }
+};
 
 double session_budget() {
   const char* e = std::getenv("SYMIDENT_JETMB");
@@ -3618,7 +3647,7 @@ std::shared_ptr<SegSession> session_get(const std::string& key, bool& fresh) {
   return it->second;
 }
 
-// The bytes of the jets of `lt` over nLane lanes in nb blocks to order Nrun, with the rows.
+// The bytes required by the jets of `lt` over nLane lanes in nb blocks up to order Nrun, including the rows.
 double lean_bytes(const LeanTape& lt, int nLane, int nb, int Nrun, int nOut, int nM = 1, int early = 0,
                   int nStates = 0) {
   double h = 0, S = (double)lt.hist.size();
@@ -3627,11 +3656,11 @@ double lean_bytes(const LeanTape& lt, int nLane, int nb, int Nrun, int nOut, int
   return 8.0 * nM * (nLane + nb) * (h * orders + S + (double)nOut * (Nrun + 1) + (double)nStates * early);
 }
 
-// jets being formed, in bytes, which the budget holds besides the sessions kept
+// bytes of the jets under construction, charged to the budget in addition to the stored sessions
 double g_sess_inflight = 0;
 
-// Reserves `need` bytes of the budget, dropping the oldest sessions not in use; false where the
-// bytes do not fit.
+// Reserves `need` bytes of the budget, dropping the oldest sessions not in use if required; false
+// if the bytes are not available.
 bool session_reserve(double need, const SegSession* self) {
   std::lock_guard<std::mutex> lk(g_sess_mu);
   double budget = session_budget();
@@ -3673,7 +3702,7 @@ void session_trim() {
 }
 
 // The ranks of one segment from the states `q` at orders 0..Nt (symSegmentRanks with fromStates),
-// continued from the jets kept under `key`; false where the session does not apply.
+// continued from the jets stored under `key`; false if the session is not applicable.
 bool session_ranks(const std::string& key, const SegRaw& seg, int nLeaves, int nStates, int nz,
                    const std::vector<int>& dualCol, const std::vector<u64>& leaf,
                    const std::vector<u64>& qs, bool moves, int Nt, int threads,
@@ -3684,17 +3713,18 @@ bool session_ranks(const std::string& key, const SegRaw& seg, int nLeaves, int n
   bool fresh;
   std::shared_ptr<SegSession> ss = session_get(key, fresh);
   std::lock_guard<std::mutex> lk(ss->mu);
+  DropOnThrow drop_(key, ss.get());
   int nzA = nz + nStates + 1, nOut = (int)seg.gOut.size();
   int Nrun = Nt + 1;
   if (ss->blocks.empty()) {
     ss->nz = nz; ss->nOut = nOut;
     ss->nLane = nz + nStates;
     ss->nb = std::max(1, std::min(threads, ss->nLane / 16));
-    ss->B = (ss->nLane + ss->nb - 1) / ss->nb;
-    ss->nb = (ss->nLane + ss->B - 1) / ss->B;
+    ss->B = std::max(1, (ss->nLane + ss->nb - 1) / ss->nb);
+    ss->nb = std::max(1, (ss->nLane + ss->B - 1) / ss->B);
   }
   if (ss->nz != nz || ss->nOut != nOut) return false;
-  // jets past the budget are formed by the blocked kernel instead
+  // jets beyond the budget are computed by the blocked kernel instead
   double need = ss->blocks.empty() || ss->blocks[0].K < Nrun ?
       std::max(0.0, lean_bytes(lt, ss->nLane, ss->nb, Nrun, nOut) - (double)ss->bytes) : 0.0;
   if (!session_reserve(need, ss.get())) {
@@ -3704,7 +3734,7 @@ bool session_ranks(const std::string& key, const SegRaw& seg, int nLeaves, int n
   }
   struct Release { double n; ~Release() { session_release(n); } } rel{need};
   if (ss->blocks.empty()) {
-    // each state a separate unit lane after the coordinates
+    // one separate unit lane per state after the coordinates
     std::vector<std::vector<u64> > st(nStates, std::vector<u64>(1 + ss->nLane, 0));
     for (int i = 0; i < nStates; ++i) {
       st[i][0] = qs[i];
@@ -3723,7 +3753,7 @@ bool session_ranks(const std::string& key, const SegRaw& seg, int nLeaves, int n
       try {
         okB[b] = lean_extend(ss->blocks[b], lt, seg, Nrun, p);
       } catch (const std::bad_alloc&) {
-        okB[b] = 0;                      // the blocked kernel forms them instead
+        okB[b] = 0;                      // computed by the blocked kernel instead
       } catch (...) {
         guard_.capture();
       }
@@ -3736,7 +3766,7 @@ bool session_ranks(const std::string& key, const SegRaw& seg, int nLeaves, int n
         return false;
       }
   }
-  // rows of the new orders, ranked after those kept
+  // rows of the new orders, ranked after the stored ones
   const LeanJets& J0 = ss->blocks[0];
   for (int k = (int)ss->ranks.size(); k <= Nt; ++k) {
     for (int gi = 0; gi < nOut; ++gi) {
@@ -3775,9 +3805,9 @@ bool session_ranks(const std::string& key, const SegRaw& seg, int nLeaves, int n
 }
 
 
-// build_one_chain in the lean jets without a series, a moving boundary or an event after the start, else
-// REV_FORWARD: a segment starts at the orders up to Mtot of the segment before, shifted into the boundary gap.
-// The jets are kept under `key`, where one is given, and continued by a call at a higher order.
+// build_one_chain on the lean jets, for a chain without a series, a moving boundary or an event after the start;
+// REV_FORWARD otherwise. A segment starts from the orders up to Mtot of the preceding segment, shifted into the
+// boundary gap. If `key` is given, the jets are stored under it and continued by a call at a higher order.
 int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz,
                const std::vector<int>& dualCol, const std::vector<int>& leafPt, int Nt, int Mtot, u64 p,
                std::vector<std::vector<u64> >& rows, std::vector<std::vector<u64> >& srows,
@@ -3799,7 +3829,7 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
     long long pv = (long long)leafPt[L] % (long long)p; if (pv < 0) pv += p;
     leaf[L] = (u64)pv;
   }
-  // the gaps between the start times, which must not vanish
+  // the gaps between the start times, which are required to be nonzero
   std::vector<u64> tau(nSeg, 0);
   for (int sj = 0; sj < nSeg; ++sj) {
     const SegRaw& sg = segs[sj];
@@ -3816,7 +3846,7 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
     lineC[i] = submod(tau[i + 1], tau[i], p);
     if (!lineC[i]) return REV_FAIL;
   }
-  // the start of the chain, a dual over the coordinates
+  // the initial state of the chain, a dual over the coordinates
   std::vector<std::vector<u64> > st(nStates, std::vector<u64>(w, 0));
   if (s0.hasIcSeed) {
     for (int i = 0; i < nStates; ++i)
@@ -3838,6 +3868,7 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
     ss = std::make_shared<SegSession>();
   }
   std::lock_guard<std::mutex> lk(ss->mu);
+  DropOnThrow drop_(key, ss.get());
   int Nrun = std::max(Nt, Mtot);
   PolyBasis pbS(K, Mtot, 1);
   int nM = pbS.nMono;
@@ -3848,7 +3879,7 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
     ss->nb = std::max(1, (nz + ss->B - 1) / ss->B);
   }
   if (ss->nz != nz) return REV_FORWARD;
-  // jets past the budget are formed by the blocked kernel instead
+  // jets beyond the budget are computed by the blocked kernel instead
   double need = -(double)ss->bytes;
   for (int sj = 0; sj < nSeg; ++sj)
     need += lean_bytes(lts[sj], nz, ss->nb, Nrun, (int)segs[sj].gOut.size(), nM, Mtot + 1, nStates);
@@ -3863,7 +3894,7 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
   struct Release { double n; ~Release() { session_release(n); } } rel{need};
   if (ss->segBlocks.empty()) {
     ss->segBlocks.resize(nSeg);
-    // each segment from the start the segment before gives it, the orders up to Mtot first
+    // each segment starts from the preceding segment, for which the orders up to Mtot are computed first
     std::vector<std::vector<u64> > cur(nStates, std::vector<u64>((size_t)nM * w, 0));
     for (int i = 0; i < nStates; ++i) std::copy(st[i].begin(), st[i].end(), cur[i].begin());
     for (int sj = 0; sj < nSeg; ++sj) {
@@ -3911,7 +3942,7 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
       LeanJets& J = ss->segBlocks[sj][b];
       if (J.K < Nrun) okB[jb] = lean_extend(J, lts[sj], segs[sj], Nrun, p);
     } catch (const std::bad_alloc&) {
-      okB[jb] = 0;                       // the blocked kernel forms them instead
+      okB[jb] = 0;                       // computed by the blocked kernel instead
     } catch (...) {
       guard_.capture();
     }
@@ -3952,12 +3983,12 @@ int lean_chain(const std::vector<SegRaw>& segs, int nLeaves, int nStates, int nz
 
 }  // namespace
 
-// Multi-condition observability over a shared coordinate space. Each element of
-// `tapes` is one condition on the same slot layout: leaves [0, nLeaves), states
-// [nLeaves, nLeaves + nStates), then the instructions of the condition. Initial values are a
-// leaf slot (icLeaf >= 0) or a rational constant icNum/icDen. Leaves and duals are
-// shared, so the stacked rows give the intersection nullspace. Conditions are built
-// in parallel over `cores` threads. ok is FALSE on a vanishing denominator.
+// Multi-condition observability over a shared coordinate space. Each element of `tapes` is one
+// condition on the same slot layout: leaves [0, nLeaves), states [nLeaves, nLeaves + nStates), then
+// the instructions of the condition. An initial value is a leaf slot (icLeaf >= 0), a rational
+// constant icNum/icDen, or given by an IC tape or a steady-state seed. Leaves and duals are shared,
+// so the nullspace of the stacked rows is the intersection of the nullspaces of the conditions.
+// Conditions are built in parallel over `cores` threads. ok is False on a vanishing denominator.
 List symObsNullMulti(List tapes, int nLeaves, int nStates,
                      IntegerVector zSlots, IntegerVector point,
                      double pIn, int Nt, int cores = 1) {
@@ -3976,12 +4007,12 @@ List symObsNullMulti(List tapes, int nLeaves, int nStates,
     if (dualCol[L] >= 0) leafVal[L][1 + dualCol[L]] = 1;
   }
 
-  // serial pre-pass into flat vectors: the parallel region reads no Value or List, whose named
-  // access can insert and whose conversion copies
+  // serial extraction into flat vectors: the parallel region must not access a Value or List, since
+  // named access can insert and conversion copies
   TapeSet ts(tapes, nStates, w);
 
-  // the conditions a chunk at a time, built in parallel; the rows of a chunk join the basis and are
-  // dropped. A vanishing denominator in any condition marks failure (no early return inside OpenMP).
+  // the conditions are built in parallel in chunks; the rows of a chunk are added to the basis and discarded.
+  // A vanishing denominator in any condition is recorded as failure (no early return inside OpenMP).
   int nThr = cores > 0 ? cores : 1;
   int chunk = std::max(64, 4 * nThr);
   RrefBasis basis(nz, p);
@@ -4025,8 +4056,8 @@ List symObsNullMulti(List tapes, int nLeaves, int nStates,
                       _["rank"] = rank, _["dim"] = nz);
 }
 
-// Per column of V (nz x D residues) whether every row of every condition annihilates it: the
-// directions in the kernel of the stacked rows, checked condition by condition without stacking.
+// Per column of V (nz x D residues) whether it is annihilated by every row of every condition, i.e.
+// lies in the kernel of the stacked rows; the conditions are tested one by one without stacking.
 List symObsAnnihilates(List tapes, int nLeaves, int nStates, IntegerVector zSlots, IntegerVector point,
                        double pIn, int Nt, IntegerMatrix V, int cores = 1) {
   if (V.ncol() < zSlots.size()) {
@@ -4089,9 +4120,10 @@ List symObsAnnihilates(List tapes, int nLeaves, int nStates, IntegerVector zSlot
   return List::create(_["ok"] = true, _["zero"] = zero);
 }
 
-// Per point (row of `points`) and column of V (nz x D residues) whether every row of every condition annihilates
-// the column, from jets seeded along V where cheaper than reverse-mode rows, else from the rows. ok is FALSE at a
-// vanishing denominator; NULL where a tape holds a steady-state seed (duals laid out over the coordinates).
+// Per point (row of `points`) and column of V (nz x D residues) whether every row of every condition annihilates the
+// column, computed from jets seeded along V where these are cheaper than reverse-mode rows, otherwise from the rows.
+// ok is False on a vanishing denominator; None if a tape contains a steady-state seed (duals stored over the
+// coordinates).
 SEXP symObsAnnihilatesBatch(List tapes, int nLeaves, int nStates, IntegerVector zSlots, IntegerMatrix points,
                             NumericVector primes, int Nt, IntegerMatrix V, int cores) {
   int nz = zSlots.size(), T = tapes.size(), D = V.ncol(), nB = points.nrow();
@@ -4113,7 +4145,7 @@ SEXP symObsAnnihilatesBatch(List tapes, int nLeaves, int nStates, IntegerVector 
     lanes[t] = !(reverse_pays(cd.gOut.size(), nz, Nt) && (double)D + 1 >= (double)cd.gOut.size() * (Nt + 2));
     anyRows = anyRows || !lanes[t];
   }
-  // the leaves with one dual per coordinate, per point, for the conditions read from their rows
+  // the leaves with one dual per coordinate at each point, for the conditions evaluated from the rows
   std::vector<std::vector<std::vector<u64> > > oneHot(anyRows ? nB : 0);
   for (int bi = 0; bi < (int)oneHot.size(); ++bi) {
     u64 p = (u64)primes[bi];
@@ -4125,11 +4157,25 @@ SEXP symObsAnnihilatesBatch(List tapes, int nLeaves, int nStates, IntegerVector 
       if (colOf[L] >= 0) oneHot[bi][L][1 + colOf[L]] = 1;
     }
   }
-  std::vector<std::atomic<char> > bad((size_t)nB * D);
-  for (auto& x : bad) x.store(0);
-  std::vector<std::atomic<char> > okPt(nB);
-  for (auto& x : okPt) x.store(1);
   long long nTask = (long long)nB * T * nBlk;
+  // per point and direction the first task with a row that does not annihilate the direction; a task is skipped only
+  // if earlier tasks decide all directions of the task, and a vanishing denominator counts only in a task not skipped
+  // by this rule
+  std::vector<std::atomic<long long> > bad((size_t)nB * D);
+  for (auto& x : bad) x.store(nTask);
+  std::vector<char> failed((size_t)nTask, 0);
+  auto first = [&](size_t at, long long k) {
+    long long cur = bad[at].load();
+    while (k < cur && !bad[at].compare_exchange_weak(cur, k)) {}
+  };
+  auto settled = [&](long long k) {
+    int bi = (int)(k / ((long long)T * nBlk)), rem = (int)(k % ((long long)T * nBlk));
+    bool rowsOnly = !lanes[rem / nBlk];
+    int d0 = rowsOnly ? 0 : (rem % nBlk) * B, d1 = rowsOnly ? D : std::min(D, d0 + B);
+    for (int d = d0; d < d1; ++d)
+      if (bad[(size_t)bi * D + d].load() >= k) return false;
+    return true;
+  };
   int nThr = cores > 0 ? cores : 1;
   OmpGuard guard_;
   #pragma omp parallel for num_threads(nThr) schedule(dynamic) if (nThr > 1 && nTask > 1)
@@ -4138,26 +4184,23 @@ SEXP symObsAnnihilatesBatch(List tapes, int nLeaves, int nStates, IntegerVector 
       int bi = (int)(k / ((long long)T * nBlk)), rem = (int)(k % ((long long)T * nBlk));
       int t = rem / nBlk, b = rem % nBlk;
       int d0 = b * B, d1 = std::min(D, d0 + B), nd = d1 - d0;
-      if (!okPt[bi].load() || (!lanes[t] && b > 0)) continue;
-      bool open = false;
-      for (int d = d0; d < d1 && !open; ++d) open = !bad[(size_t)bi * D + d].load();
-      if (!open) continue;
+      if ((!lanes[t] && b > 0) || settled(k)) continue;
       u64 p = (u64)primes[bi];
       if (!lanes[t]) {
         CondRaw tmp;
         std::vector<std::vector<u64> > rows;
         if (!build_one_condition_blocked(ts.get(t, tmp), oneHot[bi], nLeaves, nStates, nz, Nt, p, rows, 1)) {
-          okPt[bi].store(0);
+          failed[(size_t)k] = 1;
           continue;
         }
         const Barrett br(p);
         for (int d = 0; d < D; ++d) {
-          if (bad[(size_t)bi * D + d].load()) continue;
+          if (bad[(size_t)bi * D + d].load() < k) continue;
           for (const auto& r : rows) {
             u64 acc = 0;
             for (int c = 0; c < nz; ++c)
               if (r[c] && V(c, d)) acc = br.red(acc + (r[c] % p) * red(V(c, d), p));
-            if (acc) { bad[(size_t)bi * D + d].store(1); break; }
+            if (acc) { first((size_t)bi * D + d, k); break; }
           }
         }
         continue;
@@ -4173,30 +4216,34 @@ SEXP symObsAnnihilatesBatch(List tapes, int nLeaves, int nStates, IntegerVector 
       CondRaw tmp;
       std::vector<std::vector<u64> > rows;
       if (!build_one_condition(ts.get(t, tmp), lv, nLeaves, nStates, nd, nd + 1, Nt, p, rows)) {
-        okPt[bi].store(0);
+        failed[(size_t)k] = 1;
         continue;
       }
       for (const auto& r : rows)
         for (int j = 0; j < nd; ++j)
-          if (r[j] % p) bad[(size_t)bi * D + d0 + j].store(1);
+          if (r[j] % p) first((size_t)bi * D + d0 + j, k);
     } catch (...) {
       guard_.capture();
     }
   }
   guard_.rethrow();
+  std::vector<char> okPt(nB, 1);
+  for (long long k = 0; k < nTask; ++k)
+    if (failed[(size_t)k] && !settled(k)) okPt[(size_t)(k / ((long long)T * nBlk))] = 0;
   List out(nB);
   for (int bi = 0; bi < nB; ++bi) {
-    if (!okPt[bi].load()) { out[bi] = List::create(_["ok"] = false); continue; }
+    if (!okPt[bi]) { out[bi] = List::create(_["ok"] = false); continue; }
     LogicalVector zero(D);
-    for (int d = 0; d < D; ++d) zero[d] = !bad[(size_t)bi * D + d].load();
+    for (int d = 0; d < D; ++d) zero[d] = bad[(size_t)bi * D + d].load() == nTask;
     out[bi] = List::create(_["ok"] = true, _["zero"] = zero);
   }
   return out;
 }
 
-// Conditions in `order` (all tapes if empty) join a reduced basis with the rows to Lie order Nt at the point; one is
-// chosen where the rows raise the rank or `keep` marks it, until the rank reaches `target`. Chunks give the choice of
-// one at a time; `gain` is the rank each chosen condition adds, `taken` the conditions read.
+// The rows up to Lie order Nt of the conditions in `order` (all tapes if empty) are added to a reduced basis; a
+// condition is selected if the rows raise the rank or `keep` marks it, until the rank reaches `target`. The selection
+// is independent of the chunks; `gain` is the rank added by each selected condition, `taken` the number of conditions
+// processed up to `target`.
 List symObsCover(List tapes, int nLeaves, int nStates, IntegerVector zSlots, IntegerVector point,
                  double pIn, int Nt, int target, int cores, IntegerVector order, LogicalVector keep) {
   u64 p = (u64)pIn;
@@ -4226,8 +4273,8 @@ List symObsCover(List tapes, int nLeaves, int nStates, IntegerVector zSlots, Int
   int nThr = cores > 0 ? cores : 1, chunk = std::max(8, 2 * nThr);
   RrefBasis basis(nz, p);
   std::vector<int> chosen, gain;
-  int taken = 0;
-  for (int i0 = 0; i0 < n && basis.rank() < target; i0 += chunk) {
+  int taken = 0, reached = 0;
+  for (int i0 = 0; i0 < n && reached < target; i0 += chunk) {
     int i1 = std::min(n, i0 + chunk), nc = i1 - i0;
     std::vector<std::vector<std::vector<u64> > > perRows(nc);
     std::vector<char> okFlag(nc, 1);
@@ -4244,8 +4291,6 @@ List symObsCover(List tapes, int nLeaves, int nStates, IntegerVector zSlots, Int
       }
     }
     guard_.rethrow();
-    for (int i = 0; i < nc; ++i)
-      if (!okFlag[i]) return List::create(_["ok"] = false);
     std::vector<int> owner;
     std::vector<std::vector<u64> > rows;
     for (int i = 0; i < nc; ++i)
@@ -4257,21 +4302,24 @@ List symObsCover(List tapes, int nLeaves, int nStates, IntegerVector zSlots, Int
     basis.add(rows, nThr, &from);
     std::vector<int> g(nc, 0);
     for (int k : from) ++g[owner[k]];
-    for (int i = 0; i < nc; ++i)
+    for (int i = 0; i < nc && reached < target; ++i) {
+      if (!okFlag[i]) return List::create(_["ok"] = false);
+      reached += g[i];
+      taken = i0 + i + 1;
       if (g[i] > 0 || forced[ord[i0 + i]]) {
         chosen.push_back(ord[i0 + i]);
         gain.push_back(g[i]);
       }
-    taken = i1;
+    }
   }
   IntegerVector out(chosen.begin(), chosen.end()), gv(gain.begin(), gain.end());
-  return List::create(_["ok"] = true, _["conditions"] = out, _["gain"] = gv, _["rank"] = basis.rank(),
+  return List::create(_["ok"] = true, _["conditions"] = out, _["gain"] = gv, _["rank"] = reached,
                       _["taken"] = taken);
 }
 
-// Rank of the stacked single-segment rows of `tapes` up to each Lie order 0..Nt: the rows of an
-// order join the reduced basis together, the orders ascending. The rows up to order k do not depend
-// on Nt, so ranks[k] equals the rank of symObsNullMulti at order k.
+// Rank of the stacked single-segment rows of `tapes` up to each Lie order 0..Nt: the rows are added
+// to the reduced basis order by order, ascending. The rows up to order k are independent of Nt, so
+// ranks[k] equals the rank of symObsNullMulti at order k.
 List symObsRankProfile(List tapes, int nLeaves, int nStates, IntegerVector zSlots,
                        IntegerVector point, double pIn, int Nt, int cores = 1) {
   u64 p = (u64)pIn;
@@ -4322,9 +4370,9 @@ List symObsRankProfile(List tapes, int nLeaves, int nStates, IntegerVector zSlot
   return List::create(_["ok"] = true, _["ranks"] = ranks);
 }
 
-// Rank per Lie order of one chain at gap order 0 from one jet: the rows of every segment
-// up to order Nt, reduced in order-major row order. A chain with a moving boundary
-// returns ok = FALSE.
+// Rank per Lie order of one chain at gap order 0, computed from one jet: the rows of every segment
+// up to order Nt are reduced in ascending Lie order. For a chain with a moving boundary, ok is
+// False.
 List symObsChainRankProfile(List chain, int nLeaves, int nStates, IntegerVector zSlots,
                             IntegerVector point, double pIn, int Nt, int threads = 1) {
   u64 p = (u64)pIn;
@@ -4384,8 +4432,8 @@ List symObsChainRankProfile(List chain, int nLeaves, int nStates, IntegerVector 
   return List::create(_["ok"] = true, _["ranks"] = ranks);
 }
 
-// Whether the direction `dir` (residues over the nz columns) annihilates every row of
-// the single-segment tapes up to order Nt: the jets have one dual lane along it.
+// Whether the direction `dir` (residues over the nz columns) annihilates every row of the
+// single-segment tapes up to order Nt, computed from jets with one dual lane along the direction.
 List symObsDirectional(List tapes, int nLeaves, int nStates, IntegerVector zSlots,
                        IntegerVector point, double pIn, int Nt, NumericVector dir,
                        int cores = 1) {
@@ -4428,10 +4476,10 @@ List symObsDirectional(List tapes, int nLeaves, int nStates, IntegerVector zSlot
   return List::create(_["ok"] = true, _["zero"] = zero);
 }
 
-// Batched single-segment observability: the condition tapes at nB (point, prime)
-// pairs (rows of `points`, entries of `primes`), one OpenMP task per pair, for the
-// reconstruction's sample bank. Returns nB results shaped like symObsNullMulti; a
-// vanishing denominator yields ok=FALSE.
+// Batched single-segment observability: the condition tapes at nB (point, prime) pairs (rows of
+// `points`, entries of `primes`), one OpenMP task per pair, for the sample bank of the
+// reconstruction. Returns nB results in the format of symObsNullMulti; ok is False on a vanishing
+// denominator.
 List symObsNullBatch(List tapes, int nLeaves, int nStates, IntegerVector zSlots,
                      IntegerMatrix points, NumericVector primes, int Nt,
                      int cores = 1) {
@@ -4442,8 +4490,8 @@ List symObsNullBatch(List tapes, int nLeaves, int nStates, IntegerVector zSlots,
   std::vector<int> dualCol(nLeaves, -1);
   for (int c = 0; c < nz; ++c) dualCol[zSlots[c]] = c;
 
-  // flat copy of the points for the parallel region; constants are reduced per prime inside
-  // the build, so one extraction serves every pair
+  // flat copy of the points for the parallel region; constants are reduced per prime during the
+  // construction, so one extraction is valid for every pair
   std::vector<int> pts((size_t)nB * nLeaves);
   for (int bi = 0; bi < nB; ++bi)
     for (int L = 0; L < nLeaves; ++L) pts[(size_t)bi * nLeaves + L] = points(bi, L);
@@ -4453,7 +4501,7 @@ List symObsNullBatch(List tapes, int nLeaves, int nStates, IntegerVector zSlots,
   TapeSet ts(tapes, nStates, w);
 
   std::vector<char> okFlag(nB, 1);
-  // fewer pairs than cores: the rest of the cores build the column blocks of each condition
+  // with fewer pairs than cores, the remaining cores build the column blocks of each condition
   int inner = chain_inner_threads(cores, nB);
   std::vector<std::vector<std::vector<u64> > > redRows(nB);
   std::vector<std::vector<int> > redPiv(nB);
@@ -4511,10 +4559,10 @@ static IntegerMatrix series_matrix(const std::vector<std::vector<u64> >& S, int 
   return M;
 }
 
-// Where the series rank falls below the rank of the stacked coefficient rows, some
-// kernel direction moves with the gap lengths. If the series kernel is polynomial in
-// eps it is replaced by the value at eps = 1, the actual gaps: R, pivots and rank then
-// describe that kernel, and `atOne` says so.
+// If the series rank is below the rank of the stacked coefficient rows, some kernel direction
+// depends on the gap lengths. A series kernel that is a rational function of eps determined by the
+// known coefficients is replaced by the value at eps = 1, the actual gaps: R, pivots and rank then
+// describe that kernel, and `atOne` is set.
 static void kernel_at_one_or_keep(const std::vector<std::vector<u64> >& ser, int rankS,
                                   int nz, int N, u64 p,
                                   std::vector<std::vector<u64> >& R, std::vector<int>& piv,
@@ -4541,13 +4589,13 @@ static List chain_result(const std::vector<std::vector<u64> >& R, const std::vec
                       _["at_one"] = atOne);
 }
 
-// Multi-segment observability with exact generic timing across events. `chains`
-// holds one ordered segment list per condition, each segment a regime-substituted
-// tape; the first may hold an IC seed. The nSeg-1 gaps are formal lengths Delta t_i:
-// the state crosses a gap by promoting the local-time Taylor coefficients into that
-// gap's axis. Each segment's output jet, to total gap-degree Mtot, contributes
-// z-gradient rows per gap monomial; a direction is non-identifiable iff every
-// monomial annihilates it, so the stacked rows are reduced once over GF(p).
+// Multi-segment observability with exact generic timing across events. `chains` contains one
+// ordered segment list per condition, each segment a regime-substituted tape; the first may contain
+// an IC seed. The nSeg-1 gaps are formal lengths Delta t_i: the state is propagated across a gap by
+// promoting the local-time Taylor coefficients into the axis of that gap. The output jet of each
+// segment, to total gap-degree Mtot, contributes z-gradient rows per gap monomial; a direction that
+// does not depend on the gaps is non-identifiable iff every monomial annihilates it. If the series
+// rank is lower, the kernel at eps = 1 replaces the reduced rows.
 List symObsNullChain(List chains, int nLeaves, int nStates, IntegerVector zSlots,
                      IntegerVector point, double pIn, int Nt, int Mtot, int cores = 1,
                      IntegerVector NtChain = IntegerVector::create(),
@@ -4558,11 +4606,11 @@ List symObsNullChain(List chains, int nLeaves, int nStates, IntegerVector zSlots
   for (int c = 0; c < nz; ++c) dualCol[zSlots[c]] = c;
   int T = chains.size();
 
-  // serial pre-pass into flat vectors: the parallel build reads no Value or List
+  // serial extraction into flat vectors: the parallel construction must not access a Value or List
   std::vector<int> leafPt(nLeaves);
   for (int L = 0; L < nLeaves; ++L) leafPt[L] = point[L];
-  // a chain whose rank saturated at a lower Lie order is built only to that order:
-  // the rows at Nt add nothing, and the jet cost grows with the order
+  // a chain whose rank saturates at a lower Lie order is built only to that order: the rows up to
+  // Nt do not increase the rank, and the cost of the jets grows with the order
   std::vector<int> ntOf(T, Nt);
   if (NtChain.size() == T)
     for (int t = 0; t < T; ++t) ntOf[t] = std::min(Nt, (int)NtChain[t]);
@@ -4587,11 +4635,11 @@ List symObsNullChain(List chains, int nLeaves, int nStates, IntegerVector zSlots
       throw std::invalid_argument("point_ser must have one row per leaf");
     }
   }
-  // line mode without a series: the leaves stay at the point, the axis still has an order
+  // line mode without a series: the leaves are constant at the point, the axis still has an order
   if (lineMode && leafSer.empty()) leafSer.assign(nLeaves, std::vector<u64>(1, 0));
 
-  // parallel per-condition build: each thread owns one row block; a vanishing
-  // denominator in any condition marks failure (no early return inside OpenMP).
+  // parallel construction per condition: each thread owns one row block; a vanishing denominator in
+  // any condition is recorded as failure (no early return inside OpenMP).
   std::vector<std::vector<std::vector<u64> > > perRows(T), perSer(T);
   std::vector<char> okFlag(T, 1);
   int inner = chain_inner_threads(cores, T);
@@ -4634,13 +4682,13 @@ List symObsNullChain(List chains, int nLeaves, int nStates, IntegerVector zSlots
   return chain_result(rows, pivots, nz, rankS, ser, N, atOne);
 }
 
-// The unreduced rows of one chain to Lie order Nt and gap order Mtot, as symObsNullChain
-// builds them for that chain alone, with the Lie order of each row and series row. Zero
-// series rows are kept, so that every series row has an order. The coefficients at an
-// order do not depend on the order the jets are taken to, so where no segment boundary
-// moves (`plain`) the rows of a lower order are those with a lower tag, in the same
-// sequence; symChainReduce then gives the kernel of that order. With `profile` (gap order
-// 0) the rank per Lie order, as symObsChainRankProfile, is returned as well.
+// The unreduced rows of one chain to Lie order Nt and gap order Mtot, as constructed by
+// symObsNullChain for that chain alone, with the Lie order of each row and series row. Zero series
+// rows are retained, so that every series row has an order. The coefficients at an order are
+// independent of the highest order of the jets. If no segment boundary moves and no power of a
+// state at 0 occurs (`plain`), the rows of a lower order are therefore those with a lower tag, in
+// the same sequence, and symChainReduce computes the kernel of that order. With `profile` (gap
+// order 0) the rank per Lie order, as in symObsChainRankProfile, is returned as well.
 List chain_rows(List chain, int nLeaves, int nStates, IntegerVector zSlots, IntegerVector point,
                 double pIn, int Nt, int Mtot, int threads, bool profile, std::string session);
 
@@ -4678,7 +4726,7 @@ List chain_rows(List chain, int nLeaves, int nStates, IntegerVector zSlots, Inte
                            srows, nullptr, B, threads, -1, true, session))
     return List::create(_["ok"] = false);
   int N = Mtot + 1;
-  // rows run by segment, output, order and gap monomial; series rows by segment, output, order
+  // rows are ordered by segment, output, order and gap monomial; series rows by segment, output, order
   int nM = 1;
   {
     int K = std::max(1, nSeg - 1);
@@ -4736,7 +4784,7 @@ List chain_rows(List chain, int nLeaves, int nStates, IntegerVector zSlots, Inte
   return out;
 }
 
-// Drops the jets kept for continued calls; returns how many were kept.
+// Discards the jets retained for continued calls and returns the number of discarded sessions.
 int symClearJets() {
   std::lock_guard<std::mutex> lk(g_sess_mu);
   int n = (int)g_sess.size();
@@ -4745,16 +4793,16 @@ int symClearJets() {
   return n;
 }
 
-// Sets the bytes of Taylor values per column block when SYMIDENT_BLOCKMB is not set; returns the
-// bytes in effect.
+// Sets the budget in bytes for the Taylor values of one column block, effective if SYMIDENT_BLOCKMB
+// is not set; returns the budget in effect.
 double symSetBlockBytes(double bytes) {
   if (bytes >= 1048576.0) g_block_bytes.store((long long)bytes);
   return chain_block_bytes();
 }
 
-// The kernel of one chain from the unreduced rows and series rows (symObsChainRows, the
-// rows of a Lie order selected by tag), reduced as symObsNullChain reduces them: the same
-// rows in the same sequence give the same result. Zero series rows are left out.
+// The kernel of one chain from the unreduced rows and series rows (symObsChainRows, the rows of a
+// Lie order selected by tag). The reduction is that of symObsNullChain: the same rows in the same
+// sequence yield the same result. Zero series rows are omitted.
 List symChainReduce(IntegerMatrix rowsIn, IntegerMatrix srowsIn, int nz, int N, double pIn) {
   u64 p = (u64)pIn;
   std::vector<std::vector<u64> > rows(rowsIn.nrow(), std::vector<u64>(nz, 0)), ser;
@@ -4777,12 +4825,12 @@ List symChainReduce(IntegerMatrix rowsIn, IntegerMatrix srowsIn, int nz, int N, 
   return chain_result(rows, pivots, nz, rankS, ser, N, atOne);
 }
 
-// Rank of each segment's own rows at orders 0..Nt, at gap order 0, with a unit dual
-// column per state at the segment start and, where the start time depends on the
-// coordinates, a column -(k+1) y_{k+1}. `stateVals` (nSeg x nStates) replaces the start
-// states. Also returns the start states and the field at them. The columns of
-// `dropStates` (the jets of known inputs) are left out of the ranks. With `fromStates`,
-// the initial and event values are not evaluated: the starts are the rows of `stateVals`.
+// Rank of the rows of each segment at orders 0..Nt, at gap order 0, with a unit dual column per
+// state at the segment start and, if the start time depends on the coordinates, a column -(k+1)
+// y_{k+1}. `stateVals` (nSeg x nStates) replaces the start states. The start states and the field
+// at these states are returned as well. The columns of `dropStates` (the jets of known inputs) are
+// excluded from the ranks. With `fromStates`, the initial and event values are not evaluated: the
+// starts are the rows of `stateVals`.
 List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, IntegerVector point,
                    double pIn, int Nt, IntegerMatrix stateVals, int threads, IntegerVector dropStates,
                    bool fromStates, std::string session);
@@ -4803,6 +4851,7 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
                    bool fromStates, std::string session) {
   u64 p = (u64)pIn;
   int nz = zSlots.size(), nSeg = segs.size();
+  if (nz + nStates == 0) throw std::invalid_argument("sym_segment_ranks: no coordinate and no state");
   int wA = nz + nStates + 2, nzA = wA - 1, w0 = nz + 1;
   std::vector<int> dualCol(nLeaves, -1);
   for (int c = 0; c < nz; ++c) dualCol[zSlots[c]] = c;
@@ -4815,7 +4864,7 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
   IntegerMatrix ranks(nSeg, Nt + 1), start(nSeg, nStates), field(nSeg, nStates);
   LogicalVector moves(nSeg);
   if (!session.empty() && nSeg == 1 && fromStates && givenStates) {
-    // one segment from given states: the jets kept under `session` are continued
+    // one segment from given states: the jets stored under `session` are continued
     SegRaw seg = extract_seg_raw(segs[0], nLeaves, nStates, 1, p);
     bool mv = false;
     if (seg.hasTm) {
@@ -4824,8 +4873,9 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
         tmVal[L][0] = leaf[L];
         if (dualCol[L] >= 0) tmVal[L][1 + dualCol[L]] = 1;
       }
-      if (eval_ic_order0(tmVal, seg.tmOp, seg.tmA, seg.tmB, seg.tmCval, nLeaves, w0, p))
-        for (int c = 1; c < w0; ++c) if (tmVal[seg.tmOut[0]][c]) mv = true;
+      if (!eval_ic_order0(tmVal, seg.tmOp, seg.tmA, seg.tmB, seg.tmCval, nLeaves, w0, p))
+        return List::create(_["ok"] = false);
+      for (int c = 1; c < w0; ++c) if (tmVal[seg.tmOut[0]][c]) mv = true;
     }
     std::vector<u64> qs(nStates);
     for (int i = 0; i < nStates; ++i) qs[i] = red(stateVals(0, i), p);
@@ -4848,7 +4898,7 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
     SegRaw seg = extract_seg_raw(segs[sj], nLeaves, nStates, 1, p);
     // start state at gap order 0
     if (fromStates && givenStates) {
-      // the starts are those of stateVals alone, so each segment of a chain is ranked alone
+      // the starts are given by stateVals alone, so each segment of a chain is ranked independently
     } else if (sj == 0) {
       if (seg.hasIcSeed) {
         for (int i = 0; i < nStates; ++i) q[i] = seg.icSeed[i][0];
@@ -4888,12 +4938,12 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
         return List::create(_["ok"] = false);
       for (int c = 1; c < w0; ++c) if (tmVal[seg.tmOut[0]][c]) moves[sj] = true;
     }
-    // rows in (coordinates, states), the seeded lanes split into column blocks; the
-    // last column (time) is filled from the values below
+    // rows over (coordinates, states), the seeded lanes split into column blocks; the last column
+    // (time) is computed from the values below
     int nInstr = (int)seg.op.size(), instrBase = nLeaves + nStates;
     int nLane = nz + nStates;
     int nb = std::max(1, std::min(threads, nLane / 16));
-    int B = (nLane + nb - 1) / nb;
+    int B = std::max(1, (nLane + nb - 1) / nb);
     double perLane = (double)(instrBase + nInstr) * (Nt + 2) * 8.0;
     B = std::min(B, std::max(1, (int)(chain_block_bytes() / perLane) - 1));
     nb = (nLane + B - 1) / B;            // no empty trailing block
@@ -4955,7 +5005,7 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
           u64 y1 = yNext[(size_t)gi * (Nt + 1) + k];
           rows[(size_t)gi * (Nt + 1) + k][nzA - 1] = submod(0, mulmod((u64)(k + 1) % p, y1, p), p);
         }
-    // rows of negative order (an output 0/0 at the start, poles along the states) join order 0
+    // rows of negative order (an output 0/0 at the start, poles along the states) are added to order 0
     std::map<std::vector<u64>, std::vector<u64> > neg;
     for (int b = 0; b < nb; ++b)
       for (const auto& r : nB[b]) {
@@ -5000,12 +5050,12 @@ List segment_ranks(List segs, int nLeaves, int nStates, IntegerVector zSlots, In
                       _["field"] = field, _["moves"] = moves);
 }
 
-// Batched twin of per-condition symObsNullChain calls on the joint/equilibrate path:
-// one OpenMP task per (chain, seed, prime) triple. evalChain[e] selects the chain,
-// `seeds` (nB x nLeaves) holds the leaf residues with states written in, `primes`
-// one prime per eval. Segments are extracted once per (chain, distinct prime).
-// Returns nB results shaped like symObsNullChain; a vanishing denominator yields
-// ok = FALSE. `NtEval` (one per eval) caps an eval's Lie order below Nt.
+// Batched version of per-condition symObsNullChain calls on the joint/equilibrate path: one OpenMP
+// task per (chain, seed, prime) triple. evalChain[e] selects the chain, `seeds` (nB x nLeaves)
+// contains the leaf residues including the states, `primes` one prime per evaluation. Segments are
+// extracted once per (chain, distinct prime). Returns nB results in the format of symObsNullChain;
+// ok is False on a vanishing denominator. `NtEval` (one entry per evaluation) bounds the Lie order
+// of an evaluation below Nt.
 List symObsNullChainSeedBatch(List chains, IntegerVector evalChain,
                               IntegerMatrix seeds, NumericVector primes,
                               int nLeaves, int nStates, IntegerVector zSlots,
@@ -5032,8 +5082,8 @@ List symObsNullChainSeedBatch(List chains, IntegerVector evalChain,
   int nPr = (int)distinct.size();
   int N = Mtot + 1;
 
-  // serial pre-pass per distinct prime into flat vectors: the parallel build reads no Value
-  // or List
+  // serial extraction per distinct prime into flat vectors: the parallel construction must not
+  // access a Value or List
   std::vector<std::vector<std::vector<SegRaw> > >
       segsRaw(nPr, std::vector<std::vector<SegRaw> >(T));
   for (int t = 0; t < T; ++t) {
@@ -5048,7 +5098,7 @@ List symObsNullChainSeedBatch(List chains, IntegerVector evalChain,
 
   std::vector<int> ec(nB), ntOf(nB, Nt);
   for (int e = 0; e < nB; ++e) ec[e] = evalChain[e];
-  // per eval an optional continuation series of the leaves (nLeaves x T), reduced here
+  // per evaluation an optional continuation series of the leaves (nLeaves x T), reduced here
   std::vector<std::vector<std::vector<u64> > > serE(nB);
   std::vector<char> hasSer(nB, 0);
   if (!Rf_isNull(seedSer)) {
@@ -5113,10 +5163,10 @@ List symObsNullChainSeedBatch(List chains, IntegerVector evalChain,
   return out;
 }
 
-// Batched twin of per-point symObsNullChain calls on the plain gap path: every
-// (point, chain) jet in one OpenMP loop, then each point's stacked rows reduced as
-// symObsNullChain does, again in parallel. `points` (nB x nLeaves) holds one leaf
-// point per evaluation and `primes` the matching prime; NtChain caps a chain's Lie order as in
+// Batched version of per-point symObsNullChain calls on the plain gap path: all (point, chain) jets
+// are computed in one OpenMP loop, and the stacked rows of each point are then reduced as in
+// symObsNullChain, again in parallel. `points` (nB x nLeaves) contains one leaf point per
+// evaluation and `primes` the corresponding prime; NtChain bounds the Lie order of a chain as in
 // symObsNullChain. Segments are extracted once per (chain, distinct prime).
 List symObsNullChainPointBatch(List chains, int nLeaves, int nStates, IntegerVector zSlots,
                                IntegerMatrix points, NumericVector primes, int Nt, int Mtot,
@@ -5143,7 +5193,7 @@ List symObsNullChainPointBatch(List chains, int nLeaves, int nStates, IntegerVec
   int nPr = (int)distinct.size();
   int N = Mtot + 1;
 
-  // serial pre-pass into flat vectors: the parallel part reads no Value or List
+  // serial extraction into flat vectors: the parallel region must not access a Value or List
   std::vector<std::vector<std::vector<SegRaw> > >
       segsRaw(nPr, std::vector<std::vector<SegRaw> >(T));
   for (int t = 0; t < T; ++t) {
@@ -5226,10 +5276,11 @@ List symObsNullChainPointBatch(List chains, int nLeaves, int nStates, IntegerVec
   return out;
 }
 
-// Rank over GF(p)((eps)) of series rows S (rows x nz*N, entry c at columns
-// c*N .. c*N+N-1), restricted to the 0-based columns `cols` (all when empty).
-// Returns the rank and the echelon rows; with support = TRUE also the columns a
-// kernel vector can move, those whose removal keeps the rank.
+// Rank over GF(p)((eps)) of series rows S (rows x nz*N, entry c at columns c*N .. c*N+N-1),
+// restricted to the 0-based columns `cols` (all when empty). Returns the rank and the echelon rows;
+// with support = True also the columns in which a kernel vector can be nonzero, i.e. those whose
+// removal preserves the rank. `rowPrec` is the number of known coefficients per row; if
+// `atOneBelow` exceeds the rank, the reduced rows R of the kernel at eps = 1 are returned as well.
 List symSeriesRank(IntegerMatrix S, int nz, int N, double pIn, IntegerVector cols,
                    bool support = false, int atOneBelow = -1, int cores = 1,
                    IntegerVector rowPrec = IntegerVector()) {
@@ -5244,12 +5295,12 @@ List symSeriesRank(IntegerMatrix S, int nz, int N, double pIn, IntegerVector col
   for (int i = 0; i < rowPrec.size() && i < nr; ++i) P[i] = std::min(N, (int)rowPrec[i]);
   int rank = rref_series_mod(A, nz, N, p, mask, cores, false, &P);
   List out = List::create(_["rank"] = rank, _["S"] = series_matrix(A, rank, nz * N));
-  // atOneBelow: the rank of the stacked coefficient rows; below it, try the kernel at
-  // eps = 1 and return the reduced kernel rows
+  // atOneBelow is the rank of the stacked coefficient rows; for a lower series rank the kernel at
+  // eps = 1 is computed and returned as reduced rows
   if (atOneBelow > rank && !cols.size()) {
     std::vector<std::vector<u64> > K, R;
     std::vector<int> piv;
-    if (series_kernel_at_one(A, rank, nz, N, p, K)) {
+    if (series_kernel_at_one(A, rank, nz, N, p, K, &P)) {
       annihilator_rows(K, nz, p, R, piv);
       IntegerMatrix Rm((int)piv.size(), nz);
       for (size_t i = 0; i < piv.size(); ++i)
@@ -5267,7 +5318,8 @@ List symSeriesRank(IntegerMatrix S, int nz, int N, double pIn, IntegerVector col
         if (!mask[c]) continue;
         std::vector<std::vector<u64> > B(A.begin(), A.begin() + rank);
         std::vector<char> m2 = mask; m2[c] = 0;
-        keep[c] = rref_series_mod(B, nz, N, p, m2) == rank;
+        std::vector<int> PB(P.begin(), P.begin() + rank);
+        keep[c] = rref_series_mod(B, nz, N, p, m2, 1, false, &PB) == rank;
       } catch (...) {
         guard_.capture();
       }
@@ -5280,9 +5332,9 @@ List symSeriesRank(IntegerMatrix S, int nz, int N, double pIn, IntegerVector col
   return out;
 }
 
-// Series rows S (rows x nz*N) reduced on the columns `first` (0-based); the rows without
-// a pivot there, on the other columns, are Q (nOther*N wide, zero rows dropped) with
-// their precisions prec. Returns r1 (the pivots in `first`), Q and prec.
+// Reduces the series rows S (rows x nz*N) on the columns `first` (0-based). The rows without a
+// pivot there, restricted to the other columns, form Q (nOther*N wide, zero rows dropped) with the
+// precisions prec. Returns r1 (the number of pivots in `first`), Q and prec.
 List symSeriesProject(IntegerMatrix S, int nz, int N, double pIn, IntegerVector first,
                       int cores = 1) {
   u64 p = (u64)pIn;
@@ -5315,8 +5367,8 @@ List symSeriesProject(IntegerMatrix S, int nz, int N, double pIn, IntegerVector 
   return List::create(_["r1"] = r1, _["Q"] = Q, _["prec"] = qp);
 }
 
-// Solve A x = b over GF(p); returns the solution (free variables zero) or
-// R_NilValue when the system is inconsistent.
+// Solves A x = b over GF(p); returns the solution with the free variables set to zero, or
+// R_NilValue if the system is inconsistent.
 SEXP symSolveMod(IntegerMatrix A, IntegerVector b, double pIn) {
   u64 p = (u64)pIn;
   int nr = A.nrow(), nc = A.ncol();
@@ -5334,7 +5386,7 @@ SEXP symSolveMod(IntegerMatrix A, IntegerVector b, double pIn) {
   return x;
 }
 
-// A B over GF(p) for residues below p (int64 entries), rows of A in parallel.
+// The product A B over GF(p) for integer-valued doubles, computed in parallel over the rows of A.
 NumericMatrix symMatMulMod(NumericMatrix A, NumericMatrix B, double pIn, int cores = 1) {
   u64 p = (u64)pIn;
   int n = A.nrow(), m = A.ncol(), k = B.ncol();
@@ -5376,7 +5428,7 @@ NumericMatrix symMatMulMod(NumericMatrix A, NumericMatrix B, double pIn, int cor
   return C;
 }
 
-// The rows of M (residues below p), in order, that are independent of the rows before them, and the rank.
+// The indices of the rows of M (residues below p) that are independent of the preceding rows, in order, and the rank.
 List symIndependentRows(NumericMatrix M, double pIn, int cores = 1) {
   u64 p = (u64)pIn;
   int nr = M.nrow(), nc = M.ncol();
@@ -5393,8 +5445,8 @@ List symIndependentRows(NumericMatrix M, double pIn, int cores = 1) {
   return List::create(_["rows"] = out, _["rank"] = basis.rank());
 }
 
-// Compiled twin of gfp.rref_modp (joint/equilibrate path, per sample point).
-// Entries are doubles in [0, p); returns the pivot rows, 0-based pivot columns and
+// Compiled counterpart of gfp.rref_modp (joint/equilibrate path, per sample point). Entries are
+// integer-valued doubles, reduced modulo p here; returns the pivot rows, 0-based pivot columns and
 // rank.
 List symRrefMod(NumericMatrix M, double pIn) {
   u64 p = (u64)pIn;
@@ -5416,11 +5468,11 @@ List symRrefMod(NumericMatrix M, double pIn) {
   return List::create(_["R"] = R, _["piv"] = piv, _["rank"] = rank);
 }
 
-// Gauge fill, incremental. F is the RREF (rows by ascending pivot, 0-based in piv) of
-// the kernel vectors that vanish on the coordinates fixed so far. Fixing column k
-// drops the row with pivot k, or else eliminates k with the last row that moves it;
-// the result is again an RREF. symGaugeScores returns the nonzero count after fixing
-// each candidate, symGaugeFix applies one.
+// Gauge fill, incremental. F is the RREF (rows by ascending pivot, 0-based in piv) of the kernel
+// vectors that vanish on the coordinates fixed so far. Fixing column k removes the row with pivot
+// k, or otherwise eliminates k with the last row that is nonzero in column k; the result is again
+// an RREF. symGaugeScores returns the number of nonzero entries after fixing each candidate,
+// symGaugeFix fixes one candidate.
 static void gauge_fix_rows(std::vector<std::vector<u64> >& A, std::vector<int>& piv,
                            int k, u64 p) {
   int d = (int)A.size(), js = -1;
@@ -5498,12 +5550,12 @@ List symGaugeFix(NumericMatrix F, IntegerVector piv, double pIn, int k) {
   return List::create(_["R"] = R, _["piv"] = IntegerVector(pv.begin(), pv.end()));
 }
 
-// Fit num/den to samples of one nullspace entry over GF(p): sampleU holds the
-// variables per sample, mons the monomial exponents (row 0 constant), rvals the
-// entry values. num - r*den = 0 is homogeneous, so the fit is the kernel of the
-// sample matrix (denominators without constant term included). status is
-// "inconsistent" (degree too low), "ambiguous" (kernel dimension > 1) or "ok" with
-// the kernel vector (free coefficient one) and free column, to agree across primes.
+// Rational fit num/den to samples of one nullspace entry over GF(p): sampleU contains the variables
+// per sample, mons the monomial exponents (row 0 constant), rvals the entry values. The equation
+// num - r*den = 0 is homogeneous, so the fit is the kernel of the sample matrix (denominators
+// without constant term included). status is "inconsistent" (degree too low), "ambiguous" (kernel
+// dimension > 1) or "ok" with the kernel vector (free coefficient one) and the free column, which
+// must agree across primes.
 List symFitRational(IntegerMatrix sampleU, IntegerMatrix mons,
                     IntegerVector rvals, double pIn) {
   u64 p = (u64)pIn;
@@ -5559,7 +5611,7 @@ List symRatRecon(IntegerMatrix residues, IntegerVector primes) {
   }
   if (prodBits >= 127)
     stop("symRatRecon: prime product exceeds the u128 CRT capacity (2^127); "
-         "reduce the number or size of primes in .symPrimes");
+         "reduce the number or size of the primes");
   CharacterVector num(k), den(k);
   for (int row = 0; row < k; ++row) {
     u128 r = 0, M = 1;
@@ -5616,13 +5668,12 @@ static std::vector<u64> berlekamp_massey(const std::vector<u64>& s, u64 p) {
   return C;
 }
 
-// Sparse multivariate polynomial interpolation (Ben-Or-Tiwari) from a geometric
-// evaluation sequence seq[k] = f(b_1^k, ..., b_n^k) mod p. monoTab lists candidate
-// exponent vectors (rows) and monoRes their monomial values prod b_j^{e_j} mod p;
-// the recovered term monomials are the candidates whose value is a root of the
-// Berlekamp-Massey locator, and their coefficients come from a transposed
-// Vandermonde solve. status is "ok", "needmore" (sequence too short for the
-// recovered order) or "noroots" (locator roots are not legal monomial values).
+// Sparse multivariate polynomial interpolation (Ben-Or-Tiwari) from a geometric evaluation sequence
+// seq[k] = f(b_1^k, ..., b_n^k) mod p. monoTab contains the candidate exponent vectors (rows) and
+// monoRes the corresponding monomial values prod b_j^{e_j} mod p. The terms of f are the candidates
+// whose value is a root of the Berlekamp-Massey locator; the coefficients are the solution of a
+// transposed Vandermonde system. status is "ok", "needmore" (sequence too short for the recovered
+// order) or "noroots" (locator roots that are not values of candidate monomials).
 List symSparsePoly(IntegerVector seq, IntegerMatrix monoTab, IntegerVector monoRes,
                    double pIn) {
   u64 p = (u64) pIn;
@@ -5674,9 +5725,9 @@ List symSparsePoly(IntegerVector seq, IntegerMatrix monoTab, IntegerVector monoR
 }
 
 
-// Modular values of the monomials prod_j bases_j^{expts(i,j)} mod p, one per row
-// of `expts`. Negative exponents use the modular inverse, so Laurent monomials are
-// supported. Builds the candidate-monomial residues for sparse interpolation.
+// Residues of the monomials prod_j bases_j^{expts(i,j)} mod p, one per row of `expts`. Negative
+// exponents are evaluated by the modular inverse, so Laurent monomials are supported. Provides the
+// residues of the candidate monomials for the sparse interpolation.
 IntegerVector symMonoResidues(IntegerMatrix expts, IntegerVector bases, double pIn) {
   u64 p = (u64) pIn;
   int nr = expts.nrow(), nc = expts.ncol();
@@ -5695,8 +5746,8 @@ IntegerVector symMonoResidues(IntegerMatrix expts, IntegerVector bases, double p
 }
 
 
-// Berlekamp-Massey order (LFSR length) of a GF(p) sequence: the number of terms
-// the sequence requires, used to grow the sparse sampling until it stabilizes.
+// Berlekamp-Massey order (LFSR length) of a GF(p) sequence: the number of terms the sequence
+// requires. The sparse sampling is extended until this order is constant.
 int symBMorder(IntegerVector seq, double pIn) {
   u64 p = (u64) pIn;
   int len = seq.size();
@@ -5706,11 +5757,10 @@ int symBMorder(IntegerVector seq, double pIn) {
 }
 
 
-// Univariate Cauchy (rational) interpolation A(t)/B(t) = r(t) over GF(p), with
-// deg A = dN, deg B = dD, from samples (tnodes, rvals); normalized so B(0) = 1.
-// Returns the values A(1) and B(1) (= N(point)/D(s) and D(point)/D(s) when the
-// caller samples r along the ray s + t*(point - s)). status is "ok",
-// "ambiguous" (the (dN, dD) guess does not give a one-dimensional fit) or
+// Univariate Cauchy (rational) interpolation A(t)/B(t) = r(t) over GF(p), with deg A = dN, deg B =
+// dD, from samples (tnodes, rvals), normalized to B(0) = 1. Returns the values A(1) and B(1) (=
+// N(point)/D(s) and D(point)/D(s) when the caller samples r along the ray s + t*(point - s)).
+// status is "ok", "ambiguous" (the fit for the assumed (dN, dD) is not one-dimensional) or
 // "badshift" (B(0) = 0 at this shift). Used by the general sparse-rational path.
 List symCauchyEval(IntegerVector tnodes, IntegerVector rvals, int dN, int dD,
                    double pIn) {
@@ -5747,14 +5797,14 @@ List symCauchyEval(IntegerVector tnodes, IntegerVector rvals, int dN, int dD,
                       _["D"] = (double) mulmod(B1, ib0, p));
 }
 
-// The reduction of the polynomial system of a fiber over GF(p) before msolve. A
-// polynomial is a map from a monomial, (variable, exponent) pairs by ascending variable,
-// to a nonzero residue. (1) An equation a*v + b in one variable v fixes v = -b/a, which
-// is substituted in every equation and factor of the saturation that holds v; a nonzero
-// constant equation or a vanishing factor leaves no solution. (2) A variable from m0 on,
-// in no factor, that occurs in one equation only and there only as the monomial v, is
-// fixed by that equation for any values of the others: the equation goes. The result
-// does not depend on the order of the steps.
+// Reduction of the polynomial system of a fiber over GF(p) before the call of msolve. A polynomial
+// is a map from a monomial, (variable, exponent) pairs by ascending variable, to a nonzero residue.
+// (1) An equation a*v + b in one variable v determines v = -b/a, which is substituted in every
+// equation and factor of the saturation that contains v; a nonzero constant equation or a vanishing
+// factor implies that no solution exists. (2) A variable from m0 on that occurs in no factor and in
+// one equation only, and there only as the monomial v, is determined by that equation for any
+// values of the others, and the equation is removed. The result is independent of the order of the
+// steps.
 namespace {
 
 typedef std::vector<std::pair<int, int> > Mono;
@@ -5791,7 +5841,7 @@ List fiber_encode(const std::vector<SPoly>& ps, const std::vector<char>& alive) 
                       _["exp"] = IntegerVector(ex.begin(), ex.end()));
 }
 
-// v = x in P; true if P changed
+// substitutes v = x in P; true if P changed
 bool fiber_subst(SPoly& P, int v, u64 x, u64 p) {
   SPoly out;
   bool hit = false;
@@ -5811,7 +5861,7 @@ bool fiber_subst(SPoly& P, int v, u64 x, u64 p) {
   return true;
 }
 
-// the variable of an equation a*v + b with a != 0, else -1
+// the variable v of an equation a*v + b with a != 0, or -1 for any other equation
 int fiber_linear_var(const SPoly& P) {
   int v = -1;
   for (const auto& kv : P) {
@@ -5871,7 +5921,7 @@ List symFiberReduce(IntegerVector ps, IntegerVector pc, IntegerVector pt, Intege
     }
   }
   if (!fixedVar.empty()) {
-    // as after a substitution: a constant equation has no solution, a constant factor vanishes nowhere
+    // the tests applied after a substitution: a constant equation has no solution, a constant factor does not vanish
     for (size_t j = 0; j < P.size(); ++j) if (palive[j] && fiber_constant(P[j])) return none();
     for (size_t j = 0; j < S.size(); ++j) {
       if (!salive[j]) continue;
@@ -5879,7 +5929,7 @@ List symFiberReduce(IntegerVector ps, IntegerVector pc, IntegerVector pt, Intege
       if (fiber_constant(S[j])) salive[j] = 0;
     }
   }
-  // the jets that one equation fixes
+  // the variables determined by a single equation
   std::vector<char> inSat((size_t)nv, 0);
   for (size_t j = 0; j < S.size(); ++j)
     if (salive[j]) for (const auto& kv : S[j]) for (const auto& ve : kv.first) inSat[(size_t)ve.first] = 1;

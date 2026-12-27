@@ -1,22 +1,23 @@
-"""Input-output relations by elimination (docs/method/global.rst, "The exact count"): the states eliminated by
-resultants over Z[theta] in the order of StructuralIdentifiability.jl (find_ioequations), each resultant factored, and
-a factor dropped where it is nonzero at a point of a trajectory modulo a prime. The product of the factors kept
-vanishes along every trajectory, so the relation is exact."""
+"""Input-output relations by elimination (docs/method/global.rst, "The exact count"). The states are eliminated by
+resultants over Z[theta] in the order of StructuralIdentifiability.jl (find_ioequations), each resultant is factored,
+and a factor that is nonzero at a point of a trajectory modulo a prime is discarded. The product of the remaining
+factors vanishes along every trajectory, so that the relation is exact."""
 
 import math
+import random
 import types
 
 import flint
 
 from ..gfp import all_primes
-from . import ioproj
+from . import ioproj, work
 
 # test points of the refutation of a factor
 _POINTS = 3
 
 
 class _Ring:
-    """The polynomials over Z in the coordinates, the unknown states and their derivatives, the known states and the
+    """The polynomial ring over Z in the coordinates, the unknown states and their derivatives, the known states and the
     derivatives of the observables up to `order`, those of `naux` auxiliary observables last."""
 
     def __init__(self, rel, order, naux=0):
@@ -53,7 +54,8 @@ class _Ring:
         return self.gens[self.at[f"si_y{r}_{k}"]]
 
     def poly(self, P):
-        """A polynomial of the ring of the relations, over Q, as a primitive polynomial over Z, and the factor."""
+        """A polynomial over Q of the ring of the relations, multiplied by the least common denominator, as a polynomial
+        over Z."""
         terms = list(P.terms())
         den = math.lcm(*[int(c.denominator) for _, c in terms]) if terms else 1
         n = len(self.names)
@@ -82,8 +84,8 @@ def _deg(P, v):
 
 
 def _coeff(P, v, k):
-    """The coefficient of variable v to the power k, a polynomial in the others: the k-th derivative in v at v = 0
-    over k!, formed by flint without the terms as Python objects."""
+    """The coefficient of variable v to the power k, a polynomial in the others: the k-th derivative in v at v = 0 over
+    k!, computed by FLINT without conversion of the terms to Python objects."""
     D = P
     for _ in range(k):
         D = D.derivative(v)
@@ -94,6 +96,29 @@ def _coeff(P, v, k):
 
 # the most terms of a polynomial the elimination factors
 _FACTOR_TERMS = 200
+# the most terms of the polynomials whose common factors are removed; the products of longer ones pass the caps
+_GCD_TERMS = 300000
+
+
+def _times(a, b):
+    """The product of two polynomials, the term products charged to the meter of work.budget() before."""
+    work.charge(len(a) * len(b))
+    return a * b
+
+
+def _quotient(a, b):
+    """a / b over Z where b divides a, else None. The values at one integer point exclude most polynomials b without the
+    division, whose quotient and remainder can have far more terms than a."""
+    if b.is_zero() or any(x < y for x, y in zip(a.degrees(), b.degrees())):
+        return None
+    if not b.is_constant():
+        rng = random.Random(0)
+        pt = [rng.randrange(2, 1 << 20) for _ in b.degrees()]
+        den = int(b(*pt))
+        if den and int(a(*pt)) % den:
+            return None
+    q, r = divmod(a, b)
+    return q if r.is_zero() else None
 
 
 class Eliminator:
@@ -174,7 +199,7 @@ class Eliminator:
         for j in R.unknown:
             v = R.at[f"si_x{j}"]
             if _deg(P, v) > 0:
-                out += P.derivative(R.names[v]) * R.d(j)
+                out += _times(P.derivative(R.names[v]), R.d(j))
         for j, (N, D) in self.known_d.items():
             v = R.at[f"si_u{j}"]
             if _deg(P, v) > 0:
@@ -183,35 +208,37 @@ class Eliminator:
                 c = int(D.coeffs()[0])
                 if c != 1:
                     raise ValueError("a known state whose derivative has a rational coefficient")
-                out += P.derivative(R.names[v]) * N
+                out += _times(P.derivative(R.names[v]), N)
         for r in range(len(self.rel.y) + len(self.aux)):
             for k in range(R.order + 1):
                 v = R.at[f"si_y{r}_{k}"]
                 if _deg(P, v) > 0:
                     if k == R.order:
                         raise ValueError("the derivatives of an observable past the order of the ring")
-                    out += P.derivative(R.names[v]) * R.y(r, k + 1)
+                    out += _times(P.derivative(R.names[v]), R.y(r, k + 1))
         if any(_deg(P, R.at[f"si_d{j}"]) > 0 for j in R.unknown):
             raise ValueError("a derivative of a state in a polynomial to differentiate")
         return out
 
     def eliminate(self, f, g, v):
-        """A polynomial free of variable v from f and g, both vanishing along every trajectory: their resultant in v
-        after the reductions of the leading coefficients, factored, with the factors nonzero at a test point
-        dropped."""
+        """A polynomial free of variable v obtained from f and g, which both vanish along every trajectory: their
+        resultant in v after the reductions of the leading coefficients, factored, without the factors that are nonzero
+        at a test point."""
         while not f.is_zero() and not g.is_zero():
             self._within(f, g)
             if _deg(f, v) > _deg(g, v):
                 f, g = g, f
             df, dg = _deg(f, v), _deg(g, v)
             lf, lg = _coeff(f, v, df), _coeff(g, v, dg)
-            q, r = divmod(lg, lf)
-            if r.is_zero():
+            q = _quotient(lg, lf)
+            if q is not None:
+                work.charge(len(q) * len(f))
                 g = g - q * f * self.R.gens[v] ** (dg - df)
                 continue
             if df == dg:
-                q, r = divmod(lf, lg)
-                if r.is_zero():
+                q = _quotient(lf, lg)
+                if q is not None:
+                    work.charge(len(q) * len(g))
                     f = f - q * g
                     continue
             break
@@ -223,8 +250,7 @@ class Eliminator:
             res = g
         else:
             # polynomials in v^d: the resultant in v^d
-            exps = {m[v] for P in (f, g) for m in P.monoms()}
-            d = math.gcd(*exps)
+            d = math.gcd(*[math.gcd(*(x[v] for x in P.deflation_index())) for P in (f, g)])
             if d > 1:
                 f, g = (_deflate(P, v, d) for P in (f, g))
             res, extra = _resultant(f, g, v, self.terms)
@@ -232,9 +258,9 @@ class Eliminator:
         return self.keep(res)
 
     def keep(self, P, extra=()):
-        """The product of the irreducible factors of P and of the polynomials `extra`, whose product vanishes along
-        every trajectory, that vanish at every test point: one of the factors vanishes along every trajectory, and a
-        factor nonzero at a point of a trajectory is not it."""
+        """The product of those irreducible factors of P and of the polynomials `extra` that vanish at every test point.
+        The product of P and `extra` vanishes along every trajectory, hence so does one of the factors, and a factor
+        that is nonzero at a point of a trajectory is excluded."""
         if P.is_zero():
             return P
         self._within(P, *extra)
@@ -250,17 +276,18 @@ class Eliminator:
             raise ValueError("every factor of a resultant is nonzero at a point of a trajectory")
         out = kept[0]
         for F in kept[1:]:
-            out = out * F
+            out = _times(out, F)
         return out
 
     def _within(self, *polys):
-        """A ValueError where a polynomial has more terms than the cap."""
+        """Raise a ValueError if a polynomial has more terms than the cap."""
         n = max(len(P) for P in polys)
         if n > self.terms:
             raise ValueError(f"a polynomial of {n:,} terms, past the cap elimination_terms of {int(self.terms):,}")
 
     def run(self):
-        """{observable: relation} in the derivatives of the observables, the known states and the coordinates."""
+        """({observable: relation}, {observable: order}): relations in the derivatives of the observables, the known
+        states and the coordinates."""
         R = self.R
         y_orders = {r: 0 for r in self.y_eqs}
         while True:
@@ -300,10 +327,10 @@ class Eliminator:
         return self.y_eqs, y_orders
 
     def change(self, r, v, nxt):
-        """The change of variables of StructuralIdentifiability.jl before the state v leaves the equation of
-        observable r, linear in v: where the coefficient of v is A x + B in another state x, with A free of the
-        states and B nonzero, x becomes x + B / A in every equation and test point, and x' becomes x' + (B / A)'.
-        Returns the prolonged equation `nxt` in the new variables."""
+        """The change of variables of StructuralIdentifiability.jl before the elimination of the state v from the
+        equation of observable r, linear in v: if the coefficient of v is A x + B in another state x, with A free of the
+        states and B nonzero, x + B / A is the new variable x, and x' + (B / A)' the new x', in every equation and test
+        point. Return the prolonged equation `nxt` in the new variables."""
         R = self.R
         AyB = _coeff(self.y_eqs[r], R.at[f"si_x{v}"], 1)
         states = {R.at[f"si_x{j}"] for j in self.x_eqs} | {R.at[f"si_d{j}"] for j in self.x_eqs}
@@ -312,6 +339,8 @@ class Eliminator:
             if x == v or _deg(AyB, xi) != 1:
                 continue
             A, B = _coeff(AyB, xi, 1), _coeff(AyB, xi, 0)
+            if len(AyB) > _GCD_TERMS:
+                continue
             h = A.gcd(B)
             A, B = A // h, B // h
             if B.is_zero() or any(_deg(A, s_) > 0 for s_ in states):
@@ -320,7 +349,9 @@ class Eliminator:
                 dA, dB = self.derive(A), self.derive(B)
             except ValueError:
                 continue
-            nd, dd = A * dB - dA * B, A * A
+            nd, dd = _times(A, dB) - _times(dA, B), _times(A, A)
+            if len(nd) + len(dd) > _GCD_TERMS:
+                continue
             h = nd.gcd(dd)
             nd, dd = nd // h, dd // h
             pts = []
@@ -375,8 +406,8 @@ class Eliminator:
         return back
 
     def linear(self, f, g, v):
-        """(A, B) with A v + B in the ideal of f and g, A nonzero at a test point: one of them where it has degree one
-        in v, else their first subresultant in v; None where A vanishes at the test points."""
+        """(A, B) with A v + B in the ideal of f and g and A nonzero at a test point: one of the two polynomials if it
+        has degree one in v, else their first subresultant in v; None if A vanishes at the test points."""
         self._within(f, g)
         pair = None
         for P in (f, g):
@@ -394,17 +425,20 @@ class Eliminator:
 # the most degree in the states and the most total degree of an auxiliary observable, as in
 # StructuralIdentifiability.jl (saturate_outputs)
 _AUX_DEGREE = (3, 10)
+# the most term products of one Lie derivative that saturation() forms, and of the denominators of a model
+_AUX_PRODUCTS = 10**9
 
 
 def _lift(P, ctx):
-    """P, a polynomial in the coordinates and the states, in the ring `ctx` whose first variables are those of P."""
+    """P, a polynomial in the coordinates and the states, as an element of the ring `ctx` whose first variables are
+    those of P."""
     n = len(ctx.names())
     return ctx.from_dict({tuple(m) + (0,) * (n - len(m)): c for m, c in P.to_dict().items()})
 
 
 def saturation_orders(rel, R):
-    """{observable: order}: two plus the most steps along the graph of the states read until a step reaches more
-    states whose right-hand side reads a known state, zero where none does (propose_orders of
+    """{observable: order}: two plus the largest number of steps along the dependency graph of the states at which a
+    step reaches further states whose right-hand side depends on a known state, zero if there is none (propose_orders of
     StructuralIdentifiability.jl)."""
     reads, with_u = {}, set()
     for j in R.unknown:
@@ -434,34 +468,45 @@ def saturation_orders(rel, R):
 
 
 def saturation(rel, R, p, rng, split=()):
-    """[(r, j, N, D)]: Lie derivatives N / D of the observables, in R, algebraically independent of the observables
-    and of each other over the coordinates and the known states, fewest degree and terms first (saturate_outputs of
-    StructuralIdentifiability.jl); empty without known states. Each is the j-th derivative of observable r along
-    every trajectory, or with `split`, known states, a coefficient in these of one."""
+    """[(r, j, N, D)]: Lie derivatives N / D of the observables, in R, algebraically independent of the observables and
+    of each other over the coordinates and the known states, in increasing degree and number of terms (saturate_outputs
+    of StructuralIdentifiability.jl); empty without known states. Each is the j-th derivative of observable r along
+    every trajectory or, with the known states `split`, a coefficient of such a derivative in these states. An
+    observable ends before a derivative of more than _AUX_PRODUCTS term products; the attribute `cut_aux` of `rel` then
+    names this limit."""
     if not R.known:
         return []
     xs = [R.at[f"si_x{j}"] for j in R.unknown]
     one = R.ctx.from_dict({(0,) * len(R.names): 1})
     Q, rhs = one, {}
-    for j in R.unknown:
+
+    def limited(n):
+        """Charge n term products to be formed and return whether they are within the cap of one derivative."""
+        if n > _AUX_PRODUCTS:
+            rel.cut_aux = f"a Lie derivative of more than {_AUX_PRODUCTS:,} term products"
+            return False
+        work.charge(n)
+        return True
+
+    for j in R.unknown + R.known:
         N, D = R.parts(rel.f[j])
-        rhs[R.at[f"si_x{j}"]] = (N, D)
-        Q = Q * D // Q.gcd(D)
-    for j in R.known:
-        N, D = R.parts(rel.f[j])
-        if not D.is_constant():
+        if j in R.known and not D.is_constant():
             return []
-        rhs[R.at[f"si_u{j}"]] = (N, D)
+        rhs[R.at[f"si_{'u' if j in R.known else 'x'}{j}"]] = (N, D)
+        if not limited(len(Q) * len(D)):
+            return []
         Q = Q * D // Q.gcd(D)
     cut = {R.at[f"si_u{j}"] for j in getattr(rel, "cut", ())}
+    if not limited(sum(len(N) * len(Q) for N, _ in rhs.values())):
+        return []
     F = {v: N * (Q // D) for v, (N, D) in rhs.items()}
 
     def flow(P):
-        out = R.ctx.from_dict({})
-        for v, f in F.items():
-            if _deg(P, v) > 0:
-                out += P.derivative(R.names[v]) * f
-        return out
+        """The derivative of P times Q along the flow; None past the cap."""
+        dP = {v: P.derivative(R.names[v]) for v in F if _deg(P, v) > 0}
+        if not limited(sum(len(d) * len(F[v]) for v, d in dP.items())):
+            return None
+        return sum((d * F[v] for v, d in dP.items()), R.ctx.from_dict({}))
 
     def x_degree(P):
         return max((sum(m[v] for v in xs) for m in P.monoms()), default=0)
@@ -493,7 +538,7 @@ def saturation(rel, R, p, rng, split=()):
     us = [R.at[f"si_u{j}"] for j in split]
 
     def pieces(N, D):
-        """N / D, or with `split` the coefficients of N in the known states over D where D reads none."""
+        """N / D, or with `split` the coefficients of N in the known states over D, provided that D is free of them."""
         if not us or any(_deg(D, v) > 0 for v in us):
             return [(N, D)]
         out = {}
@@ -518,7 +563,12 @@ def saturation(rel, R, p, rng, split=()):
             for N0, D0 in cur:
                 if any(_deg(P, v) > 0 for P in (N0, D0) for v in cut):
                     continue
-                N1, D1 = flow(N0) * D0 - N0 * flow(D0), Q * D0 * D0
+                dN, dD = flow(N0), flow(D0)
+                size = None if dN is None or dD is None else len(dN) * len(D0) + len(N0) * len(dD)
+                if size is None or not limited(size + (len(Q) + work.power_terms(len(D0), 2)) * len(D0)):
+                    nxt = []
+                    break
+                N1, D1 = dN * D0 - N0 * dD, Q * D0 * D0
                 h = N1.gcd(D1)
                 for N, D in pieces(N1 // h, D1 // h):
                     h = N.gcd(D)
@@ -545,18 +595,21 @@ def _subst(P, v, num, den):
     out = P.context().from_dict({})
     for k, c in enumerate(cs):
         if not c.is_zero():
-            out += c * num**k * den ** (d - k)
+            out += _times(_times(c, _power(num, k)), _power(den, d - k))
     return out
+
+
+def _power(P, e):
+    """P^e, the term products of the repeated product charged before."""
+    work.charge(sum(work.power_terms(len(P), k) * len(P) for k in range(1, e)))
+    return P**e
 
 
 def _deflate(P, v, d):
     """P(v^(1/d)) for a polynomial in v^d."""
-    out = {}
-    for m, c in P.to_dict().items():
-        mm = list(m)
-        mm[v] //= d
-        out[tuple(mm)] = c
-    return P.context().from_dict(out)
+    N = [1] * P.context().nvars()
+    N[v] = d
+    return P.deflate(N)
 
 
 def _coeffs(P, v):
@@ -565,10 +618,10 @@ def _coeffs(P, v):
 
 
 def _resultant(f, g, v, cap=math.inf):
-    """(D, factors): the determinant D of the Bezout matrix of f and g in v (the Sylvester matrix where the lower
-    degree is one), the greatest common divisors of the rows and columns divided out first, and these divisors: D
-    times their product is the resultant times a power of a leading coefficient, as in StructuralIdentifiability.jl.
-    A ValueError where a minor has more than `cap` terms."""
+    """(D, factors): the determinant D of the Bezout matrix of f and g in v (the Sylvester matrix if the lower degree is
+    one) after division by the greatest common divisors of the rows and columns, and these divisors: D times their
+    product is the resultant times a power of a leading coefficient, as in StructuralIdentifiability.jl. A ValueError is
+    raised if a minor has more than `cap` terms."""
     if _deg(f, v) > _deg(g, v):
         f, g = g, f
     df, dg = _deg(f, v), _deg(g, v)
@@ -577,6 +630,8 @@ def _resultant(f, g, v, cap=math.inf):
     if df > 1:
         n = dg
         cf += [zero] * (n + 1 - len(cf))
+        # the term products of the entries: each pair of coefficients at most n times in each of the two sums
+        work.charge(2 * n * sum(len(a) for a in cf) * sum(len(b) for b in cg))
         M = [
             [
                 sum((cf[j + k + 1] * cg[i - k] - cg[j + k + 1] * cf[i - k] for k in range(min(i, n - 1 - j) + 1)), zero)
@@ -594,7 +649,9 @@ def _resultant(f, g, v, cap=math.inf):
             for j in range(df + 1):
                 M[df + i][i + j] = cf[j]
     removed = []
-    for cells in [[(i, j) for j in range(n)] for i in range(n)] + [[(i, j) for i in range(n)] for j in range(n)]:
+    # past the cap the determinant holds the common factors, and the products in it end the elimination
+    lines = [[(i, j) for j in range(n)] for i in range(n)] + [[(i, j) for i in range(n)] for j in range(n)]
+    for cells in lines if sum(len(c) for row in M for c in row) <= _GCD_TERMS else []:
         nz = [(i, j) for i, j in cells if not M[i][j].is_zero()]
         if not nz:
             continue
@@ -610,7 +667,7 @@ def _resultant(f, g, v, cap=math.inf):
 
 def _subresultant1(f, g, v, cap=math.inf):
     """(A, B): the first subresultant A v + B of f and g in v, of degrees at least two, a combination U f + V g; a
-    ValueError where a minor has more than `cap` terms."""
+    ValueError is raised if a minor has more than `cap` terms."""
     m, n = _deg(f, v), _deg(g, v)
     cf, cg = _coeffs(f, v), _coeffs(g, v)
     zero = f.context().from_dict({})
@@ -631,8 +688,9 @@ def _subresultant1(f, g, v, cap=math.inf):
 
 
 def _det(M, cap=math.inf):
-    """The determinant by expansion along the rows, the minors cached; a ValueError where a product in it or the
-    cached minors together have more than `cap` terms."""
+    """The determinant by expansion along the rows, with cached minors; a ValueError is raised if a product in it or the
+    cached minors together have more than `cap` terms. The number of term products of each product is charged to the
+    meter of work.budget() before the product is computed."""
     n = len(M)
     cache = {}
     held = [0]
@@ -649,7 +707,9 @@ def _det(M, cap=math.inf):
             if cols >> j & 1:
                 continue
             if not M[row][j].is_zero():
-                t = M[row][j] * minor(row + 1, cols | 1 << j)
+                sub = minor(row + 1, cols | 1 << j)
+                work.charge(len(M[row][j]) * len(sub) + 1)
+                t = M[row][j] * sub
                 t = t if sign > 0 else -t
                 out = t if out is None else out + t
                 if len(t) > cap or held[0] + len(out) > cap:
@@ -674,10 +734,10 @@ def split(P, R):
 
 
 def relation_projection(rel, R, P):
-    """(base, support, coefficients) of the relation P on the base functions of a projection of ioproj, the
-    derivatives y_r^(k), k <= ms[r], and the known states read: the orders and the number of the base functions as
-    ioproj.series_rank() reads them, the support in the exponents of that base and per monomial {monomial in the
-    parameters: integer}; None where P reads a known state outside the base."""
+    """(base, support, coefficients) of the relation P on the base functions of a projection of ioproj, the derivatives
+    y_r^(k), k <= ms[r], and the known states that occur: the orders and the number of the base functions as required by
+    ioproj.series_rank(), the support in the exponents of that base and per monomial {monomial in the parameters:
+    integer}; None if P contains a known state outside the base."""
     terms = split(P, R)
     ny = len(rel.y)
     ms = [-1] * ny
@@ -710,8 +770,8 @@ def relation_projection(rel, R, P):
 
 
 def normalized(coefs):
-    """The index of the reference coefficient, a monomial if one is, else one of fewest terms, and the order of the
-    others by terms and degree."""
+    """The index of the reference coefficient, a monomial if one exists, else one with the fewest terms, and the indices
+    of the others ordered by number of terms and degree."""
     ref = min(range(len(coefs)), key=lambda j: (len(coefs[j]), max(sum(m) for m in coefs[j]), j))
     order = sorted(
         (j for j in range(len(coefs)) if j != ref), key=lambda j: (len(coefs[j]), max(sum(m) for m in coefs[j]), j)
@@ -720,8 +780,9 @@ def normalized(coefs):
 
 
 def gradient_select(coefs, ref, order, nparams, p, rng):
-    """The coefficients over the reference whose gradients in the parameters raise the rank at a random point modulo p,
-    fewest terms first, then as many more that are no constant multiple of the reference."""
+    """The coefficients whose quotients by the reference have gradients in the parameters that increase the rank at a
+    random point modulo p, fewest terms first, and these followed by as many more that are not constant multiples of the
+    reference."""
     theta = [rng.randrange(1, p) for _ in range(nparams)]
 
     def val(co, th):
@@ -772,8 +833,8 @@ def gradient_select(coefs, ref, order, nparams, p, rng):
 
 
 def eliminate_relations(rel, rng, terms=math.inf):
-    """The relations of the observables by elimination, {"relations": {observable: flint polynomial}, "orders",
-    "ring", "steps", "states"}; a ValueError where a polynomial of the elimination has more than `terms` terms."""
+    """The relations of the observables by elimination, {"relations": {observable: flint polynomial}, "orders", "ring",
+    "steps", "states"}; a ValueError is raised if a polynomial of the elimination has more than `terms` terms."""
     el = Eliminator(rel, rng, terms)
     eqs, orders = el.run()
     if not el.aux:

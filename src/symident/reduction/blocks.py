@@ -7,9 +7,10 @@ import mpmath
 import numpy as np
 import sympy as spy
 
-from ..errors import SYMPY_FAILS, RouteError, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, RouteError, swallow, sympy_fail
 from ..gfp import Pool
 from ..rexpr import sym_sort
+from ..sym.factor import cancel
 from ..sym.invariants import verify_invariants
 from .darboux import _moved_vars, darboux, exp_factors, int_factor, separable
 from .expr import gen_prep, group_by, module_reduce, red_locals, red_sympify
@@ -21,6 +22,7 @@ from .invariants import (
     rational_invariants,
 )
 from .linear import linear_flow
+from .quotient import quotient_invariants
 from .scaling import coords_of, scaling_block
 from .sections import translation_compress, unmoved_compress
 from .sign import sgn
@@ -50,7 +52,7 @@ _IV_MODULE = {
 
 @contextmanager
 def _ivprec():
-    """The precision of mpmath's interval context set to _IV_PREC bits for the block."""
+    """Set the precision of mpmath's interval context to _IV_PREC bits for the duration of the block."""
     old = mpmath.iv.prec
     mpmath.iv.prec = _IV_PREC
     try:
@@ -85,8 +87,8 @@ def _iv_value(d, syms, point):
 
 
 def _iv_det(rows):
-    """The determinant of a square interval matrix by elimination with pivots away from zero;
-    None if no pivot interval excludes zero."""
+    """The determinant of a square interval matrix by elimination with pivots bounded away from zero; None if no
+    pivot interval excludes zero."""
     a = [list(r) for r in rows]
     n, det = len(a), mpmath.iv.mpf(1)
     for k in range(n):
@@ -104,7 +106,8 @@ def _iv_det(rows):
 
 
 def independent_set(invs, vars_, target, moved=None):
-    """A functionally independent subset of invariants, in order, by a nonzero Jacobian minor certified at a point."""
+    """A functionally independent subset of invariants, in order, established by a nonzero Jacobian minor certified
+    at a point."""
     if moved is None:
         moved = vars_
     if not invs or target <= 0:
@@ -203,10 +206,10 @@ def independent_set(invs, vars_, target, moved=None):
 
 
 def solve_block(preps, d_poly, d_darboux, d_exp, sep=True):
-    """The invariant stages on one module-reduced sub-block."""
+    """Apply the invariant stages to one module-reduced sub-block."""
     moved, vars_ = _moved_vars(preps)
     target, count_exact = block_corank(preps)
-    certs, found, stage_ = [], [], "monomial"
+    certs, found, stage_, kept = [], [], "monomial", []
     certs.append(
         f"invariant count {target}: "
         + (
@@ -304,6 +307,13 @@ def solve_block(preps, d_poly, d_darboux, d_exp, sep=True):
                     stage_ = "intfactor"
         else:
             certs.append("exp stage skipped (d_exp = 0)")
+    if len(found) < target:
+        quo = quotient_invariants(preps, mono, target)
+        certs.append(quo["cert"])
+        if quo["ok"]:
+            got = pick(quo["invariants"])
+            if len(got) > len(found):
+                found, stage_, kept = got, "quotient", quo["kept"]
     reason = (
         None
         if len(found) >= target
@@ -315,6 +325,7 @@ def solve_block(preps, d_poly, d_darboux, d_exp, sep=True):
     return {
         "stage": stage_,
         "invariants": found,
+        "kept": kept,
         "target": target,
         "certificates": certs,
         "count": "exact" if count_exact else "upper bound",
@@ -323,7 +334,7 @@ def solve_block(preps, d_poly, d_darboux, d_exp, sep=True):
 
 
 def fixed_reduce(preps, fixed):
-    """Combinations of a curved group that leave every fixed coordinate unmoved."""
+    """Combinations of a curved group that do not change any fixed coordinate."""
     k = len(preps)
     cols = sym_sort(list(dict.fromkeys(c for pr in preps for c in pr["support"])))
     fixed_cols = [c for c in fixed if c in cols]
@@ -344,9 +355,9 @@ def fixed_reduce(preps, fixed):
         for j in range(k):
             if j == piv or str(E[j][fc]) == "0":
                 continue
-            m = spy.cancel(E[j][fc] / E[piv][fc])
+            m = cancel(E[j][fc] / E[piv][fc])
             for c2 in cols:
-                E[j][c2] = spy.cancel(E[j][c2] - m * E[piv][c2])
+                E[j][c2] = cancel(E[j][c2] - m * E[piv][c2])
             sources[j] = sorted(set(sources[j]) | set(sources[piv]))
         used_pivot[piv] = True
     out_p, out_s = [], []
@@ -381,7 +392,7 @@ def _axis_signed(v, reduced, originals):
 
 
 def _input_absorbed(d, prefer):
-    """The reason a direction of a model with unknown inputs has no chart in the parameters, or None."""
+    """The reason why a direction of a model with unknown inputs has no reparametrization in the parameters, or None."""
     unknown = (prefer or {}).get("unknown_inputs") or {}
     if not unknown or d.get("generator") is None or d.get("input_proof"):
         return None
@@ -413,7 +424,7 @@ def _input_absorbed(d, prefer):
     return (
         f"the direction changes the trajectory of {w} together with {p}, with components that depend on "
         f"{', '.join(hit)}, which vary in time: it is no vector field on the parameters, so the reduction "
-        f"has no chart for it; {p} {verb} non-identifiable because {w} "
+        f"has no reparametrization for it; {p} {verb} non-identifiable because {w} "
         f"{'absorbs' if len(inputs) == 1 else 'absorb'} the change"
     )
 
@@ -421,8 +432,8 @@ def _input_absorbed(d, prefer):
 def curved(syms, idx, labels, fixed, d_poly, d_darboux, d_exp, sep=True, pins=None, prefer=None):
     """Curved directions: prep, group, fixed elimination, linear flows, compressions, module reduction, search.
 
-    `prefer` holds the structure of the model the reduction uses: ``observation_only`` and ``states`` (for
-    the choice of pins) and ``unknown_inputs`` (input names and jets)."""
+    `prefer` contains the structure of the model used by the reduction: ``observation_only`` and ``states`` (for the
+    choice of pins) and ``unknown_inputs`` (input names and jets)."""
     blocks = []
 
     def unresolved(labs, support, reason):
@@ -532,7 +543,7 @@ def curved(syms, idx, labels, fixed, d_poly, d_darboux, d_exp, sep=True, pins=No
             tc = translation_compress(fx["preps"])
         except RouteError:
             tc = None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "translation compression")
             tc = None
         p1 = fx["preps"] if tc is None else tc["preps"]
@@ -541,7 +552,7 @@ def curved(syms, idx, labels, fixed, d_poly, d_darboux, d_exp, sep=True, pins=No
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             uc = None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "unmoved compression")
             uc = None
         p2 = p1 if uc is None else uc["preps"]
@@ -607,6 +618,7 @@ def curved(syms, idx, labels, fixed, d_poly, d_darboux, d_exp, sep=True, pins=No
                     "kind": kind_of(sub_labs),
                     "support": sym_sort(list(dict.fromkeys(c for pr in preps_orig for c in pr["support"]))),
                     "stage": sol["stage"],
+                    "kept": sol["kept"],
                     "target": sol["target"],
                     "count": sol.get("count"),
                     "status": "invariant_only" if sol["invariants"] else "unresolved",
@@ -628,7 +640,7 @@ def curved(syms, idx, labels, fixed, d_poly, d_darboux, d_exp, sep=True, pins=No
 
 
 def verify_blocks(blocks):
-    """X(I) = 0 for every invariant and every generator, exactly."""
+    """Verify exactly that X(I) = 0 for every invariant and every generator."""
 
     def chk(inv, preps):
         try:
@@ -636,7 +648,7 @@ def verify_blocks(blocks):
                 bool(x)
                 for x in verify_invariants([s.replace("^", "**") for s in inv], [dict(pr["comps"]) for pr in preps])
             ]
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "invariant verification")
             return [False] * len(inv)
 
@@ -659,18 +671,20 @@ def verify_blocks(blocks):
             continue
         keep = chk(b["invariants"], b["preps"])
         if not all(keep):
-            b["certificates"].append(f"verification DROPPED {sum(not k for k in keep)} invariant(s): X(I) != 0")
+            b["certificates"].append(
+                f"verification DROPPED {sum(not k for k in keep)} invariant(s): X(I) = 0 not proven"
+            )
             b["invariants"] = [i for i, k in zip(b["invariants"], keep) if k]
             if not any(keep):
                 b["status"] = "unresolved"
         else:
-            b["certificates"].append("verified: X(I) = 0 exactly (sympy cancel) for every generator")
+            b["certificates"].append("verified: X(I) = 0 exactly for every generator")
         if b.get("originals") and b["invariants"]:
             keep = chk(b["invariants"], b["originals"])
             if not all(keep):
                 b["certificates"].append(
                     f"verification DROPPED {sum(not k for k in keep)} invariant(s): "
-                    "X(I) != 0 for a generator as detected"
+                    "X(I) = 0 not proven for a generator as detected"
                 )
                 b["invariants"] = [i for i, k in zip(b["invariants"], keep) if k]
                 if not any(keep):
@@ -693,7 +707,7 @@ def verify_blocks(blocks):
         if not all(keep):
             b["certificates"].append(
                 f"verification DROPPED {sum(not k for k in keep)} invariant(s): "
-                "X(I) != 0 for a direction of another block"
+                "X(I) = 0 not proven for a direction of another block"
             )
             b["invariants"] = [i for i, k in zip(inv, keep) if k]
             if not any(keep):

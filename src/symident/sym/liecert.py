@@ -7,6 +7,8 @@ from sympy.polys.matrices import DomainMatrix
 from .. import _core
 from ..errors import SYMPY_FAILS, InapplicableError, sympy_fail
 from ..gfp import PRIMES, random_point
+from .exact import vanishes
+from .parse import nodes, term_count
 from .taylor import _eval
 
 # size of a Lie derivative (count_ops) past which the certificate is not attempted
@@ -34,7 +36,7 @@ class Atoms:
         self.sig, self.base_of, self.const = {}, {}, None
 
     def add(self, exprs):
-        """None, or why an atom of `exprs` has no symbol: another function or a non-integer power."""
+        """None, or the reason why an atom of `exprs` has no symbol: another function or a non-integer power."""
         for e in exprs:
             for a in e.atoms(spy.Function, spy.Pow):
                 if a in self.sig or isinstance(a, spy.Pow) and a.exp.is_Integer:
@@ -58,7 +60,7 @@ class Atoms:
         return [spy.Symbol(f"_exp_{w}") for w in self.base_of] + [spy.Symbol("_log_const")]
 
     def sub(self, rows):
-        """`rows` with the atoms replaced; ValueError where one has no symbol."""
+        """`rows` with the atoms replaced; ValueError if an atom has no symbol."""
         why = self.add([e for r in rows for e in r])
         if why is not None:
             raise InapplicableError(why)
@@ -76,8 +78,8 @@ def _values(rows, env, p, memo):
 
 
 class _Condition:
-    """Rows of one condition over the states and parameters of the condition, order by order, resting states at their
-    initial value."""
+    """Rows of one condition over the states and parameters of the condition, order by order, with resting states
+    fixed at their initial value."""
 
     def __init__(self, f, g, ic, S, fixed):
         ic = {X: spy.sympify(ic[X]) for X in S}
@@ -104,14 +106,16 @@ class _Condition:
             if any(spy.count_ops(h) > _OPS for h in self.jets):
                 raise OverflowError("a Lie derivative grows past the size cap")
             self.orders.append([[spy.diff(h, w) for w in self.W] for h in self.jets])
-            self.jets = [
-                spy.expand(sum((spy.diff(h, x) * self.f[x] for x in self.S), spy.Integer(0))) for h in self.jets
-            ]
+            jets = [sum((spy.diff(h, x) * self.f[x] for x in self.S), spy.Integer(0)) for h in self.jets]
+            if any(nodes(h, 4 * _OPS) > 4 * _OPS or term_count(h) > 5 * _OPS for h in jets):
+                raise OverflowError("a Lie derivative grows past the size cap")
+            self.jets = [spy.expand(h) for h in jets]
         return [r for o in self.orders[: k + 1] for r in o]
 
 
 def _certify(cond, cap, p, seed):
-    """The order from which the restricted rows of one condition add nothing, or why there is none."""
+    """The order beyond which the restricted rows of one condition do not increase the rank, or the reason why no such
+    order is certified."""
     n = len(cond.W)
     if n == 0:
         return 0
@@ -147,7 +151,8 @@ def _certify(cond, cap, p, seed):
 
 
 def lie_certificate(per_cond, S, fixed=(), order=0):
-    """{"order": N} past which no condition's restricted rows add, or {"order": None, "why": reason}."""
+    """{"order": N} beyond which the restricted rows of no condition increase the rank, or {"order": None, "why":
+    reason}."""
     p = PRIMES[0]
     out = 0
     for ci, (f, g, ic) in enumerate(per_cond):
@@ -173,7 +178,7 @@ def kernel_exact(rows, vectors, z):
         for v in svecs:
             for r in srows:
                 s = sum((a * b for a, b in zip(r, v)), spy.Integer(0))
-                if spy.cancel(spy.together(s)) != 0:
+                if vanishes(s) is not True:
                     return False
         syms = sorted(set().union(set(), *[e.free_symbols for r in srows + svecs for e in r]), key=str)
         env = dict(zip(syms, (int(x) for x in random_point(len(syms), 104723))))

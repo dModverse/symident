@@ -5,11 +5,14 @@ import re
 import numpy as np
 
 from .. import _core, session
-from ..gfp import mulmod, null_residues, uniform_point, verify_prime
+from ..gfp import invmod, mulmod, null_residues, uniform_point, verify_prime
 from .closedform import eval_modq
 from .forward import _free_cols
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+# draws per try of verify_in_nullspace where the resting states must exist at the drawn point
+_REST_DRAWS = 4
 
 
 def verify_direction(entry, f, znames, leaf_names, point0, nt_used, kcall, residue_fn=None, tries=4):
@@ -56,33 +59,55 @@ def verify_in_nullspace(
     tries=6,
     need=2,
     cols=None,
-    env_fn=None,
+    rest=None,
+    key=None,
 ):
-    """Gauge-independent check that a direction lies in the nullspace at `need` of `tries` fresh seeded points;
-    `env_fn(point, q)` adds the values of names off the leaves, such as resting states."""
+    """Gauge-independent check that a direction lies in the nullspace at `need` of `tries` fresh seeded points. With
+    resting conditions `rest` (JointSystem), the entries may depend on the resting states, the entry of a state column
+    in log form is divided by the resting value, and the private parameters are redrawn at a point where a condition
+    does not rest; an entry that passes only with such points is marked `conditioned_check`. The points are seeded by
+    `key`, or by the anchor `f` without a key, so that checks with one key use the same points."""
     if entry.get("vector") is None:
         return True
     q = verify_prime()
-    passed = 0
-    for k in range(tries):
-        pt = uniform_point(len(point0), q, session.current().seed("verify kernel", f, pool_next, k))
-        ok_ = _in_nullspace_at(entry, f, znames, leaf_names, pt, nt_used, kcall, nz, dir_call, q, cols, env_fn)
+    passed = held = 0
+    # a draw where a condition has no resting state modulo q is drawn again, the private parameters only
+    for k in range(tries * (_REST_DRAWS if rest is not None else 1)):
+        seed = session.current().seed("verify kernel", f if key is None else key, pool_next, k)
+        pt = uniform_point(len(point0), q, seed)
+        ok_ = _in_nullspace_at(entry, f, znames, leaf_names, pt, nt_used, kcall, nz, dir_call, q, cols, rest)
+        redrawn = False
+        if ok_ is None and rest is not None:
+            pt2 = rest.rest_point(pt, q)
+            if pt2 is None:
+                continue
+            redrawn = not np.array_equal(pt2, pt)
+            ok_ = _in_nullspace_at(entry, f, znames, leaf_names, pt2, nt_used, kcall, nz, dir_call, q, cols, rest)
         if ok_ is False:
             return False
+        if ok_ not in (True, "partial"):
+            continue
         # the error bound does not cover a check on part of the stated entries
         if ok_ == "partial":
             entry["partial_check"] = True
-        passed += ok_ in (True, "partial")
+        if redrawn:
+            held += 1
+        else:
+            passed += 1
         if passed >= need:
             session.note("draws", k + 1)
             return True
-    return False
+    if passed + held < need:
+        return False
+    # the error bound covers uniform points only, not points with parameters drawn again
+    entry["conditioned_check"] = True
+    return True
 
 
 def verify_batch(entries, anchors, znames, leaf_names, n_point, nt_used, batch_fn, nz, tries=6, need=2):
-    """verify_in_nullspace of several closed forms at the same fresh seeded points, each point one pass of
-    `batch_fn(point, q, Nt, V)` over every condition for all of them: per entry True or False, None where an
-    entry does not evaluate on the leaves (checked alone)."""
+    """verify_in_nullspace of several closed forms at the same fresh seeded points, with one pass of `batch_fn(point, q,
+    Nt, V)` per point over every condition for all of them: per entry True or False, None if an entry cannot be
+    evaluated on the leaves (it is then checked separately)."""
     q = verify_prime()
     leaves = set(leaf_names)
     out = [None] * len(entries)
@@ -127,14 +152,16 @@ def verify_batch(entries, anchors, znames, leaf_names, n_point, nt_used, batch_f
     return out
 
 
-def _in_nullspace_at(entry, f, znames, leaf_names, pt, nt_used, kcall, nz, dir_call, q, cols=None, env_fn=None):
-    """The check of verify_in_nullspace() at one point: True, False, "partial" when only the entries it can
-    evaluate pass, or None where the kernel does not exist."""
+def _in_nullspace_at(entry, f, znames, leaf_names, pt, nt_used, kcall, nz, dir_call, q, cols=None, rest=None):
+    """The check of verify_in_nullspace() at one point: True, False, "partial" when only the entries that can be
+    evaluated pass, or None if the kernel does not exist."""
     env = {nm: int(pt[i]) for i, nm in enumerate(leaf_names)}
-    if env_fn is not None:
+    scale = None
+    if rest is not None:
         # the states at the point are the resting states the kernel was taken at
-        extra = env_fn(pt, q)
-        if extra is None:
+        extra = rest.rest_env(pt, q)
+        scale = rest.wide_scale(pt, q)
+        if extra is None or scale is None:
             return None
         env.update(extra)
     v = np.zeros(nz, dtype=np.int64)
@@ -154,6 +181,11 @@ def _in_nullspace_at(entry, f, znames, leaf_names, pt, nt_used, kcall, nz, dir_c
             known[col] = False
         else:
             v[col] = got % q
+    if scale is not None:
+        if np.any(scale % q == 0):
+            return None
+        for col in np.nonzero(scale % q != 1)[0]:
+            v[col] = int(v[col]) * invmod(int(scale[col]), q) % q
     # with every entry known, the direction is in the kernel where it annihilates every row
     if dir_call is not None and known.all():
         ok = dir_call(pt, q, int(nt_used), v)

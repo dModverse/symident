@@ -1,7 +1,8 @@
 Quickstart
 ==========
 
-A model with two states, observed up to an unknown scale:
+This page demonstrates the detection of a non-identifiable direction and the subsequent reduction to
+an identifiable model. The model has two states, and ``B`` is measured up to an unknown scale ``s``:
 
 .. code-block:: python
 
@@ -25,11 +26,16 @@ A model with two states, observed up to an unknown scale:
 
    exact = proven over Q.
 
-The coordinates are ``k1``, ``k2``, ``s`` and the initial values of ``A`` and ``B``; four
-combinations are identifiable. ``ξ(A) = A`` is the rate at which ``A`` changes along the
-direction: ``A`` and ``B`` grow by one factor while ``s`` shrinks by it, and ``y`` stays
-the same (notation in the :doc:`guide`). :meth:`~symident.Symmetries.reduce` removes the
-direction:
+The parameters ``k1``, ``k2`` and ``s`` and the initial values of ``A`` and ``B`` are treated as
+unknown. They are the five *coordinates* of the analysis. The rank of four means that four
+combinations of the coordinates are identifiable. The remaining direction is non-identifiable: a
+change of the coordinates along it leaves the output unchanged.
+
+The lines below ``X₁`` specify this direction. The component ``ξ(A) = A`` is the rate of change of
+``A`` along the direction. ``A`` and ``B`` are multiplied by a common factor, ``s`` is divided by
+the same factor, and ``y`` is invariant. The notation is explained in the :doc:`guide`.
+
+:meth:`~symident.Symmetries.reduce` eliminates the direction from the model:
 
 .. code-block:: python
 
@@ -46,5 +52,6 @@ direction:
      {X₁}  A = 1
      summary(detailed=True) explains each section.
 
-Every orbit of the scaling is a ray and meets ``A = 1`` once, so fixing the initial value
-of ``A`` at one leaves an identifiable model.
+The initial value of ``A`` is fixed at one. This does not restrict the output of the model, since
+every set of positive values can be rescaled to ``A = 1`` in exactly one way without a change of
+``y``. The model with ``A = 1`` is identifiable.

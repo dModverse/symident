@@ -1,6 +1,8 @@
 """The reduction of a detection result: scalings, curved blocks, trafos and the result."""
 
+import copy
 import math
+import pickle
 import re
 import warnings
 
@@ -8,7 +10,7 @@ import numpy as np
 import sympy as spy
 
 from .. import session, state
-from ..errors import SYMPY_FAILS, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, RouteError, swallow, sympy_fail
 from ..gfp import PRIMES
 from ..rexpr import sym_sort
 from ..sym.charts import (
@@ -18,7 +20,12 @@ from ..sym.charts import (
     log_chart_generators,
     scaling_weights,
 )
+from ..sym.factor import cancel, factor, lcm
+from ..sym.invariants import rational_det
 from .blocks import curved, verify_blocks
+from .powers import weighted_sums
+from .quotient import quotient_section
+from .resting import resting_fluxes
 from .scaling import (
     components,
     coords_of,
@@ -36,8 +43,17 @@ from .sections import (
     model_denominators,
     rest_checked,
 )
-from .sign import DOMAIN, domain_name, positive_set, positive_set_of, set_positive
-from .solve import solve_invariants
+from .sign import (
+    DOMAIN,
+    budget_spent,
+    domain_name,
+    is_zero,
+    memoized,
+    positive_set,
+    positive_set_of,
+    set_positive,
+)
+from .solve import _q_names, solve_invariants
 from .zero import zero_compat
 
 
@@ -94,13 +110,13 @@ def log_chart(obj, coords):
                 type="scaling",
                 weights={k: str(spy.Rational(v) * q) for k, v in w.items()},
                 generator={
-                    k: str(spy.cancel(spy.sympify(str(v).replace("^", "**")) * q)).replace("**", "^")
+                    k: str(cancel(spy.sympify(str(v).replace("^", "**")) * q)).replace("**", "^")
                     for k, v in d["generator"].items()
                 },
             )
     o["info"]["coordinates"] = ren(list(coords))
     o["info"]["recast_coordinates"] = True
-    o["info"]["chart_names"] = dict((o["info"].get("chart_names") or {}), **dict(zip(X, th)))
+    o["info"]["recast_names"] = dict((o["info"].get("recast_names") or {}), **dict(zip(X, th)))
     return {"object": o, "theta": th, "X": X, "base": bs, "ren": ren}
 
 
@@ -140,7 +156,7 @@ def exp_chart(obj, coords, positive):
         d["support"] = sym_sort(ren(d.get("support") or []))
     o["info"]["coordinates"] = ren(list(coords))
     o["info"]["recast_coordinates"] = True
-    o["info"]["chart_names"] = dict((o["info"].get("chart_names") or {}), **dict(zip(L, v)))
+    o["info"]["recast_names"] = dict((o["info"].get("recast_names") or {}), **dict(zip(L, v)))
     return {"object": o, "v": v, "L": L, "ren": ren}
 
 
@@ -184,7 +200,7 @@ def _chart_back(res, names_from, names_to, back, domain_to=None):
 
 
 def exp_back(res, ec):
-    """The reduction result `res` mapped back from the exp coordinates `ec`."""
+    """The reduction result `res` mapped back from the coordinates L = log(v) of `ec`."""
 
     def back(x, solve_for=None):
         return str(exp_chart_back(str(x).replace("^", "**"), ec["v"], ec["L"], solve_for)).replace("**", "^")
@@ -193,7 +209,7 @@ def exp_back(res, ec):
 
 
 def log_back(res, lc):
-    """The reduction result `res` mapped back from the log coordinates `lc`."""
+    """The reduction result `res` mapped back from the coordinates X = b^theta of `lc`."""
 
     def back(x, solve_for=None):
         return str(log_chart_back(str(x).replace("^", "**"), lc["X"], lc["theta"], lc["base"], solve_for)).replace(
@@ -206,14 +222,54 @@ def log_back(res, lc):
 _SUB = "₀₁₂₃₄₅₆₇₈₉"
 
 
-# candidate sections the search of one block may try
+# work of the section searches of one reduce() call, every block and alternative together
 WORK_CAP = 4000
+# work of the proofs on one section already found
+PROOF_WORK = 1000
 # the positive transversals tried for scaling pins inside the curved support
 REBASE_CHOICES = 4
 
 
+def _work_left(work_cap, stage="reduce_work"):
+    """The remaining work of the section search in this reduce() call, None without a cap."""
+    if work_cap is None:
+        return None
+    ses = state.get("session")
+    spent = 0 if ses is None else ses.__dict__.get(stage, 0)
+    return max(work_cap - spent, 0)
+
+
+def _spend_work(stage="reduce_work"):
+    """Add the work of the last section search, or of the last zero limits, to the total of the reduce() call."""
+    ses = state.get("session")
+    if ses is not None:
+        ses.__dict__[stage] = ses.__dict__.get(stage, 0) + (DOMAIN.get("work") or 0)
+    DOMAIN["work"] = 0
+
+
+def _note_cuts(labels):
+    """Record the steps that the section search of the directions `labels` left out for their size."""
+    for why in DOMAIN["cuts"]:
+        session.note("limits", f"section search of {', '.join(labels)}: {why}")
+
+
+def _memo_curved(*args):
+    """curved(*args), computed once per reduce() call, since the alternative reparametrizations repeat the blocks."""
+    ses = state.get("session")
+    if ses is None:
+        return curved(*args)
+    try:
+        key = pickle.dumps((args, DOMAIN["positive"], DOMAIN["bounds"], DOMAIN["no_roots"], DOMAIN["real_carriers"]))
+    except (pickle.PicklingError, TypeError, AttributeError):
+        return curved(*args)
+    memo = ses.__dict__.setdefault("curved_memo", {})
+    if key not in memo:
+        memo[key] = curved(*args)
+    return copy.deepcopy(memo[key])
+
+
 def model_structure(obj, coords):
-    """The structure of the model behind `obj` that the choice of pins uses: the coordinates that enter only the
+    """The structure of the model behind `obj` used for the choice of pins: the coordinates that occur only in the
     observables, the states, and the unknown inputs with their jets."""
     from .scaling import _ID
 
@@ -222,7 +278,7 @@ def model_structure(obj, coords):
     jets = {j for js in unknown.values() for j in js}
     rhs = {k: v for k, v in (info.get("model_rhs") or {}).items() if k not in jets}
     dyn = set(rhs) | {x for v in rhs.values() for x in _ID.findall(str(v))}
-    orig = info.get("chart_names") or {}
+    orig = info.get("recast_names") or {}
     obs = [c for c in coords if orig.get(c, c) not in dyn] if rhs else []
     states = [c for c in coords if orig.get(c, c) in rhs]
     reconstructed = bool((info.get("settings") or {}).get("reconstruct"))
@@ -253,17 +309,6 @@ def red_result(obj, blocks, trafo, coords, fixed, settings):
     for b in blocks:
         for r in b.get("zero_compatibility") or []:
             van.append(dict(r, block=", ".join(b["labels"])))
-    family = [
-        {
-            "labels": b["labels"],
-            "choices": b.get("choices"),
-            "matroid": b.get("matroid"),
-            "gauge_note": b.get("gauge_note"),
-        }
-        for b in blocks
-        if b["status"] == "reduced"
-        and (b.get("choices") is not None or b.get("matroid") is not None or b.get("gauge_note") is not None)
-    ]
     removed = [l for b, s in zip(blocks, status) if s in ("fixed", "reduced") for l in b["labels"]]
     remaining = [l for b, s in zip(blocks, status) if s not in ("fixed", "reduced") for l in b["labels"]]
     # a listed direction that no block contains depends on the others
@@ -285,7 +330,6 @@ def red_result(obj, blocks, trafo, coords, fixed, settings):
         "fixed": fixed,
         "blocks": blocks,
         "trafo": trafo,
-        "family": family,
         "removed": removed,
         "remaining": remaining,
         "dependent": dependent,
@@ -334,7 +378,7 @@ def unproven_of(b):
 
 
 def detection_positive(obj):
-    """The coordinates the detection `obj` declared positive; states and fixed names of the declaration drop out."""
+    """The coordinates the detection `obj` declared positive; states and fixed names of the declaration are omitted."""
     info = obj.get("info") or {}
     positive = (info.get("settings") or {}).get("positive", True)
     if not isinstance(positive, (list, tuple)):
@@ -344,7 +388,10 @@ def detection_positive(obj):
 
 
 def finish_reduction(obj, red):
-    """The assumptions of the reduction `red` of `obj`, and a warning for a section claim left unproven."""
+    """Record the assumptions of the reduction `red` of `obj` in the published form, and issue a warning for an
+    unproven claim of a section."""
+    from ..publish import publish_reduction
+
     if not isinstance(red, dict):
         return
     ax = dict((obj.get("info") or {}).get("assumptions") or {})
@@ -352,13 +399,14 @@ def finish_reduction(obj, red):
     ax.setdefault("starts", None)
     ax.setdefault("error_bound", None)
     red["assumptions"] = ax
+    publish_reduction(obj, red)
     if any(b.get("unproven") and b.get("status") in ("reduced", "fixed") for b in red.get("blocks") or []):
         warnings.warn("a claim of a section is not proven; Reduction.blocks names it under 'unproven'", stacklevel=3)
 
 
 def check_levels(obj, allow_open=True, allow_checked=True):
-    """Warns for open, checked and verified directions and a failed saturation check; raises for the first
-    three unless allowed."""
+    """Warn about open, checked and verified directions and a failed saturation check; raise an error for all but the
+    verified ones unless allowed."""
     levels = [d.get("level") for d in obj.get("symmetries") or []]
     if "open" in levels:
         if not allow_open:
@@ -381,7 +429,7 @@ def check_levels(obj, allow_open=True, allow_checked=True):
         warnings.warn(why + "; the reduction rests on them (Reduction.level)", stacklevel=3)
     if "checked" in levels:
         info = obj.get("info") or {}
-        b = info.get("bound")
+        b = info.get("closed_form_bound")
         # a direction verified on every entry is checked where the error bound does not apply
         verified = [p.get("support") for p in info.get("proof") or []]
         if (
@@ -431,8 +479,8 @@ def monotone_pins(b, gens):
 
 
 def _face_proof(obj, b, pins, sol, gen_of, coords, degrees):
-    """Whether every level set is one orbit with the face in the closure of that orbit, why the face is not regular,
-    and the level."""
+    """Whether every level set is one orbit with the face in the closure of that orbit, the reason why the face is
+    not regular, and the level."""
     info = obj.get("info") or {}
     if info.get("recast_coordinates"):
         return False, "the model is not checked at the face in log or exponential coordinates", None
@@ -509,11 +557,11 @@ def lifted_generators(labels, gen_of, rhs, inputs=()):
                 for x in rhs:
                     lhs = sum(c * spy.diff(F[x], k) for k, c in xi.items())
                     rhs_ = sum(F[y] * spy.diff(xi.get(spy.Symbol(x), 0), spy.Symbol(y)) for y in rhs)
-                    if spy.cancel(lhs - rhs_) != 0:
+                    if cancel(lhs - rhs_) != 0:
                         return None
             else:
                 # a generator that leaves f unchanged at fixed states lifts with zero state components
-                ft = spy.Matrix([spy.cancel(sum(c * spy.diff(F[x], k) for k, c in xi.items())) for x in states])
+                ft = spy.Matrix([cancel(sum(c * spy.diff(F[x], k) for k, c in xi.items())) for x in states])
                 if all(e == 0 for e in ft):
                     out.append({str(k): str(v) for k, v in xi.items() if v != 0})
                     continue
@@ -522,13 +570,13 @@ def lifted_generators(labels, gen_of, rhs, inputs=()):
                     return None
                 if J is None:
                     J = spy.Matrix([F[x] for x in states]).jacobian(X)
-                    det = spy.cancel(J.det(method="berkowitz"))
+                    det = rational_det(J)
                     if det == 0:
                         return None
                     if sgn(det) == 0:
                         level = "checked"
                 xs = J.LUsolve(-ft)
-                xi.update({x: spy.cancel(e) for x, e in zip(X, xs)})
+                xi.update({x: cancel(e) for x, e in zip(X, xs)})
             out.append({str(k): str(v) for k, v in xi.items() if v != 0})
         return out, level
     except SYMPY_FAILS as exc:
@@ -537,7 +585,8 @@ def lifted_generators(labels, gen_of, rhs, inputs=()):
 
 
 def block_generators(labels, gen_of):
-    """The generator components of the directions `labels`, from the weights for a scaling; None if one has neither."""
+    """The generator components of the directions `labels`, from the weights for a scaling; None if a direction has
+    neither."""
     out = []
     for l in labels:
         d = gen_of.get(l) or {}
@@ -551,7 +600,7 @@ def block_generators(labels, gen_of):
 
 
 def lowest_level(levels):
-    """The lowest of the levels exact, verified, checked and open; exact for none."""
+    """The lowest of the levels exact, verified, checked and open; exact for an empty list."""
     return max(levels, key=LEVELS.index, default="exact")
 
 
@@ -567,8 +616,8 @@ def _positive_symbols(res):
 
 
 def composed_check(res):
-    """Over Q: every pin holds under the trafo and every block invariant maps to the matching q_l under the pins of
-    the block."""
+    """Verify over Q that every pin is satisfied under the trafo and every block invariant maps to the matching q_l
+    under the pins of the block."""
     import sympy as spy
 
     from ..sym.parse import _make_local_parse
@@ -584,7 +633,17 @@ def composed_check(res):
                 for x in e.free_symbols
             }
         )
-        return spy.simplify(spy.expand_log(e)) == 0
+        got = is_zero(e)
+        return got if got or not e.atoms(spy.Function) else is_zero(spy.expand_log(e))
+
+    def record(kind, gap, what):
+        got = zero(gap)
+        if got is None:
+            out[kind] = None
+            out["why"] = f"{what} is not decided"
+        elif not got:
+            out[kind] = False
+            out["failed"].append(what)
 
     try:
         _, parse = _make_local_parse([str(v) for v in tr.values()] + list(tr))
@@ -593,15 +652,13 @@ def composed_check(res):
                 continue
             for k, v in (b.get("pins") or {}).items():
                 gap = parse(str(tr.get(k, k)).replace("^", "**")) - parse(str(v).replace("^", "**"))
-                if not zero(gap):
-                    out["pins"] = False
-                    out["failed"].append(f"pin {k} = {v}")
+                record("pins", gap, f"pin {k} = {v}")
             own = {spy.Symbol(k): parse(str(v).replace("^", "**")) for k, v in (b.get("pins") or {}).items()}
-            for q, inv in (b.get("new_parameters") or {}).items():
+            # a new parameter in resting values has no expression in the coordinates; its block solves the balances
+            named = {} if b.get("resting_values") else b.get("new_parameters") or {}
+            for q, inv in named.items():
                 e = parse(str(inv).replace("^", "**")).xreplace(own)
-                if not zero(e - spy.Symbol(q)):
-                    out["invariants"] = False
-                    out["failed"].append(f"{q} = {inv}")
+                record("invariants", e - spy.Symbol(q), f"{q} = {inv}")
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return {"pins": None, "invariants": None, "failed": [], "why": f"{type(exc).__name__}"}
@@ -609,7 +666,7 @@ def composed_check(res):
 
 
 def _tidy_root(x, positive=None):
-    """A trafo entry with square roots of perfect squares taken where the symbols are positive."""
+    """A trafo entry with the square roots of perfect squares simplified where the symbols are positive."""
     if "sqrt" not in str(x):
         return x
     import sympy as spy
@@ -621,7 +678,7 @@ def _tidy_root(x, positive=None):
         e = parse(str(x).replace("^", "**"))
         pos = {s: spy.Symbol(str(s), positive=True) for s in e.free_symbols if positive is None or str(s) in positive}
         y = e.xreplace(pos).replace(
-            lambda a: a.is_Pow and a.exp == spy.Rational(1, 2), lambda a: spy.sqrt(spy.factor(a.base))
+            lambda a: a.is_Pow and a.exp == spy.Rational(1, 2), lambda a: spy.sqrt(factor(a.base))
         )
         y = y.xreplace({v: k for k, v in pos.items()})
     except SYMPY_FAILS as exc:
@@ -636,7 +693,8 @@ def _rational_chart(res):
 
 
 def _chart_valid(res, dim):
-    """Whether the trafo leaves exactly dim minus the removed directions free, so that no section overwrote a pin."""
+    """Whether the number of free directions under the trafo is exactly dim minus the number of removed ones, so that
+    no section overwrote a pin."""
     if not res.get("trafo") or dim is None:
         return True
     names = {t for v in res["trafo"].values() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(v))}
@@ -645,18 +703,18 @@ def _chart_valid(res, dim):
 
 
 def _signed(res):
-    """Whether a block of the reduction covers only the orbits that sign conditions name."""
+    """Whether a block of the reduction covers only the orbits specified by sign conditions."""
     return any(b.get("sign_conditions") for b in res.get("blocks") or [])
 
 
 def _partial(res):
-    """Whether a block of the reduction covers part of the orbits only."""
+    """Whether a block of the reduction covers only part of the orbits."""
     return any(b.get("coverage") == "partial" for b in res.get("blocks") or [])
 
 
 def _chart_rank(res):
     """Sort key of a reduction: level, directions removed, no sign conditions, total coverage, rational trafo; ties
-    keep build order."""
+    preserve the order of construction."""
     lv = res.get("level")
     return (
         LEVELS.index(lv) if lv in LEVELS else len(LEVELS),
@@ -668,26 +726,83 @@ def _chart_rank(res):
 
 
 def _outside_coordinates(sol, b, coords, states):
-    """The states in a solved section or the invariants that are no coordinate, sorted."""
+    """The states in a solved section or the invariants that are not coordinates, sorted."""
     texts = [str(v) for v in (sol.get("pins") or {}).values()] + [str(v) for v in (sol.get("meaning") or {}).values()]
     texts += [str(x) for x in sol.get("section") or []] + [str(x) for x in b.get("invariants") or []]
     names = {m for t in texts for m in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", t)}
     return sorted((names & set(states)) - set(coords))
 
 
-def symmetry_reduction(obj, *args, alternatives=False, **kw):
-    """The reduction of `_reduction_charts`; the outermost call reports the errors of alternative trafos."""
+def _name_invariants(res, obj, model=None):
+    """A new name q_<k> for each coordinate name that a general block retains for an invariant.
+
+    A resting state or a conserved total under equilibrate retains the name, since the model does not accept such a
+    parameter."""
+    if not isinstance(res, dict) or not res.get("trafo"):
+        return res
+    info = obj.get("info") or {}
+    held = set()
+    if (info.get("settings") or {}).get("equilibrate"):
+        totals = getattr(model, "totals", None) or (obj.get("spec") or {}).get("totals")
+        held = set(info.get("model_rhs") or {}) | set(totals or {})
+    blocks = res.get("blocks") or []
+    taken = set(res["coordinates"]) | {q for b in blocks for q in b.get("new_parameters") or {}}
+    old = [
+        c
+        for b in blocks
+        if b["type"] == "curved" and b.get("status") == "reduced"
+        for c, inv in (b.get("new_parameters") or {}).items()
+        if c in res["trafo"] and c not in held and re.sub(r"\s", "", str(inv)) != c
+    ]
+    old = list(dict.fromkeys(old))
+    if not old:
+        return res
+    start = max([int(q[2:]) for q in taken if re.fullmatch(r"q_[0-9]+", q)], default=0)
+    name = dict(zip(old, _q_names(len(old), taken, start)))
+    word = re.compile(
+        r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, sorted(name, key=len, reverse=True))) + r")(?![A-Za-z0-9_.])"
+    )
+
+    def ren(v):
+        return word.sub(lambda m: name[m[1]], str(v))
+
+    res = dict(res, trafo={k: ren(v) for k, v in res["trafo"].items()})
+    out = []
+    for b in blocks:
+        b = dict(b)
+        if b.get("pins"):
+            b["pins"] = {k: ren(v) for k, v in b["pins"].items()}
+        if b.get("sign_conditions"):
+            b["sign_conditions"] = [ren(v) for v in b["sign_conditions"]]
+        own = b.get("new_parameters") or {}
+        if b["type"] == "curved" and b.get("status") == "reduced" and set(own) & set(name):
+            b["pins"] = {**(b.get("pins") or {}), **{c: name[c] for c in own if c in name}}
+            b["new_parameters"] = {name.get(c, c): v for c, v in own.items()}
+            b["solved_domain"] = {name.get(c, c): v for c, v in (b.get("solved_domain") or {}).items()}
+        out.append(b)
+    res["blocks"] = out
+    return res
+
+
+def symmetry_reduction(obj, *args, alternatives=False, nested=False, **kw):
+    """The reduction of `_reduction_charts`; the outermost call reports the errors of alternative trafos.
+
+    A `nested` call, in the coordinates of a recast, leaves the naming of the invariants to the outer call."""
+    from ..publish import unpacked
+
     outer = state.get("session") is None
+    obj = unpacked(obj)
     with session.opened({}) as ses:
-        res = _reduction_charts(obj, *args, alternatives=alternatives, **kw)
+        res = _reduction_charts(obj, *args, alternatives=alternatives, nested=nested, **kw)
     if outer and isinstance(res, dict):
         res["errors"] = list(ses.notes["errors"])
         res["limits"] = list(ses.notes["limits"])
     return res
 
 
-def _reduction_charts(obj, *args, alternatives=False, **kw):
-    """Reparametrization removing the non-identifiable directions, the best trafo first when `alternatives` asks."""
+def _reduction_charts(obj, *args, alternatives=False, nested=False, **kw):
+    """Reparametrization that removes the non-identifiable directions, with the best trafo first when `alternatives`
+    is set."""
 
     def run(**opts):
         with state.options(**opts):
@@ -696,11 +811,24 @@ def _reduction_charts(obj, *args, alternatives=False, **kw):
             pos = _positive_symbols(res)
             res["trafo"] = {k: _tidy_root(v, pos) for k, v in res["trafo"].items()}
             res["checks"] = composed_check(res)
-        return res
+        return res if nested else _name_invariants(res, obj, kw.get("model"))
 
     res = run()
     if not isinstance(res, dict) or not res.get("blocks"):
         return res
+    if res.get("remaining") and any(b["type"] == "curved" and b.get("status") != "reduced" for b in res["blocks"]):
+        # the scalings pinned first, inside the support of the curved directions, leave these fewer coordinates
+        if any(d.get("type") == "scaling" for d in obj.get("symmetries") or []):
+            try:
+                alt = run(reduce_pin_inside=True, reduce_pin_first=True)
+            except RouteError:
+                alt = None
+            except ROUTE_FAILS as exc:
+                swallow(exc, "scalings pinned first")
+                alt = None
+            if isinstance(alt, dict) and alt.get("trafo") and _chart_valid(alt, obj.get("dim")):
+                if len(alt.get("remaining") or []) < len(res["remaining"]):
+                    res = alt
     # a root only in a section under sign conditions asks for no alternative: none replaces such a section
     weak = {k for b in res["blocks"] if b.get("sign_conditions") for k in (b.get("pins") or {})}
     if (
@@ -714,15 +842,20 @@ def _reduction_charts(obj, *args, alternatives=False, **kw):
         for skip in range(3):
             if not inside and not skip:
                 continue
+            if _work_left(kw.get("work_cap", WORK_CAP)) == 0:
+                session.note("limits", "alternative reparametrizations: the work cap of the section search is spent")
+                break
             try:
                 alt = run(reduce_pin_inside=inside or None, transversal_skip=skip or None)
-            except Exception as exc:
-                swallow(exc, "alternative chart")
+            except ROUTE_FAILS as exc:
+                swallow(exc, "alternative reparametrization")
                 alt = None
             if (
                 isinstance(alt, dict)
                 and alt.get("trafo")
                 and _chart_valid(alt, obj.get("dim"))
+                # a search that ends at the work cap removes fewer directions and is no alternative
+                and len(alt.get("removed") or []) >= len(res.get("removed") or [])
                 and all(alt["trafo"] != f.get("trafo") for f in found)
             ):
                 found.append(alt)
@@ -741,11 +874,17 @@ def _reduction_charts(obj, *args, alternatives=False, **kw):
     return best
 
 
-def _rebased(syms, idx, blocks):
-    """`syms` with the directions `idx` combined with the scalings to leave every scaling pin unmoved, or None.
+def _size(syms, idx):
+    """The length of the printed generators of the directions `idx`."""
+    return sum(len(str(syms[i].get("generator"))) for i in idx)
 
-    The combination spans the same distribution where the scalings move the pins; a common polynomial factor of
-    the components is divided out, so the direction vanishes nowhere it did not before."""
+
+def _rebased(syms, idx, blocks):
+    """`syms` with the directions `idx` combined with the scalings such that every scaling pin remains unchanged, or
+    None.
+
+    The combination spans the same distribution where the scalings change the pins; a common polynomial factor of the
+    components is divided out, so that the direction vanishes at no additional point."""
     from .expr import red_locals, red_sympify
 
     out = list(syms)
@@ -768,18 +907,18 @@ def _rebased(syms, idx, blocks):
                     w = sum(lam[r] * int(W[r, j]) for r in range(W.shape[0]))
                     if w != 0:
                         G[c] = G.get(c, spy.Integer(0)) - w * spy.Symbol(c)
-            G = {k: spy.cancel(spy.together(e)) for k, e in G.items()}
+            G = {k: cancel(e) for k, e in G.items()}
             G = {k: e for k, e in G.items() if e != 0}
             if not G:
                 return None
             den = spy.Integer(1)
             for e in G.values():
-                den = spy.lcm(den, spy.fraction(e)[1])
-            num = {k: spy.expand(spy.cancel(e * den)) for k, e in G.items()}
+                den = lcm(den, spy.fraction(e)[1])
+            num = {k: spy.expand(cancel(e * den)) for k, e in G.items()}
             g = spy.Integer(0)
             for e in num.values():
                 g = spy.gcd(g, e)
-            num = {k: spy.cancel(e / g) for k, e in num.items()}
+            num = {k: cancel(e / g) for k, e in num.items()}
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
@@ -800,6 +939,7 @@ def _symmetry_reduction(
     separable_=True,
     zero_compatibility=False,
     work_cap=WORK_CAP,
+    model=None,
 ):
     settings = {
         "d_poly": int(d_poly),
@@ -850,6 +990,7 @@ def _symmetry_reduction(
                     separable_=separable_,
                     zero_compatibility=zero_compatibility,
                     work_cap=work_cap,
+                    nested=True,
                 )
             finally:
                 DOMAIN["no_roots"] = old_nr
@@ -874,11 +1015,16 @@ def _symmetry_reduction(
                     separable_=separable_,
                     zero_compatibility=zero_compatibility,
                     work_cap=work_cap,
+                    nested=True,
                 )
             finally:
                 DOMAIN["no_roots"] = old_nr
             return exp_back(res, ec)
         o = ordered(obj)
+        rest = None if model is None else resting_fluxes(model, o["syms"], o["labels"], fixed, coords)
+        if rest is not None:
+            left = [i for i, l in enumerate(o["labels"]) if l not in set(rest["labels"])]
+            o = {k: [o[k][i] for i in left] for k in ("syms", "labels")}
         wr = weight_rows(o["syms"])
         W, Wc = wr["W"], wr["cols"]
         # a scaling dependent on the earlier ones needs no separate reduction
@@ -982,20 +1128,23 @@ def _symmetry_reduction(
                 if reb is None:
                     continue
                 # the pins that leave the shortest curved generators
-                size = sum(len(str(reb[i].get("generator"))) for i in curved_idx0)
+                size = _size(reb, curved_idx0)
                 if best is None or size < best[2]:
                     best = (alt, reb, size)
             if best is not None:
                 dm, blocks, syms = dm_in, best[0], best[1]
         elif state.get("reduce_pin_inside"):
-            syms = _rebased(syms, curved_idx0, blocks) or syms
+            reb = _rebased(syms, curved_idx0, blocks)
+            if state.get("reduce_pin_first") and (reb is None or _size(reb, curved_idx0) >= _size(syms, curved_idx0)):
+                raise RouteError("the pins of the scalings do not shorten the curved directions")
+            syms = reb or syms
         curved_idx = sorted(curved_idx0 + [wr["rows"][r] for r in dm["demoted"]])
         scal_pins = {}
         for b in blocks:
             if b["type"] == "scaling" and b.get("pins"):
                 scal_pins.update(b["pins"])
         if curved_idx:
-            blocks += curved(
+            blocks += _memo_curved(
                 syms,
                 curved_idx,
                 o["labels"],
@@ -1007,7 +1156,7 @@ def _symmetry_reduction(
                 scal_pins,
                 model_structure(obj, coords),
             )
-        blocks = verify_blocks(blocks)
+        blocks = ([] if rest is None else [rest]) + verify_blocks(blocks)
         for b in blocks:
             # a linear-flow section requires every invariant to pass the exact check
             if b.get("stage") == "linear flow" and any("DROPPED" in c for c in b.get("certificates") or []):
@@ -1025,7 +1174,7 @@ def _symmetry_reduction(
             for c in (b.get("certificates") or []) if b["type"] == "curved" and short else []:
                 if re.search(r"budget|\bcap\b|capped", c):
                     session.note("limits", f"invariants of {', '.join(b['labels'])}: {c}")
-        inv_start = 0
+        inv_start = 0 if rest is None else max([int(q[2:]) for q in rest["new_parameters"]], default=0)
         dens = None
         gen_of = dict(zip(o["labels"], syms))
         for b in blocks:
@@ -1035,27 +1184,31 @@ def _symmetry_reduction(
                 continue
             if dens is None:
                 dens = model_denominators(obj["info"].get("model_exprs") or [])
-            DOMAIN["work"], DOMAIN["work_cap"] = 0, work_cap
+            # one budget for the section searches of every block and reparametrization of the reduce() call
+            DOMAIN["work"], DOMAIN["work_cap"], DOMAIN["cuts"] = 0, _work_left(work_cap), []
             try:
-                sol = face_section(b, scal_pins, dens)
+                sol = memoized("face", face_section, b, scal_pins, dens)
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 sol = {"solved": False}
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "face section")
                 sol = {"solved": False}
-            if work_cap is not None and DOMAIN["work"] > work_cap and not sol.get("solved"):
+            if work_cap is not None and DOMAIN["work"] > DOMAIN["work_cap"] and not sol.get("solved"):
                 session.note(
                     "limits", f"face section search of {', '.join(b['labels'])}: reduce(work_cap={work_cap}) reached"
                 )
-            # the gauge section search has a separate budget
-            DOMAIN["work"] = 0
+            _spend_work()
+            DOMAIN["work_cap"] = _work_left(work_cap)
             if sol.get("solved"):
                 sol = face_carriers(sol, coords, inv_start)
             split = sol.get("split")
             split_pair = None
             if split is not None:
                 split_pair = [re.sub(r" = 0$", "", x) for x in split["positive"] + split["negative"]]
+            if not sol.get("solved") and b.get("stage") == "quotient":
+                own_gens = block_generators(b["labels"], gen_of)
+                sol = quotient_section(b, scal_pins, coords, inv_start, own_gens) or sol
             if not sol.get("solved"):
                 sol = solve_invariants(
                     b, scal_pins, coords, inv_start, split_pair=split_pair, gens=block_generators(b["labels"], gen_of)
@@ -1088,10 +1241,16 @@ def _symmetry_reduction(
                     and not (sol.get("solved") and sol_r.get("sign_conditions"))
                 ):
                     sol = sol_r
-            if work_cap is not None and DOMAIN["work"] > work_cap:
+            if not sol.get("solved") or sol.get("coverage") == "partial" or sol.get("sign_conditions"):
+                sol = weighted_sums(b, scal_pins, coords, inv_start, block_generators(b["labels"], gen_of)) or sol
+            if work_cap is not None and DOMAIN["work"] > DOMAIN["work_cap"] and not sol.get("implicit"):
                 session.note(
                     "limits", f"section search of {', '.join(b['labels'])}: reduce(work_cap={work_cap}) reached"
                 )
+            _spend_work()
+            if not sol.get("solved"):
+                _note_cuts(b["labels"])
+            DOMAIN["work_cap"] = PROOF_WORK
             if sol.get("solved"):
                 foreign = _outside_coordinates(sol, b, coords, (obj.get("info") or {}).get("model_rhs") or {})
                 if foreign:
@@ -1113,6 +1272,8 @@ def _symmetry_reduction(
                 b["section"] = sol.get("section")
                 b["face"] = bool(sol.get("face"))
                 b["injective"] = bool(sol.get("injective")) and not b["face"]
+                if sol.get("excluded"):
+                    b["excluded"] = sol["excluded"]
                 b["section_monotone"] = bool(sol.get("monotone")) and not b["face"]
                 b["reach"] = bool(sol.get("reach")) and not b["face"]
                 if b["face"]:
@@ -1146,12 +1307,14 @@ def _symmetry_reduction(
                     notes.append(sol["root_note"])
                 b["gauge_note"] = "; ".join(notes)
                 b["new_parameters"] = sol.get("meaning")
+                b["implicit_parameters"] = sol.get("implicit") or {}
+                b["stage"] = sol.get("stage") or b.get("stage")
                 b["status"] = "reduced"
                 certs = (
                     ["solved exactly: each invariant becomes a fresh q_<k> parameter"]
                     if not sol.get("section_chart")
                     else [
-                        "section chart: the balances solve rationally on the section; the new "
+                        "rational section parametrization: the balances solve rationally on the section; the new "
                         "parameters are the free coordinates of the point where the orbit meets "
                         "it, met once by every orbit"
                     ]
@@ -1215,11 +1378,21 @@ def _symmetry_reduction(
                 b["split"] = split
         if zero_compatibility:
             for b in blocks:
+                # a budget of the zero limits alone, so that the option leaves the reparametrization unchanged
+                DOMAIN["work"], DOMAIN["work_cap"], DOMAIN["cuts"] = 0, _work_left(work_cap, "zero_work"), []
                 try:
-                    b["zero_compatibility"] = zero_compat(b, fixed)
-                except Exception as exc:
+                    b["zero_compatibility"] = memoized("zero", zero_compat, b, fixed)
+                except ROUTE_FAILS as exc:
                     swallow(exc, "zero compatibility")
                     b["zero_compatibility"] = None
+                if budget_spent():
+                    session.note(
+                        "limits", f"zero limits of {', '.join(b['labels'])}: reduce(work_cap={work_cap}) reached"
+                    )
+                for why in DOMAIN["cuts"]:
+                    session.note("limits", f"zero limits of {', '.join(b['labels'])}: {why}")
+                _spend_work("zero_work")
+        DOMAIN["work"] = DOMAIN["work_cap"] = None
         trafo = assemble_trafo(blocks, coords)
         for b in blocks:
             b["monotone"] = monotone_pins(b, [gen_of.get(l) for l in b["labels"]])

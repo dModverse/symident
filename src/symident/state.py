@@ -42,10 +42,10 @@ def switches(**kw):
     Parameters
     ----------
     **kw
-        Switch names, listed in the API reference, with their values. A value wins over the
-        environment variable ``SYMIDENT_<NAME>``: ``True`` and ``False`` switch a flag on and
-        off, and a number sets a number switch. ``None`` removes the setting, so that the
-        environment variable decides again. A path switch (``MSOLVE``, ``CACHE``) takes a path.
+        Switch names, listed in the API reference, with their values. A value takes precedence over
+        the environment variable ``SYMIDENT_<NAME>``: ``True`` and ``False`` enable and disable a
+        flag, and a number sets a numeric switch. ``None`` removes the setting, so that the
+        environment variable applies again. A path switch (``MSOLVE``, ``CACHE``) requires a path.
 
     Examples
     --------
@@ -89,6 +89,10 @@ SWITCHES = {
     "NOSELECT": ("route", "every condition analyzed, also where many conditions add nothing to the rank"),
     "LIEPLATEAU": ("number", "orders the rank stays flat before the saturation ends (3)"),
     "LIEPLATEAU_BLOCK": ("number", "the plateau per condition block; 0 for one plateau"),
+    "STACKEDPLATEAU": (
+        "number",
+        "the plateau of the first pass over stacked rows, as a fraction of the order the rank last rose at (0.5)",
+    ),
     "VERIFY_MARGIN": ("number", "orders the saturation guard checks past the reported one (6)"),
     "JETWORK": ("number", "characters of jets the jet route may form (1000000)"),
     "BLOCKMB": (
@@ -129,7 +133,7 @@ def env_value(name, default=None):
 
 
 def env(name):
-    """Whether the switch `name` is on; DIAG turns every diagnostic switch on."""
+    """Whether the switch `name` is enabled; DIAG enables every diagnostic switch."""
     v = env_value(name)
     if bool(v) and v != "0":
         return True
@@ -143,7 +147,7 @@ def active():
 
 
 def check_names():
-    """Warn about SYMIDENT_* variables and switches that name no switch."""
+    """Warn about SYMIDENT_* variables and switches that do not correspond to a known switch."""
     import warnings
 
     unknown = [n for n in active() if n not in SWITCHES]

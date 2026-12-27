@@ -4,7 +4,8 @@ import sympy as spy
 
 from ..errors import InapplicableError
 from .domain import declared, is_positive
-from .parse import _make_local_parse, _make_parse, to_r
+from .factor import factor
+from .parse import EXPAND_TERMS, _make_local_parse, _make_parse, term_count, to_r
 
 _HYPERBOLIC = (spy.sinh, spy.cosh, spy.tanh, spy.coth, spy.sech, spy.csch)
 
@@ -18,13 +19,13 @@ def _hyp_to_exp(e):
 
 
 def _has_exp(e):
-    """True if e contains an exponential or the number E."""
+    """Whether e contains an exponential or the number E."""
     e = spy.sympify(e)
     return e.has(spy.E) or any(_exp_atom(a) is not None for a in e.atoms(spy.exp, spy.Pow))
 
 
 def _strip_log_obs(g):
-    """kappa*(sum a_i log(h_i)) + c as the equivalent prod h_i^a_i * exp(c/kappa), anything else unchanged."""
+    """kappa*(sum a_i log(h_i)) + c as the equivalent prod h_i^a_i * exp(c/kappa); other forms are unchanged."""
     g = spy.sympify(g)
     logs = [a for a in g.atoms(spy.log) if not a.args[0].is_number]
     if not logs:
@@ -63,7 +64,8 @@ def _exp_atom(e):
 
 
 def _detect_log_params(exprs, states):
-    """{theta: base} of parameters that occur only in exponents base^(c*theta + k), c rational."""
+    """{theta: base} of the parameters in exponents base^(sum of c*theta + k), c rational; occurrences elsewhere are not
+    checked."""
     base_of, bad = {}, set()
     for e in exprs:
         for at in spy.sympify(e).atoms(spy.exp, spy.Pow):
@@ -87,8 +89,8 @@ def _detect_log_params(exprs, states):
 
 
 def _log_param_denominators(base_of, exprs):
-    """Per parameter the lcm L of the exponent denominators of the parameter, so X = base^(theta/L) has integer
-    powers."""
+    """Per parameter the lcm L of the denominators of the exponent coefficients, so that X = base^(theta/L) occurs in
+    integer powers."""
     den = {t: 1 for t in base_of}
     for e in exprs:
         for at in spy.sympify(e).atoms(spy.exp, spy.Pow):
@@ -102,7 +104,7 @@ def _log_param_denominators(base_of, exprs):
 
 
 def _log_param_sub(lp):
-    """Rewriter of base^(sum c_i theta_i + k) to base^k * prod X_i^(c_i L_i), lp: theta -> (X, base[, L])."""
+    """Function that rewrites base^(sum c_i theta_i + k) as base^k * prod X_i^(c_i L_i), lp: theta -> (X, base[, L])."""
 
     def repl(at):
         be = _exp_atom(at)
@@ -129,7 +131,7 @@ def _log_param_sub(lp):
 
 
 def _log_params_only_in_atoms(base_of, exprs):
-    """The candidates that the rewrite removes, i.e. that enter only through exponents."""
+    """The candidates that the substitution eliminates, i.e. those that occur only in exponents."""
     base_of = dict(base_of)
     while base_of:
         sub = _log_param_sub({t: (spy.Dummy(), b) for t, b in base_of.items()})
@@ -145,7 +147,7 @@ def _log_params_only_in_atoms(base_of, exprs):
 
 
 def sign_chart(f, gs, positive):
-    """abs() and sign() resolved by the declared signs as {'f', 'g'}, or {'why': ...} when undecided."""
+    """The model with abs() and sign() resolved by the declared signs as {'f', 'g'}, or {'why': ...} if undecided."""
     fl = dict(f)
     gl = [dict(g) for g in gs]
     lines = list(fl.values()) + [v for g in gl for v in g.values()] + [str(k) for k in fl]
@@ -179,7 +181,7 @@ def sign_chart(f, gs, positive):
 
 
 def _log_numbers(e, consts):
-    """Logs of positive rationals as sums of lognum_p over their prime factors, collected in consts."""
+    """Logarithms of positive rationals as sums of lognum_p over their prime factors, collected in consts."""
     rep = {}
     for a in e.atoms(spy.log):
         n = a.args[0]
@@ -203,17 +205,25 @@ _FACTOR_DEGREE = 8
 
 
 def _split(u):
-    """u over a common denominator, factored, or split by the common factors of u when the degree is high."""
+    """u over a common denominator, factored, or with only the common factors extracted when the degree is high."""
     t = spy.together(u)
     try:
         deg = max((spy.Poly(x, *x.free_symbols).total_degree() if x.free_symbols else 0) for x in spy.fraction(t))
     except (spy.PolynomialError, spy.GeneratorsNeeded):
         deg = 0
-    return spy.factor_terms(t) if deg > _FACTOR_DEGREE else spy.factor(t)
+    return spy.factor_terms(t) if deg > _FACTOR_DEGREE else factor(t)
+
+
+def _over_exp(e, L):
+    """`e` * exp(-L), expanded if the number of terms is small, else divided term by term."""
+    if term_count(e) <= EXPAND_TERMS:
+        return spy.powsimp(spy.expand(e * spy.exp(-L)))
+    return spy.Add(*[spy.powsimp(t * spy.exp(-L)) for t in spy.Add.make_args(e)])
 
 
 def log_arg_chart(f, gs, positive, taken, ics=None, skip=()):
-    """Model in L = log(a + b*v) for positive log() and fractional-power arguments but `skip`; None if none qualify."""
+    """Model in L = log(a + b*v) for positive arguments of log() and of fractional powers except `skip`; None
+    if the model is unchanged, {'why': ...} if an initial value or a logarithm excludes the substitution."""
     fl = dict(f)
     gl = [dict(g) for g in gs]
     il = [dict(ic) for ic in (ics or [])]
@@ -286,6 +296,18 @@ def log_arg_chart(f, gs, positive, taken, ics=None, skip=()):
             return
         chart[v] = (a, b)
 
+    def reads(e, v):
+        # whether e holds v once the symbols of the chart are written out
+        seen, todo = set(), set(e.free_symbols)
+        while todo:
+            x = todo.pop()
+            if x == v:
+                return True
+            seen.add(x)
+            if x in chart:
+                todo |= (chart[x][0].free_symbols | chart[x][1].free_symbols) - seen
+        return False
+
     # pass 0 claims log(v) and v^(p/q) of symbols, pass 1 the affine arguments, so a
     # plain logarithm keeps the symbol whatever the order of the terms
     def scan(e, ps):
@@ -312,6 +334,12 @@ def log_arg_chart(f, gs, positive, taken, ics=None, skip=()):
                     continue
                 a = spy.expand(arg - b * v)
                 if v in chart and (spy.simplify(chart[v][0] - a) != 0 or spy.simplify(chart[v][1] - b) != 0):
+                    continue
+                # coordinates that read each other are no substitution
+                if reads(a, v) or reads(b, v):
+                    continue
+                # a parameter in a coordinate that holds a state would move with the state
+                if v not in states and (a.free_symbols | b.free_symbols) & states:
                     continue
                 claim(v, a, b)
                 done = True
@@ -426,7 +454,7 @@ def log_arg_chart(f, gs, positive, taken, ics=None, skip=()):
             du = sum(
                 (spy.diff(u, spy.Symbol(s_)) * F[s_] for s_ in F if spy.Symbol(s_) in u.free_symbols), spy.Integer(0)
             )
-            Fn[str(L[ks])] = str(spy.powsimp(spy.expand(tidy(du) * spy.exp(-L[ks]))))
+            Fn[str(L[ks])] = str(_over_exp(tidy(du), L[ks]))
         else:
             Fn[k] = str(tidy(e))
     Gn = [{k: tidy_text(e) for k, e in g.items()} for g in G]
@@ -449,10 +477,8 @@ def log_arg_chart(f, gs, positive, taken, ics=None, skip=()):
                 le = tidy(spy.log(u0))
                 # a logarithm left over is a function of the coordinates, for the recasts
                 if any(not at.args[0].is_number and not positive_on(at.args[0]) for at in le.atoms(spy.log)):
-                    return {
-                        "why": "the initial value %s = %s does not split into "
-                        "logarithms of positive coordinates" % (k, e)
-                    }
+                    # the logarithms of this state go to the recasts
+                    return log_arg_chart(f, gs, positive, taken, ics, skip | {k})
                 try:
                     d[str(L[ks])] = str(_log_numbers(le, consts))
                 except ValueError as err:
@@ -472,7 +498,7 @@ def log_arg_chart(f, gs, positive, taken, ics=None, skip=()):
 
 
 def log_arg_event(var, value, method, maps, positive=True):
-    """One event in the log coordinates as {'var', 'value', 'method', 'consts'}, or {'why': ...}."""
+    """One event expressed in the log coordinates as {'var', 'value', 'method', 'consts'}, or {'why': ...}."""
     maps = list(maps)
     lines = [str(value)] + [str(m[k]) for m in maps for k in ("v", "L", "a", "b")]
     _, parse = _make_local_parse(lines)
@@ -511,7 +537,7 @@ def log_arg_event(var, value, method, maps, positive=True):
 
 
 def log_arg_back_vec(vec, maps):
-    """A generator in the log coordinates back in the user's symbols."""
+    """A generator in the log coordinates, expressed in the symbols of the model."""
     maps = list(maps)
     lines = (
         [str(x) for x in vec.values()] + [str(k) for k in vec] + [str(m[k]) for m in maps for k in ("v", "L", "a", "b")]
@@ -543,7 +569,7 @@ def log_arg_back_vec(vec, maps):
 
 
 def scaling_weights(comps):
-    """{name: weight} when every component is a number times the coordinate of that component, else None."""
+    """{name: weight} if every component is a numeric multiple of the coordinate of that component, else None."""
     _, parse = _make_local_parse([str(v) for v in comps.values()] + [str(k) for k in comps])
     out = {}
     for k, v in comps.items():
@@ -555,8 +581,8 @@ def scaling_weights(comps):
 
 
 def log_coordinates(trafos, exprs):
-    """The outer coordinates that every trafo in `trafos` passes to the model only through b^(c*theta), c rational,
-    and that the model expressions `exprs` read under no name of their own: their domain is the real line."""
+    """The outer coordinates that enter the model in every trafo of `trafos` only through b^(c*theta), c rational,
+    and that do not occur by name in the model expressions `exprs`: their domain is the real line."""
     # the distinct values: conditions repeat the same entries
     vals = list(dict.fromkeys(str(v) for t in trafos for v in t.values()))
     if not vals:
@@ -574,7 +600,7 @@ def log_coordinates(trafos, exprs):
 
 
 def log_chart_generators(gens, coords, translated=()):
-    """Generators in X = b^theta for coordinates entering only through b^(c*theta), None unless rational."""
+    """Generators in X = b^theta for coordinates that occur only in b^(c*theta), None unless rational."""
     exprs_of = []
     names = [str(c) for c in coords]
     for g in gens:
@@ -654,7 +680,7 @@ def log_chart_generators(gens, coords, translated=()):
 
 
 def exp_chart_generators(gens, coords, positive):
-    """Generators in L = log(v) for positive v in log(v) or in a symbolic scaling, None unless rational."""
+    """Generators in L = log(v) for positive v that occur in log(v) or in a symbolic scaling, None unless rational."""
     names = [str(c) for c in coords]
     pos, _ = declared(positive)
     exprs_of = []
@@ -715,12 +741,12 @@ def exp_chart_generators(gens, coords, positive):
 
 
 def _model_str(e):
-    """`e` as a model expression: Euler's number as exp(1), since the model reads E as a symbol."""
+    """`e` as a model expression: Euler's number written as exp(1), since E denotes a symbol in a model."""
     return str(e.xreplace({spy.E: spy.Symbol("exp(1)")}))
 
 
 def exp_chart_back(expr, v_names, l_names, solve_for=None):
-    """An expression in L = log(v) back in v; with solve_for naming an L, exp() of it, the value of v."""
+    """An expression in L = log(v), rewritten in v; if solve_for names an L, exp() of the expression, the value of v."""
 
     def as_list(v):
         return list(v) if isinstance(v, (list, tuple)) else [v]
@@ -737,7 +763,7 @@ def exp_chart_back(expr, v_names, l_names, solve_for=None):
 
 
 def log_chart_back(expr, x_names, thetas, bases, solve_for=None):
-    """An expression in X = b^theta back in theta; with solve_for naming an X, log_b of it, the value of theta."""
+    """An expression in X = b^theta, rewritten in theta; if solve_for names an X, log_b of it, the value of theta."""
 
     def as_list(v):
         return list(v) if isinstance(v, (list, tuple)) else [v]
@@ -759,7 +785,7 @@ def log_chart_back(expr, x_names, thetas, bases, solve_for=None):
 
 
 def log_param_backsub(expr, comp, x_names, thetas, bases):
-    """A component in X = base^theta back in theta, divided by X*log(base) when comp names an X."""
+    """A component in X = base^theta, rewritten in theta and divided by X*log(base) if comp names an X."""
 
     def as_list(v):
         return list(v) if isinstance(v, (list, tuple)) else [v]
@@ -778,12 +804,16 @@ def log_param_backsub(expr, comp, x_names, thetas, bases):
 
 
 def _split_power_bases(per_cond):
-    """`per_cond` with a product base of a symbolic power split into powers of the factors, (2*K)^n as 2^n*K^n."""
+    """`per_cond` with symbolic powers of products split into powers of the factors and nested powers combined."""
 
     def split(e):
         e = spy.sympify(e)
         if any(not pw.exp.is_number and not pw.base.is_Symbol and not pw.base.is_number for pw in e.atoms(spy.Pow)):
-            return spy.expand_power_base(e, force=True)
+            e = spy.expand_power_base(e, force=True)
+            return e.replace(
+                lambda x: x.is_Pow and x.base.is_Pow and x.base.exp.is_Integer and not x.exp.is_number,
+                lambda x: x.base.base ** (x.base.exp * x.exp),
+            )
         return e
 
     return [
@@ -797,17 +827,33 @@ def _split_power_bases(per_cond):
     ]
 
 
-def _power_exponent(ex):
-    """(c0, c, n) of an exponent c0 + c*n with c0, c rational and n a symbol, else None."""
-    c0, rest = ex.as_coeff_Add()
-    c, n = rest.as_coeff_Mul()
-    if not (c0.is_Rational and c.is_Rational and n.is_Symbol):
+def _power_terms(ex):
+    """(c0, [(c, n), ...]) of an expanded exponent c0 + sum of c*n, c0 and c rational, each n a monomial; else None."""
+    c0, rest = spy.expand(ex).as_coeff_Add()
+    if not c0.is_Rational or rest == 0:
         return None
-    return c0, c, n
+    terms = [t.as_coeff_Mul() for t in spy.Add.make_args(rest)]
+    if not all(c.is_Rational and _is_monomial(n) for c, n in terms):
+        return None
+    return c0, terms
+
+
+def _is_monomial(n):
+    """Whether n is a product of positive integer powers of symbols."""
+    factors = n.args if n.is_Mul else (n,)
+    return bool(n.free_symbols) and all(
+        f.is_Symbol or (f.is_Pow and f.base.is_Symbol and f.exp.is_Integer and f.exp > 0) for f in factors
+    )
+
+
+def _first_factor(n):
+    """The first symbol by name of the monomial n: a power b^(s*m) is recast as (b^s)^m, one symbol per step."""
+    return min(n.free_symbols, key=str)
 
 
 def _detect_power_atoms(per_cond, states=()):
-    """Sorted (base, n) of the symbolic powers base^(c0 + c*n), n not a state, or None for another power."""
+    """Sorted (base, m) of the powers base^(c0 + sum of c*n), m the first factor of a monomial n free of states; None
+    for another form."""
     pairs = set()
     states = set(states)
     for f_c, g_c, ic_c, f_ss in per_cond:
@@ -815,15 +861,15 @@ def _detect_power_atoms(per_cond, states=()):
             for pw in spy.sympify(e).atoms(spy.Pow):
                 if pw.exp.is_number or _exp_atom(pw) is not None:
                     continue
-                cn = _power_exponent(pw.exp)
-                if not pw.base.is_Symbol or cn is None or cn[2] in states:
+                cn = _power_terms(pw.exp)
+                if not pw.base.is_Symbol or cn is None or any(n.free_symbols & states for _c, n in cn[1]):
                     return None
-                pairs.add((pw.base, cn[2]))
+                pairs |= {(pw.base, _first_factor(n)) for _c, n in cn[1]}
     return sorted(pairs, key=lambda t: (str(t[0]), str(t[1])))
 
 
 def _apply_power_recast(pairs, S, per_cond):
-    """States, conditions and meta with E = base^n per pair and L = log(base) per base as new states."""
+    """States, conditions and metadata with E = base^n per pair and L = log(base) per base as new states."""
     recast = {}
     Lof = {}
     for base, n in pairs:
@@ -835,9 +881,15 @@ def _apply_power_recast(pairs, S, per_cond):
         def repl(pw):
             if pw.exp.is_number or not pw.base.is_Symbol:
                 return pw
-            cn = _power_exponent(pw.exp)
-            E = None if cn is None else recast.get((pw.base, cn[2]))
-            return pw.base ** cn[0] * E ** cn[1] if E is not None else pw
+            cn = _power_terms(pw.exp)
+            if cn is None or any((pw.base, _first_factor(n)) not in recast for _c, n in cn[1]):
+                return pw
+            # b^(c0 + sum of c*n) = b^c0 * prod of (b^m)^(c*n/m), m the first factor of n, for b > 0
+            out = pw.base ** cn[0]
+            for c, n in cn[1]:
+                m = _first_factor(n)
+                out *= recast[(pw.base, m)] ** (c * n / m)
+            return out
 
         return spy.sympify(expr).replace(lambda x: x.is_Pow, repl)
 
@@ -867,7 +919,7 @@ def _apply_power_recast(pairs, S, per_cond):
 
 
 def recast_backsub_expr(expr, e_names, l_names, bases, exps):
-    """An expression with E -> base**exp and L -> log(base) substituted back, canceled."""
+    """The canceled expression after the back-substitution E -> base**exp and L -> log(base)."""
 
     def as_list(v):
         return list(v) if isinstance(v, (list, tuple)) else [v]
@@ -880,4 +932,9 @@ def recast_backsub_expr(expr, e_names, l_names, bases, exps):
         b = parse(str(base))
         subs[parse(str(E))] = b ** parse(str(exp))
         subs[parse(str(L))] = spy.log(b)
-    return str(spy.cancel(e.subs(subs)))
+    # a base may be the E of another power: one pass per level of the nesting
+    for _ in range(len(subs) + 1):
+        e, before = e.subs(subs), e
+        if e == before:
+            break
+    return str(spy.cancel(e))

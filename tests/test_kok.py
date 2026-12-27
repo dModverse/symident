@@ -17,5 +17,5 @@ def test_the_kok_model_has_four_exact_scalings():
         warnings.simplefilter("ignore")
         r = si.detect(m, cores=2)
     assert r.info["rank_status"]["status"] == "proven"
-    assert len(r.symmetries) == 4 and all(s.type == "scaling" and s.level == "exact" for s in r.symmetries)
+    assert len(r.symmetries) == 4 and all(s["weights"] is not None and s.level == "exact" for s in r.symmetries)
     assert ["BindIFN", "synthSOCS3"] in [sorted(s.support) for s in r.symmetries]

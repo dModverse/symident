@@ -1,19 +1,19 @@
-"""The saturation guard: the rank checked past the reported Lie order."""
+"""The saturation guard: a check of the rank beyond the reported Lie order."""
 
 from ... import state
-from ...errors import swallow
+from ...errors import ROUTE_FAILS, swallow
 from ...gfp import PRIMES
 from ..fields import rank_of
 from .context import ok as _ok
 
 
 def saturation_guard(kcall, point0, nt_used):
-    """The rank past the reported Lie order: stable through VERIFY_MARGIN further orders."""
+    """Check whether the rank remains constant through VERIFY_MARGIN orders beyond the reported Lie order."""
     margin = max(1, int(state.env_value("VERIFY_MARGIN", "6")))
     P = PRIMES[0]
     try:
         r0 = kcall(point0, P, int(nt_used))
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "saturation guard")
         r0 = None
     if not _ok(r0):
@@ -24,7 +24,7 @@ def saturation_guard(kcall, point0, nt_used):
     def rank_at(k):
         try:
             rk = kcall(point0, P, int(nt_used + k))
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "saturation guard")
             return None
         return int(rank_of(rk)) if _ok(rk) else None
@@ -43,6 +43,9 @@ def saturation_guard(kcall, point0, nt_used):
                 break
         if grow_at is None and top is not None and top > base:
             grow_at = int(nt_used + margin)
+    if grow_at is None and top is None:
+        why = f"no kernel at Lie order {nt_used + margin}, {margin} orders past the reported one"
+        return {"ok": None, "method": "saturation guard", "reason": why}
     stable = grow_at is None
     return {
         "ok": stable,

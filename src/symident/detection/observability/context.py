@@ -35,8 +35,8 @@ def ok(r):
 
 
 def tape_fields(t, memo=None):
-    """The kernel's view of one compiled tape; with `memo`, arrays that tapes share are converted once and stay
-    shared."""
+    """The fields of one compiled tape as read by the kernel; with `memo`, arrays shared by tapes are converted once
+    and remain shared."""
     memo = {} if memo is None else memo
 
     def conv(x, f):
@@ -136,10 +136,10 @@ _SLOT_FIELDS = (
 
 
 def read_columns(tapes, n_leaves, z_slots):
-    """The columns of the coordinates that the tapes read, ascending, or None for all columns.
+    """The columns of the coordinates on which the tapes depend, ascending, or None for all columns.
 
-    The jets of a chain have zero derivative in a coordinate that no tape of the chain reads, so the
-    kernel over the read columns has the same rows there. None where a tape holds a seed of the initial
+    The jets of a chain have zero derivative with respect to a coordinate that does not occur in any tape of the
+    chain, so the kernel over these columns has the same rows there. None where a tape contains a seed of the initial
     values, whose columns are set per coordinate."""
     used = np.zeros(int(n_leaves), dtype=bool)
     for t in tapes:
@@ -202,25 +202,42 @@ def _with_gap_order(e, Mtot):
     }
 
 
-def _block_bytes():
-    """Sets the Taylor values per column block of a kernel call to an eighth of the physical memory over the cores,
-    between 256 MB and 1 GB; SYMIDENT_BLOCKMB overrides it."""
+def _memory_bytes():
+    """The physical memory, at most the address space limit of the process; None where neither is known."""
     try:
         mem = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (AttributeError, ValueError, OSError):
+        mem = None
+    try:
+        import resource
+
+        lim = resource.getrlimit(resource.RLIMIT_AS)[0]
+        if lim != resource.RLIM_INFINITY:
+            mem = lim if mem is None else min(mem, lim)
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+    return mem
+
+
+def _block_bytes():
+    """Set the Taylor values per column block of a kernel call to an eighth of the memory divided by the cores,
+    between a 40th of the memory (at most 256 MB) and 1 GB; SYMIDENT_BLOCKMB overrides it. The jets stored between
+    calls occupy eight blocks."""
+    mem = _memory_bytes()
+    if mem is None:
         return
-    _core.sym_set_block_bytes(float(min(1 << 30, max(256 << 20, mem // (8 * (os.cpu_count() or 1))))))
+    _core.sym_set_block_bytes(float(min(1 << 30, max(min(256 << 20, mem // 40), mem // (8 * (os.cpu_count() or 1))))))
 
 
 _block_bytes()
 
-# bytes of unreduced chain rows a Run keeps
-_ROWS_BYTES = 4 << 30
+# bytes of unreduced chain rows a Run keeps, at most an eighth of the memory
+_ROWS_BYTES = min(4 << 30, (_memory_bytes() or 1 << 35) // 8)
 _ROWS_LOCK = threading.Lock()
 
 
 class Run:
-    """Coordinates, tapes, chains and parallel budget of one analysis; nt_cap, mtot and cores_call change during it."""
+    """Coordinates, tapes, chains and parallel budget of one analysis, which modifies nt_cap, mtot and cores_call."""
 
     def __init__(self, multi, cores, ctrl, chain_of, n_gaps, t0events, cond_zero_states, equil_zero_states):
         self.multi = multi
@@ -252,8 +269,8 @@ class Run:
             self.chain_idx = {}
             self.first_of_chain = [True] * len(multi["tapes"])
         self.max_gap = int(ctrl["gap_order_cap"]) if self.has_gaps else 0
-        units = len(self.chain_groups) if self.has_gaps else len(multi["tapes"])
-        self.cores_call = int(max(1, min(self.cores, units)))
+        # the kernels spread the cores past one per tape or chain over column blocks inside it
+        self.cores_call = int(max(1, self.cores))
         memo = {}
         self.tapes = [tape_fields(t, memo) for t in multi["tapes"]]
         self.t0events = list(t0events or [])
@@ -275,11 +292,12 @@ class Run:
         self.known_states = [names.index(x) for x in strs(multi.get("known_jet_states")) if x in names]
 
     def exact_nt(self, Nt, Mtot=0):
-        """The Lie order `Nt` held to the orders at which the jet chains are exact after gap order `Mtot`."""
+        """The Lie order `Nt` limited to the orders at which the jet chains are exact after gap order `Mtot`."""
         return int(Nt) if self.nuis_order is None else max(0, min(int(Nt), int(self.nuis_order) - int(Mtot)))
 
     def modulo_nuisance(self, o, p, cols=None):
-        """The kernel result `o` modulo the nuisance directions, off the dropped jets; `cols` maps a column subset."""
+        """The kernel result `o` modulo the nuisance directions, without the dropped jets; `cols` specifies a column
+        subset."""
         if not self.nuis_cols:
             return o
         from .nuisance import quotient
@@ -305,7 +323,7 @@ class Run:
     )
 
     def as_chains(self):
-        """Every tape a chain of one segment, whose gap order is then the series order."""
+        """Treat every tape as a chain of one segment, whose gap order is then the series order."""
         self._unchained = {k: getattr(self, k) for k in self._CHAIN_FIELDS}
         n = len(self.multi["tapes"])
         self.has_gaps = True
@@ -314,11 +332,11 @@ class Run:
         self.chain_idx = {i: i for i in range(n)}
         self.first_of_chain = [True] * n
         self.max_gap = int(self.ctrl["gap_order_cap"])
-        self.cores_call = int(max(1, min(self.cores, n)))
+        self.cores_call = int(max(1, self.cores))
         self.series_gaps = True
 
     def as_segments(self):
-        """Undo as_chains()."""
+        """Revert as_chains()."""
         for k, v in self._unchained.items():
             setattr(self, k, v)
 
@@ -334,7 +352,8 @@ class Run:
         return self.leaf_index.get(name)
 
     def par_map(self, xs, f, sys=None):
-        """f over xs in forked workers, None for an item that raises; route states merge in item order."""
+        """The values of f over xs, computed in forked workers, None for an item that raises; route states are merged
+        in item order."""
         xs = list(xs)
         if sys is None or not hasattr(sys, "route_state"):
             return process_map(f, xs, self.cores, on_error=lambda x: None)
@@ -349,8 +368,8 @@ class Run:
         return [None if r is None else r[0] for r in res]
 
     def chain_columns(self, idx, zs=None):
-        """The positions in `zs` (the coordinate slots by default) of the coordinates the chain of the tapes
-        `idx` reads (read_columns), memoized."""
+        """The positions in `zs` (the coordinate slots by default) of the coordinates on which the chain of the tapes
+        `idx` depends (read_columns), memoized."""
         zs = self.z_slots if zs is None else np.asarray(zs, dtype=np.int64)
         memo = self.__dict__.setdefault("_chain_columns", {})
         key = (tuple(idx), zs.tobytes())
@@ -359,11 +378,11 @@ class Run:
         return memo[key]
 
     def chain_rows(self, idx, point, p, Nt, Mtot, threads, zs, cols):
-        """The unreduced rows of the chain of the tapes `idx` over the columns `cols` of the slots `zs` to Lie
-        order `Nt` or above (sym_obs_chain_rows), kept per point, prime and gap order.
+        """The unreduced rows of the chain of the tapes `idx` over the columns `cols` of the slots `zs` up to Lie order
+        `Nt` or higher (sym_obs_chain_rows), stored per point, prime and gap order.
 
-        The coefficients at a Lie order do not depend on the order the jets are taken to, so where no segment
-        boundary moves (`plain`) the rows of a lower order are a selection of those kept."""
+        The coefficients at a Lie order do not depend on the maximum order of the jets, so where no segment boundary
+        moves (`plain`) the rows of a lower order are a selection of those stored."""
         memo = self.__dict__.setdefault("_chain_rows", {})
         key = (tuple(idx), point.tobytes(), int(p), int(Mtot), zs.tobytes())
         e = memo.get(key)
@@ -413,7 +432,7 @@ class Run:
         return self._keep_rows(key, e)
 
     def chain_content(self, idx):
-        """A digest of what the kernel reads of the tapes `idx`, memoized."""
+        """A digest of the fields of the tapes `idx` on which the kernel depends, memoized."""
         memo = self.__dict__.setdefault("_chain_content", {})
         key = tuple(idx)
         if key not in memo:
@@ -428,7 +447,7 @@ class Run:
         return memo[key]
 
     def _keep_rows(self, key, e):
-        """Keep the rows `e` of chain_rows under `key`."""
+        """Store the rows `e` of chain_rows under `key`."""
         memo = self.__dict__.setdefault("_chain_rows", {})
         e["bytes"] = e["rows"].nbytes + e["srows"].nbytes
         # the rows of the chains at the points of the saturation and of the checks; the oldest are dropped first
@@ -443,9 +462,17 @@ class Run:
             held[0] += e["bytes"]
         return e
 
+    def drop_kept(self):
+        """Discard the stored chain rows, chain kernels and continued jets."""
+        with _ROWS_LOCK:
+            self.__dict__.pop("_chain_rows", None)
+            self.__dict__.pop("_chain_rows_bytes", None)
+        self.__dict__.pop("_chain_kernels", None)
+        _core.sym_clear_jets()
+
     def chain_kernel(self, idx, point, p, Nt, Mtot, threads, zs=None):
-        """sym_obs_null_chain of the chain of the tapes `idx` alone over the slots `zs`, built over the columns
-        the chain reads, from the rows kept by chain_rows."""
+        """sym_obs_null_chain of the chain of the tapes `idx` alone over the slots `zs`, computed over the columns on
+        which the chain depends, from the rows stored by chain_rows."""
         zs = self.z_slots if zs is None else np.asarray(zs, dtype=np.int64)
         cols = self.chain_columns(idx, zs)
         point = np.asarray(point, dtype=np.int64)
@@ -470,12 +497,13 @@ class Run:
         return embed_columns(o, cols, len(zs))
 
     def stacked_chain_kernel(self, point, p, Nt, Mtot, caps, zs=None):
-        """sym_obs_null_chain over every chain and the slots `zs`, chain `t` to Lie order min(Nt, caps[t]), from
-        the kernels of the chains alone over the columns each reads; None where that saves little or the rows
-        of a chain change at t = 1.
+        """sym_obs_null_chain over every chain and the slots `zs`, chain `t` to Lie order min(Nt, caps[t]), from the
+        kernels of the individual chains over the columns on which each depends; None without rows, where the saving is
+        small or the rows of a chain change at t = 1.
 
-        The rows of the stacked kernel are those of the chains, so their reduced form is the reduced form of
-        the stacked reduced rows of the chains, and the series rows span the same module."""
+        The rows of the stacked kernel are those of the chains, so their reduced form equals the reduced form of the
+        stacked reduced rows of the chains, and the series rows span the same module.
+        """
         zs = self.z_slots if zs is None else np.asarray(zs, dtype=np.int64)
         T = len(self.chain_groups)
         cols = [self.chain_columns(idx, zs) for idx in self.chain_groups]
@@ -489,9 +517,19 @@ class Run:
             range(T),
             key=lambda t: -(nz if cols[t] is None else len(cols[t])) * len(self.chain_groups[t]) * (nts[t] + 1) ** 2,
         )
-        got = thread_map(
-            lambda t: self.chain_kernel(self.chain_groups[t], point, p, nts[t], Mtot, 1, zs), order, self.cores_call
-        )
+
+        # cores past one per chain go into the chains
+        inner = max(1, self.cores_call // T)
+
+        def one(t):
+            return self.chain_kernel(self.chain_groups[t], point, p, nts[t], Mtot, inner, zs)
+
+        try:
+            got = thread_map(one, order, min(self.cores_call, T))
+        except MemoryError:
+            # past the memory the chains run one at a time, without the jets and rows kept so far
+            self.drop_kept()
+            got = [one(t) for t in order]
         per = [None] * T
         for t, o in zip(order, got):
             per[t] = o
@@ -533,7 +571,7 @@ class Run:
         return 1 if self.has_gaps else self.cores
 
     def kernel_tapes(self):
-        """The tapes for a kernel call over every tape (kernel_tapes), formed once."""
+        """The tapes for a kernel call over every tape (kernel_tapes), computed once."""
         kt = self.__dict__.get("_kernel_tapes")
         if kt is None or kt[0] is not self.tapes:
             kt = self._kernel_tapes = (self.tapes, kernel_tapes(self.tapes))
@@ -544,7 +582,7 @@ class Run:
         return [self.tapes[i] for i in idx]
 
     def obs_block_calls(self):
-        """The kernel per tape or chain, where the saturation decides the Lie order."""
+        """The kernel per tape or chain, where the saturation determines the Lie order."""
         zs, nl, ns = self.z_slots, self.n_leaves, self.n_states
         if self.has_gaps:
 

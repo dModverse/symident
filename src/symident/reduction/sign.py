@@ -1,7 +1,9 @@
 """Signs and positivity over the declared domain."""
 
 import contextlib
+import copy
 import math
+import pickle
 import re
 import warnings
 from fractions import Fraction
@@ -9,8 +11,14 @@ from fractions import Fraction
 import numpy as np
 import sympy as spy
 
-from ..errors import SYMPY_FAILS, sympy_fail
-from .expr import free_syms, red_locals, red_sympify
+from .. import state
+from ..errors import SYMPY_FAILS, LimitError, sympy_fail
+from ..sym.factor import cancel, factor, factor_list, size
+from ..sym.invariants import SIMPLIFY_NODES, root_fraction
+from .expr import RADICAL_NODES, fraction_of, free_syms, red_locals, red_sympify
+
+# term products of the expansion of a square that decides the sign of a sum with one root
+SQUARE_WORK = 20000
 
 
 def entry_class(e):
@@ -32,7 +40,7 @@ def entry_class(e):
 
 
 def outside_bounds(entries, real=()):
-    """Whether the coordinate values `entries` break a declared bound at a random point; a preference, not a proof."""
+    """Whether the coordinate values `entries` violate a declared bound at a random point; a preference, not a proof."""
     import random
 
     if not DOMAIN.get("bounds"):
@@ -60,7 +68,7 @@ def outside_bounds(entries, real=()):
 
 
 def inside_bounds(entries, invariants, names, support, tries=40):
-    """Whether `entries` give positive coordinates inside the declared bounds at sampled points; a preference only."""
+    """Whether `entries` yield positive coordinates inside the declared bounds at sampled points; a preference only."""
     import random
 
     from ..sym.parse import model_sympify
@@ -89,7 +97,7 @@ def inside_bounds(entries, invariants, names, support, tries=40):
 
 
 def _numeric(Is, vals, names):
-    """A float test that the entries `need` are positive and finite at a point, None where SymPy gives none."""
+    """A float test that the entries `need` are positive and finite at a point, None where SymPy yields none."""
     import math
 
     def fn(e):
@@ -156,7 +164,7 @@ def positive_somewhere(entries, invariants, names, support, tries=40):
 
 
 def positive_set_of(positive, coords):
-    """The positive coordinates among `coords` from `positive`, None for all; unknown names warn."""
+    """The positive coordinates among `coords` from `positive`, None for all; a warning is issued for unknown names."""
     DOMAIN["bounds"] = []
     if positive is True:
         return None
@@ -174,7 +182,10 @@ def positive_set_of(positive, coords):
     return [p for p in positive if p in set(coords)]
 
 
-DOMAIN: dict = {"positive": None, "real_carriers": [], "no_roots": False, "sgn_cache": None, "bounds": []}
+# the size of an equation with a radical in the unknown that sympy solves
+ROOT_SIZE = 120
+
+DOMAIN: dict = {"positive": None, "real_carriers": [], "no_roots": False, "sgn_cache": None, "bounds": [], "cuts": []}
 
 
 @contextlib.contextmanager
@@ -199,7 +210,7 @@ def domain_name():
 
 
 def set_positive(x):
-    """Declare the positive coordinates `x` and clear the sign cache; returns the previous ones."""
+    """Declare the positive coordinates `x` and clear the sign cache; return the previous ones."""
     old = DOMAIN["positive"]
     DOMAIN["positive"] = x
     DOMAIN["sgn_cache"] = {}
@@ -308,8 +319,8 @@ def sgn_poly(pp, depth=0):
 
 
 def absorb(expts, cf):
-    """Budget per term left once AM-GM absorbs each negative term by two positives averaging the exponents of that
-    term, or None."""
+    """The budget per term that remains after AM-GM absorbs each negative term by two positive ones averaging the
+    exponents of that term, or None."""
     return _absorb_exact(expts, cf)
 
 
@@ -324,41 +335,72 @@ def _sqrt_below(x):
 def _absorb_exact(expts, cf):
     bud = [c if c > 0 else Fraction(0) for c in cf]
     n = len(cf)
+    at = {tuple(e): i for i, e in enumerate(expts.tolist())}
     for i in [i for i in range(n) if cf[i] < 0]:
         need = -cf[i]
         tgt = 2 * expts[i]
         for u in range(n):
-            for v in range(u + 1, n):
-                if need == 0:
-                    break
-                bu, bv = bud[u], bud[v]
-                if bu == 0 or bv == 0 or np.any(expts[u] + expts[v] != tgt):
-                    continue
-                take = need if need * need <= 4 * bu * bv else _sqrt_below(4 * bu * bv)
-                if take <= 0:
-                    continue
-                lo, hi = take / (2 * bv), 2 * bu / take
-                t = min(hi, max(lo, Fraction(math.sqrt(bu / bv)).limit_denominator(10**6)))
-                bud[u], bud[v] = bu - take * t / 2, bv - take / (2 * t)
-                need -= take
             if need == 0:
                 break
+            # the one term with the exponents that average to the target with those of term u
+            v = at.get(tuple((tgt - expts[u]).tolist()), -1)
+            bu, bv = bud[u], bud[v]
+            if v <= u or bu == 0 or bv == 0:
+                continue
+            take = need if need * need <= 4 * bu * bv else _sqrt_below(4 * bu * bv)
+            if take <= 0:
+                continue
+            lo, hi = take / (2 * bv), 2 * bu / take
+            t = min(hi, max(lo, Fraction(math.sqrt(bu / bv)).limit_denominator(10**6)))
+            bud[u], bud[v] = bu - take * t / 2, bv - take / (2 * t)
+            need -= take
         if need > 0:
             return None
     return bud
 
 
 def budget_spent():
-    """Whether the work cap of the section search is spent, without spending a unit."""
+    """Whether the work cap of the section search is exhausted, without consuming a unit."""
     cap = DOMAIN.get("work_cap")
     return cap is not None and DOMAIN.get("work", 0) > cap
 
 
+def charge(nodes, per=100):
+    """Spend one unit per full `per` nodes for a step on an expression of that size, before the step; whether the work
+    cap is exhausted. A smaller step is covered by the unit of the candidate."""
+    if DOMAIN.get("work") is None:
+        return False
+    DOMAIN["work"] += nodes // per
+    return budget_spent()
+
+
 def work_up():
-    """Whether the work cap of the section search is spent, one unit per call."""
-    DOMAIN["work"] = DOMAIN.get("work", 0) + 1
-    cap = DOMAIN.get("work_cap")
-    return cap is not None and DOMAIN["work"] > cap
+    """Whether the work cap of the section search is exhausted; each call consumes one unit."""
+    return charge(1, 1)
+
+
+def memoized(name, fn, *args):
+    """fn(*args), stored for the session by the arguments and the domain; the alternative reparametrizations of one
+    reduction search equal blocks again. The work spent is replayed, and an entry applies where it fits the budget."""
+    ses = state.get("session")
+    if ses is None:
+        return fn(*args)
+    domain = [DOMAIN[k] for k in ("positive", "bounds", "no_roots", "real_carriers")] + [state.get("section_charts")]
+    try:
+        key = pickle.dumps((name, args, domain))
+    except (pickle.PicklingError, TypeError, AttributeError):
+        return fn(*args)
+    start, cap = DOMAIN.get("work") or 0, DOMAIN.get("work_cap")
+    memo = ses.__dict__.setdefault("section_memo", {})
+    if key in memo:
+        res, work, at = memo[key]
+        # a search cut off by the budget is the same only from the same start
+        if at == (start, cap) or (at is None and (cap is None or start + work <= cap)):
+            DOMAIN["work"] = start + work
+            return copy.deepcopy(res)
+    res = fn(*args)
+    memo[key] = (copy.deepcopy(res), (DOMAIN.get("work") or 0) - start, (start, cap) if budget_spent() else None)
+    return res
 
 
 def sgn(pp, depth=0):
@@ -413,7 +455,7 @@ def sgn_raw(pp, depth=0):
         rads = []
     if not rads:
         try:
-            fr = spy.fraction(spy.cancel(spy.together(ex)))
+            fr = fraction_of(ex)
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return 0
@@ -426,7 +468,7 @@ def sgn_raw(pp, depth=0):
             continue
         try:
             a, rest = ex.as_independent(s, as_Add=True)
-            cc = spy.cancel(rest / s)
+            cc = reduced(rest / s)
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             continue
@@ -443,26 +485,84 @@ def sgn_raw(pp, depth=0):
         if sa == 0 and DOMAIN["no_roots"]:
             continue
         if sa == 0:
-            try:
-                d2 = spy.expand(cc**2 * s.base - a**2)
-            except SYMPY_FAILS as exc:
-                sympy_fail(exc)
-                d2 = None
+            d2 = _square_gap(cc, s.base, a)
             if d2 is not None and sgn(d2, depth + 1) == 1:
                 return sc
             continue
         if sa == sc:
             return sa
-        try:
-            d = spy.expand(a**2 - cc**2 * s.base)
-        except SYMPY_FAILS as exc:
-            sympy_fail(exc)
-            continue
-        sdd = sgn(d, depth + 1)
+        d = _square_gap(cc, s.base, a)
+        sdd = 0 if d is None else sgn(-d, depth + 1)
         if sdd == 0:
             continue
         return sa if sdd > 0 else sc
     return 0
+
+
+def _square_gap(c, z, a):
+    """c^2 z - a^2 expanded, None past SQUARE_WORK term products, bounded before the expansion."""
+
+    def terms(e):
+        return len(spy.Add.make_args(e))
+
+    if terms(c) ** 2 * terms(z) + terms(a) ** 2 > SQUARE_WORK:
+        return None
+    try:
+        return spy.expand(c**2 * z - a**2)
+    except SYMPY_FAILS as exc:
+        sympy_fail(exc)
+        return None
+
+
+def _rooted(e):
+    """Whether `e` contains a power with an exponent that is no integer."""
+    return any(not w.exp.is_Integer for w in e.atoms(spy.Pow))
+
+
+def _skipped(e):
+    """Whether a step on `e` is not done: the work cap is exhausted by the size, or a radical is in a large `e`, whose
+    reduction has no bound on time."""
+    n, root = size(e), _rooted(e)
+    return charge(n, 100 if root else 400) or (n > RADICAL_NODES and root)
+
+
+def reduced(e, together=True):
+    """`e` as one quotient without a common factor, the generators taken as independent; `e` itself past the work."""
+    if _skipped(e):
+        return e
+    if not _rooted(e):
+        return cancel(e)
+    return spy.cancel(spy.together(e) if together else e)
+
+
+def is_zero(e):
+    """Whether `e` vanishes identically, None where that is not decided: exact for rational expressions and square roots
+    of these, by spy.simplify() for a small expression otherwise."""
+    if not _rooted(e) and not e.atoms(spy.Function):
+        return cancel(e) == 0
+    # a radicand without square factors is no square, and one root of it is no rational function
+    e = e.xreplace({a: spy.Pow(factor(a.base), a.exp) for a in e.atoms(spy.Pow) if a.exp.is_Rational and a.exp.q == 2})
+    try:
+        got = root_fraction(e)
+    except LimitError:
+        got = None
+    if got is not None and got[0].is_zero():
+        return True
+    if got is not None and not got[3]:
+        return False
+    if got is not None and len(got[3]) == 1 and _square_free(next(iter(got[3].values())).base):
+        return False
+    if size(e, cap=SIMPLIFY_NODES) > SIMPLIFY_NODES or charge(size(e)):
+        return None
+    return spy.simplify(e).is_zero is True
+
+
+def _square_free(z):
+    """Whether the rational function `z` is no square: a factor of it has an odd exponent, or it is a number whose root
+    is irrational."""
+    if z.is_number:
+        return z.is_Rational and not spy.sqrt(z).is_Rational
+    return any(k % 2 for part in fraction_of(z) for _, k in factor_list(part)[1])
 
 
 def shifted_meaning(invariants, nms, tmp_n, sh):
@@ -500,14 +600,16 @@ def _rads(e, half_only=False, symbol_base=False):
 def rad_norm(e, rounds=3):
     """Radical denominators rationalized by conjugate multiplication."""
     for _ in range(rounds):
+        if _skipped(e):
+            return e
         try:
-            num, den = spy.fraction(spy.cancel(spy.together(e)))
+            num, den = spy.fraction(reduced(e))
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return e
         rads = _rads(den, half_only=True)
         if not rads:
-            return spy.cancel(num / den)
+            return reduced(num / den)
         s = sorted(rads, key=lambda w: -len(str(w)))[0]
         try:
             a, b = den.as_independent(s, as_Add=True)
@@ -525,7 +627,9 @@ def half_pow(e):
     bases = list(dict.fromkeys(str(w.base) for w in rads))
     bases = [v for v in bases if all((spy.Integer(2) * w.exp).is_Integer for w in rads if str(w.base) == v)]
     if not bases:
-        return spy.cancel(spy.together(e))
+        return reduced(e)
+    if _skipped(e):
+        return e
     ws = [spy.Symbol(f"si_red_h_{v}", positive=True) for v in bases]
     fwd = [(spy.Symbol(v), w * w) for v, w in zip(bases, ws)]
     back = [(w, spy.sqrt(spy.Symbol(v))) for v, w in zip(bases, ws)]
@@ -535,7 +639,8 @@ def half_pow(e):
 
 def _forms(e):
     out = []
-    for fn in (lambda x: spy.cancel(spy.together(x)), half_pow, rad_norm):
+    # without a radical the three forms agree
+    for fn in (reduced, half_pow, rad_norm) if _rooted(e) else (reduced,):
         try:
             out.append(fn(e))
         except SYMPY_FAILS as exc:
@@ -561,7 +666,7 @@ def pos_form(e):
     if key is not None and key in cache:
         return cache[key]
     f = pos_form_raw(e)
-    if key is not None:
+    if key is not None and not budget_spent():
         cache[key] = f
     return f
 
@@ -602,8 +707,10 @@ def shift_fix(es, tmp_n, Ies):
     cache = DOMAIN["sgn_cache"] if DOMAIN["sgn_cache"] is not None else {}
 
     def fparts(part):
+        if _skipped(part):
+            return []
         try:
-            fl = spy.factor_list(part)
+            fl = factor_list(part)
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return []
@@ -634,7 +741,7 @@ def shift_fix(es, tmp_n, Ies):
                 continue
             form_seen.add(ek)
             try:
-                fr = spy.fraction(spy.cancel(spy.together(e)))
+                fr = spy.fraction(reduced(e))
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 continue
@@ -647,12 +754,23 @@ def shift_fix(es, tmp_n, Ies):
             for w in _rads(e):
                 for f2 in fparts(w.base):
                     push(f2)
-        if key is not None:
+        if key is not None and not budget_spent():
             cache[key] = out
         return out
 
+    def root(f, t):
+        # the one zero of f in t; an irreducible polynomial of higher degree has several or none
+        if f.is_polynomial(t):
+            if spy.degree(f, t) != 1:
+                return []
+            b = f.xreplace({t: spy.Integer(0)})
+            return [-b / spy.diff(f, t)]
+        return spy.solve(f, t) if size(f) <= ROOT_SIZE else []
+
     def find_one():
         for e in es:
+            if budget_spent():
+                return None
             if pos_cert(e):
                 continue
             for f in factor_bases(e):
@@ -661,12 +779,7 @@ def shift_fix(es, tmp_n, Ies):
                 fs = free_syms(f)
                 for tl in [t for t in tmp_n if t not in shift and t in fs]:
                     if set(fs) - {tl}:
-                        try:
-                            dg = int(spy.Poly(f, tsym[tl]).degree())
-                        except SYMPY_FAILS as exc:
-                            sympy_fail(exc)
-                            dg = None
-                        if dg != 1:
+                        if not f.is_polynomial(tsym[tl]) or spy.degree(f, tsym[tl]) != 1:
                             continue
                     try:
                         sk = f"sv:{tl}:{spy.srepr(f)}"
@@ -676,7 +789,7 @@ def shift_fix(es, tmp_n, Ies):
                     rt = cache.get(sk) if sk is not None else None
                     if rt is None:
                         try:
-                            rt = spy.solve(f, tsym[tl])
+                            rt = root(f, tsym[tl])
                         except SYMPY_FAILS as exc:
                             sympy_fail(exc)
                             rt = []
@@ -700,7 +813,7 @@ def shift_fix(es, tmp_n, Ies):
 
     def norm(e):
         try:
-            return spy.cancel(spy.together(e))
+            return reduced(e)
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return e
@@ -720,7 +833,7 @@ def shift_fix(es, tmp_n, Ies):
 
 
 def sgn_real(pp, real_syms):
-    """Sign with `real_syms` ranging over R and the rest over the positive orthant."""
+    """Sign with `real_syms` ranging over R and the rest over the declared domain."""
     if not real_syms:
         return sgn(pp)
     try:
@@ -740,7 +853,7 @@ def sgn_real(pp, real_syms):
         w = sq[0]
         try:
             a, rest = ex.as_independent(w, as_Add=True)
-            cc = spy.cancel(rest / w)
+            cc = reduced(rest / w)
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return 0
@@ -753,11 +866,7 @@ def sgn_real(pp, real_syms):
             return 0
         if a.is_zero:
             return sc
-        try:
-            d2 = spy.expand(cc**2 * w.base - a**2)
-        except SYMPY_FAILS as exc:
-            sympy_fail(exc)
-            d2 = None
+        d2 = _square_gap(cc, w.base, a)
         if d2 is not None and sgn_real(d2, real_syms) == 1:
             return sc
         return sc if sgn_real(a, real_syms) == sc else 0
@@ -785,7 +894,7 @@ def sgn_real(pp, real_syms):
         corr = corr + B**2 / (4 * A)
         rest = C
     try:
-        red = spy.cancel(spy.together(rest - corr))
+        red = reduced(rest - corr)
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return 0
@@ -821,7 +930,7 @@ def is_real(v):
 
 
 def translation_gauge(b, gauge):
-    """Whether `gauge` has a real coordinate and block `b` moves every real coordinate of it."""
+    """Whether `gauge` has a real coordinate and block `b` moves each of them at a constant rate."""
     if not b.get("preps") or not any(is_real(v) for v in gauge):
         return False
     for v in gauge:
@@ -854,7 +963,7 @@ def translates(b, v, pinned):
             g = None
             for e in ex.values():
                 g = e if g is None else spy.gcd(g, e)
-            ex = {k: spy.cancel(e / g) for k, e in ex.items()}
+            ex = {k: cancel(e / g) for k, e in ex.items()}
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             continue
@@ -868,7 +977,7 @@ def translates(b, v, pinned):
 def real_form(e, real_syms):
     """`e` canceled if rational or a real root with a denominator of certified sign over `real_syms`, else None."""
     try:
-        f = spy.cancel(spy.together(e))
+        f = reduced(e)
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None

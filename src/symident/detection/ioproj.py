@@ -1,9 +1,10 @@
 """Input-output projections for the exact count (docs/method/global.rst, "The exact count"): per observable the relation
-of one derivative with the derivatives below a profile: the support found modulo a prime, the coefficients interpolated
-in the parameters, the relation checked as an identity of polynomials and the coefficients shown to lie in the field of
-the output coefficients."""
+of one derivative with the derivatives below a profile. The support is determined modulo a prime, the coefficients are
+interpolated in the parameters, the relation is verified as an identity of polynomials, and the coefficients are shown
+to lie in the field of the output coefficients."""
 
 import ast
+import itertools
 import math
 import os
 import tempfile
@@ -14,7 +15,9 @@ import numpy as np
 import sympy as spy
 
 from .. import _core
+from ..errors import LimitError
 from ..gfp import all_primes, prime_run, sieve
+from ..sym.factor import cancel
 from . import work
 
 # the largest number of candidate monomials of one projection modulo a prime
@@ -29,15 +32,20 @@ _DENSE = 1500
 _JET = 5000
 # the term products of one product in the jets of the observables
 _JET_PRODUCTS = _JET**2
+# the term products of all products of the common denominator of a model, and of one identity over Q
+_DENOMINATOR_PRODUCTS = 2 * _JET_PRODUCTS
+_IDENTITY_PRODUCTS = 10**9
+# the largest number of exponent vectors in the boxes of all numerators of a projection
+_BOXES = 2 * 10**7
 
 
 class JetTooLargeError(ValueError):
-    """A product in the jets of the observables past _JET_PRODUCTS term products."""
+    """The products of the jets of the observables, or of an identity in them, are past a cap on the term products."""
 
 
 def _mul(*ps):
-    """The product of the polynomials `ps`; JetTooLargeError before a product of more term products than
-    _JET_PRODUCTS. The term products count on the clock of the searches (work.tick())."""
+    """The product of the polynomials `ps`; a JetTooLargeError is raised before a product of more than _JET_PRODUCTS
+    term products. The term products are counted on the clock of the searches (work.tick())."""
     out = ps[0]
     for q in ps[1:]:
         if len(out) * len(q) > _JET_PRODUCTS:
@@ -136,9 +144,19 @@ class Jets:
         for f in fs:
             if f is not None and f[1] is not None and f[1] not in dens:
                 dens.append(f[1])
+        spent = [0]
+
+        def times(a, b):
+            spent[0] += len(a) * len(b)
+            if spent[0] > _DENOMINATOR_PRODUCTS:
+                raise JetTooLargeError(
+                    f"the common denominator of the model takes more than {_DENOMINATOR_PRODUCTS:,} term products"
+                )
+            return a * b
+
         Q = self.one
         for d in dens:
-            Q = Q * d
+            Q = times(Q, d)
         self.Fh = []
         for f in fs:
             if f is None:
@@ -148,7 +166,7 @@ class Jets:
             t = n
             for g in dens:
                 if d is None or g != d:
-                    t = t * g
+                    t = times(t, g)
             self.Fh.append(t)
         self.Q = None if not dens else Q
         self._Qt = None
@@ -188,7 +206,7 @@ class Jets:
 
     @property
     def Qt(self):
-        """Q~ of the common denominator, formed where a derivative needs it."""
+        """Q~ of the common denominator, computed when a derivative first requires it."""
         if self._Qt is None and self.Q is not None:
             self._Qt = self.tilde(self.Q)
         return self._Qt
@@ -235,9 +253,9 @@ class Jets:
         return [self.quo(N, a, ie, b) for N, a, b in lst[: m + 1]]
 
     def within(self, ms):
-        """Whether each derivative of observable r up to order ms[r] is the derivative of one with at most _JET
-        terms, computed up to the first that has more, and the derivatives of order ms[r] within _JET_PRODUCTS term
-        products of each product."""
+        """Whether each derivative of observable r up to order ms[r] is the derivative of one with at most _JET terms,
+        and the derivatives of order ms[r] require at most _JET_PRODUCTS term products per product. The computation
+        stops at the first derivative that has more terms."""
         try:
             for r, m in enumerate(ms):
                 for k in range(1, m + 1):
@@ -275,10 +293,10 @@ def jets_of(rel):
 
 
 class Base:
-    """The base functions of a projection: the derivatives of observable r up to order ms[r], the input states read
-    and the state `extra`. Their values at many points modulo p come from the Taylor coefficients of the trajectories
-    that start there, in C++ (_lie_terms()); `funcs`, the same functions as Quo over the factors of the Jets, is
-    formed only where an identity over Q needs them."""
+    """The base functions of a projection: the derivatives of observable r up to order ms[r], the input states that
+    occur and the state `extra`. Their values at many points modulo p are computed from the Taylor coefficients of the
+    trajectories that start there, in C++ (_lie_terms()); `funcs`, the same functions as Quo over the factors of the
+    Jets, is computed only for identities over Q."""
 
     def __init__(self, rel, ms, extra=None):
         self.rel, self.ms, self.extra = rel, list(ms), extra
@@ -307,7 +325,9 @@ class Base:
         ok = np.ones(len(pts), dtype=bool)
         m = max(self.ms)
         if m >= 0:
-            exps, coef, off, states = _lie_terms(rel, p)
+            exps, coef, off, states, nm, te = _lie_terms(rel, p)
+            ns = len(states)
+            work.charge(_lie_setup(exps.shape, nm, ns) + len(pts) * _lie_cost(exps.shape, nm, te, ns, m))
             L = _core.io_lie_values(exps, coef, off, states, pts, m, p, _threads())
             ok = L[:, 0] >= 0 if len(L) else ok
             for r, mr in enumerate(self.ms):
@@ -320,8 +340,8 @@ class Base:
 
 
 def _lie_terms(rel, p):
-    """The term layout of io_lie_values() for the relations `rel` modulo p: the right-hand sides F_s of the states
-    kept over their common denominator Q, then M_r, E_r of each observable; built once per prime and number of
+    """The term layout of io_lie_values() for the relations `rel` modulo p: the right-hand sides F_s of the retained
+    states over their common denominator Q, then M_r, E_r of each observable; computed once per prime and number of
     observables."""
     J = jets_of(rel)
     key = (p, len(rel.y))
@@ -335,8 +355,37 @@ def _lie_terms(rel, p):
         P = _Polys(polys, len(rel.names))
         coef = np.array([a % p * pow(b, -1, p) % p for a, b in P.coefs], dtype=np.int64)
         states = np.array([rel.names.index(str(rel.X[j])) for j in kept], dtype=np.int32)
-        cache[key] = (P.exps, coef, P.off, states)
+        # a bound on the monomials in the states with the chains of parents that io_lie_values() forms, and the
+        # terms of the denominators of the observables
+        mons = np.unique(P.exps[:, states], axis=0) if len(P.exps) else np.zeros((0, len(states)))
+        nm = 1 + int(mons.sum())
+        te = sum(int(P.off[len(kept) + 3 + 2 * r]) - int(P.off[len(kept) + 2 + 2 * r]) for r in range(len(rel.y)))
+        cache[key] = (P.exps, coef, P.off, states, nm, te)
     return cache[key]
+
+
+def gf_kernel(A, p, threads):
+    """io_kernel() of A over GF(p). The products of the elimination are charged to the meter of work.budget() before the
+    call with an eighth of a unit each, since they are about eight times faster than those of the Lie derivatives."""
+    r, c = A.shape
+    work.charge(r * c * min(r, c) // 8 + 1)
+    return _core.io_kernel(A, p, threads)
+
+
+# the products modulo p a call of io_lie_values() costs besides the terms
+_CALL = 10**5
+
+
+def _lie_setup(shape, nm, ns):
+    """The number of steps for the layout of io_lie_values() in one call."""
+    terms, nv = shape
+    return _CALL + terms * (nv + ns * max(1, nm.bit_length()))
+
+
+def _lie_cost(shape, nm, te, ns, m):
+    """The number of products modulo p of io_lie_values() at one point up to order m."""
+    terms, nv = shape
+    return terms * (nv + m + 1) + (nm + te + ns) * (m + 1) * (m + 2) // 2
 
 
 def _monomials(nb, degree, top=None, cap_top=None):
@@ -357,8 +406,8 @@ def _exps(nb, d):
 
 
 def _count(nb, degree, cap_top, cap2=None):
-    """The number of exponent vectors of _monomials(nb, degree, top, cap_top), with `cap2` also those with the
-    exponent of a second variable at most cap2."""
+    """The number of exponent vectors of _monomials(nb, degree, top, cap_top); with `cap2`, of those in which the
+    exponent of a second variable is also at most cap2."""
     if cap2 is None:
         return sum(math.comb(nb - 1 + degree - e, nb - 1) for e in range(min(degree, cap_top) + 1))
     return sum(
@@ -396,7 +445,8 @@ class Projection:
 
     @classmethod
     def output(cls, rel, h, i, pos, rng):
-        """None where a derivative of the base is that of one with more than _JET terms."""
+        """The projection of observable i; None if a derivative of the base is the derivative of one with more than _JET
+        terms."""
         ms = [k - 1 for k in h]
         ms[i] = h[i]
         if not jets_of(rel).within(ms):
@@ -405,8 +455,9 @@ class Projection:
 
     @classmethod
     def state(cls, rel, h, k, pos, rng, lift=None):
-        """With lift = (i, d), the base holds the derivative of observable i of order h[i], whose projection has
-        degree d in it, at degree below d: a normal form modulo the projection. None as in output()."""
+        """The projection of the start of state k. With lift = (i, d), the base contains the derivative of observable i
+        of order h[i], whose projection has degree d in it, at degree below d: a normal form modulo the projection. None
+        as in output()."""
         ms = [x - 1 for x in h]
         if lift is not None:
             ms[lift[0]] = h[lift[0]]
@@ -418,7 +469,7 @@ class Projection:
         return pr
 
     def points(self, theta, p, m):
-        """Base values at m random points of the states with the parameters at theta."""
+        """The values of the base functions at m random points of the states with the parameters at theta."""
         nv = self.base.nv
         out = []
         if not hasattr(self, "_gen"):
@@ -433,9 +484,9 @@ class Projection:
 
     def search(self, theta, p, stop, cap=CAP, top_degree=None):
         """The exponent vectors of the support of the relation at the parameter point theta, of degree at most
-        `top_degree` in the top function; None where no relation has at most `cap` candidate monomials or the
-        kernel is not one vector. The boxes up to a quarter of the cap first, then the monomials inside the
-        bounds on the Newton polytope (newton_bounds()), then the larger boxes."""
+        `top_degree` in the top function; None if no relation has at most `cap` candidate monomials or the kernel is not
+        one-dimensional. The boxes up to a quarter of the cap are searched first, then the monomials inside the bounds
+        on the Newton polytope (newton_bounds()), then the larger boxes."""
         pool = [np.zeros((0, self.nb), dtype=np.int64)]
 
         def kernel(box):
@@ -446,7 +497,7 @@ class Projection:
                 pool[0] = np.vstack([pool[0], self.points(theta, p, len(mons) + 8 - len(pool[0]))])
             A = _mono_matrix(pool[0][: len(mons) + 8], mons, p)
             work.tick(A.shape)
-            return mons, _core.io_kernel(A, p, _threads())
+            return mons, gf_kernel(A, p, _threads())
 
         def found(mons, v):
             S = [mons[j] for j in range(len(mons)) if v[j]]
@@ -538,13 +589,13 @@ class Projection:
         return mons
 
     def vector(self, theta, p, mons=None):
-        """The kernel vector on the monomials `mons` at the parameter point theta, last entry one; None where the
-        kernel is not one vector with that entry nonzero."""
+        """The kernel vector on the monomials `mons` at the parameter point theta, last entry one; None if the kernel is
+        not one-dimensional with that entry nonzero."""
         mons = mons or self.mons
         B = self.points(theta, p, len(mons) + 6)
         A = _mono_matrix(B, mons, p)
         work.tick(A.shape)
-        ker = _core.io_kernel(A, p, _threads())
+        ker = gf_kernel(A, p, _threads())
         if ker["free"] != [len(mons) - 1]:
             return None
         return np.asarray(ker["basis"][0], dtype=np.int64)
@@ -555,8 +606,8 @@ def _unit(n, v):
 
 
 def _gf_terms(P, sub, p):
-    """{((variable, exponent), ...): coefficient} of the polynomial P modulo p, the variables of `sub` at their
-    values."""
+    """{((variable, exponent), ...): coefficient} of the polynomial P modulo p, with the variables of `sub` replaced by
+    their values."""
     out = {}
     for m, c in P.terms():
         v = int(c.numerator) % p * pow(int(c.denominator) % p, -1, p) % p
@@ -574,9 +625,10 @@ def _gf_terms(P, sub, p):
 
 
 def _msolve_count(names, polys, p):
-    """The number of distinct solutions over the algebraic closure of GF(p) of the polynomials (dicts over the
-    indices of `names`), from the rational parametrization of msolve; None where the solutions are not finitely
-    many, the system is past the caps of msolve (a tenth of msolve_work) or msolve fails."""
+    """The number of solutions, with multiplicity, over the algebraic closure of GF(p) of the polynomials (dicts over
+    the indices of `names`), from the rational parametrization of msolve; None if there are infinitely many solutions,
+    the system exceeds the caps of msolve (a tenth of msolve_work) or the quotient exceeds search_quotient standard
+    monomials, or msolve fails."""
     from ..sym.msolve import MsolveMissingError, _msolve_binary
 
     def text(d):
@@ -598,10 +650,21 @@ def _msolve_count(names, polys, p):
         with open(fi, "w") as fh:
             fh.write(",".join(names) + "\n" + str(p) + "\n" + ",\n".join(eqs) + "\n")
         # a count of the search takes a tenth of the cap of msolve, and the matrices of msolve count on the clock
-        # of the search
+        # of the search; within work.budget(), a call ended by the meter of shared_work() ends the search
+        work.charge()
         with work.local_caps(msolve_work=work.cap("msolve_work") / 10):
+            # the leading ideal first: the parametrization after F4 costs a power of the dimension of the quotient,
+            # which the output of F4 does not show
+            r = work.run_msolve([binary, "-f", fi, "-o", fo, "-g", "1", "-t", str(_threads())])
+            work.tick(int(r.entries))
+            if r.shared and work.budgeted():
+                raise work.ExhaustedError(r.capped)
+            if r.returncode != 0 or _small_quotient(fo, names, work.cap("search_quotient")) is False:
+                return None
             r = work.run_msolve([binary, "-f", fi, "-o", fo, "-P", "1", "-t", str(_threads())])
         work.tick(int(r.entries))
+        if r.shared and work.budgeted():
+            raise work.ExhaustedError(r.capped)
         txt = ""
         if os.path.exists(fo):
             with open(fo) as fh:
@@ -616,9 +679,48 @@ def _msolve_count(names, polys, p):
     return int(data[1][2])
 
 
+def _small_quotient(path, names, cap):
+    """Whether the msolve output `path` has at most `cap` standard monomials; None if not zero-dimensional or unread."""
+    at = {n: i for i, n in enumerate(names)}
+    lead = []
+    try:
+        with open(path) as fh:
+            text = fh.read()
+        for mono in text[text.index("[") + 1 : text.rindex("]")].split(","):
+            e = [0] * len(names)
+            for f in mono.strip().split("*"):
+                if f and f != "1":
+                    v, _, k = f.partition("^")
+                    e[at[v.strip()]] = int(k or 1)
+            lead.append(tuple(e))
+    except (OSError, ValueError, KeyError):
+        return None
+    n = len(names)
+    if not all(any(m[v] and sum(m) == m[v] for m in lead) for v in range(n)) and not any(not any(m) for m in lead):
+        return None
+    left = [cap + 1]
+
+    # the standard monomials variable by variable, the leading monomials that may still divide them kept along
+    def walk(v, active):
+        if v == n:
+            left[0] -= 1
+            return left[0] > 0
+        k = 0
+        while True:
+            act = [m for m in active if m[v] <= k]
+            if any(not any(m[v + 1 :]) for m in act):
+                return True
+            if not walk(v + 1, act):
+                return False
+            k += 1
+
+    walk(0, lead)
+    return left[0] > 0
+
+
 class _Slice:
-    """The base functions of a projection at the parameter point theta modulo p as a polynomial system: the states
-    read that give the Jacobian of the base functions rank nb - 1 stay unknown, the others take random values, each
+    """The base functions of a projection at the parameter point theta modulo p as a polynomial system: nb - 1 states in
+    which the Jacobian of the base functions has rank nb - 1 remain unknown, the others are assigned random values, each
     factor of the denominators is an unknown u_k, and w inverts the product of the factors."""
 
     def __init__(self, pr, theta, p, rng, stop):
@@ -667,9 +769,9 @@ class _Slice:
         self.ok = bool(self.fiber)
 
     def count(self, values, direc=None, weights=None, torus=False):
-        """The number of points of the slice where the base functions take the values c_v + b_v t^(w_v), c the
-        values, b the direction and w the weights, with t nonzero for `torus`; the values alone without a
-        direction."""
+        """The number of points of the slice at which the base functions have the values c_v + b_v t^(w_v), c the
+        values, b the direction and w the weights, with t nonzero for `torus`; without a direction, the values c_v
+        alone."""
         p = self.p
         eqs = []
         for v in range(self.nb):
@@ -723,10 +825,10 @@ def _gradients(J, funcs, gens, pt, p):
 
 def newton_bounds(sl, weights, stop):
     """{w: (low, high)}: per weight vector w the least and the largest of <w, m> over the support of the projection,
-    modulo p. A curve c + b t^w with random c and b meets the image of the base functions where the projection P has
-    the roots of P(c + b t^w), of degree high(w), each the image of the points of one fiber; the curve b t^w with t
-    nonzero meets it in high(w) - low(w) points. Counts of points only propose: the support found from them is
-    checked as every other. None where a count fails."""
+    modulo p. A curve c + b t^w with random c and b meets the image of the base functions where the projection P has the
+    roots of P(c + b t^w), of degree high(w), each the image of the points of one fiber; the curve b t^w with t nonzero
+    meets it in high(w) - low(w) points. The counts of points only propose a support, which is verified like any other.
+    None if a count fails."""
     p, rng, nb, k = sl.p, sl.rng, sl.nb, sl.fiber
     out = {}
     for w in weights:
@@ -750,7 +852,8 @@ def newton_bounds(sl, weights, stop):
 
 def _inside(nb, bounds, cap):
     """The exponent vectors m with low(w) <= <w, m> <= high(w) for the bounds {w: (low, high)}, lowest total degree
-    first; None for more than cap of them. Every weight is nonnegative, so a partial sum above high(w) stays above."""
+    first; None if there are none or more than cap of them, or past 8 cap partial vectors. Every weight is nonnegative,
+    so a partial sum above high(w) remains above it."""
     W = np.array(list(bounds), dtype=np.int64).reshape(-1, nb)
     lo = np.array([b[0] for b in bounds.values()], dtype=np.int64)
     hi = np.array([b[1] for b in bounds.values()], dtype=np.int64)
@@ -788,21 +891,6 @@ def _poly_trim(a):
     return a
 
 
-def _newton(ts, vs, p):
-    """Coefficients (lowest first) of the polynomial of degree < len(ts) through the points."""
-    n = len(ts)
-    c = list(vs)
-    for j in range(1, n):
-        for i in range(n - 1, j - 1, -1):
-            c[i] = (c[i] - c[i - 1]) * pow(ts[i] - ts[i - j], -1, p) % p
-    out = [0] * n
-    for i in range(n - 1, -1, -1):
-        # out = out * (x - ts[i]) + c[i]
-        out = [(a - ts[i] * b) % p for a, b in zip([0] + out[:-1], out)]
-        out[0] = (out[0] + c[i]) % p
-    return out
-
-
 def _pdivmod(a, b, p):
     a = list(a)
     q = [0] * max(1, len(a) - len(b) + 1)
@@ -816,11 +904,6 @@ def _pdivmod(a, b, p):
     return _poly_trim(q), _poly_trim(a[: len(b) - 1])
 
 
-def _psub(a, b, p):
-    n = max(len(a), len(b))
-    return _poly_trim([((a[i] if i < len(a) else 0) - (b[i] if i < len(b) else 0)) % p for i in range(n)])
-
-
 def _pmul(a, b, p):
     if not a or not b:
         return []
@@ -832,33 +915,11 @@ def _pmul(a, b, p):
     return out
 
 
-def ratrec1(ts, vs, p):
-    """(numerator, denominator) of the rational function of one variable with these values, the denominator monic:
-    the step of the extended Euclidean algorithm before the quotient of largest degree, at least three, so that the
-    degrees leave three of the points over; None otherwise."""
-    m = [1]
-    for t in ts:
-        m = _pmul(m, [(-t) % p, 1], p)
-    r0, r1 = m, _poly_trim(_newton(ts, vs, p))
-    if not r1:
-        return [], [1]
-    s0, s1 = [], [1]
-    best, gap = None, 2
-    while r1:
-        q, r = _pdivmod(r0, r1, p)
-        if len(q) - 1 > gap:
-            best, gap = (r1, s1), len(q) - 1
-        r0, r1 = r1, r
-        s0, s1 = s1, _psub(s0, _pmul(q, s1, p), p)
-    if best is None:
-        return None
-    r1, s1 = best
-    c = pow(s1[-1], -1, p)
-    return [x * c % p for x in r1], [x * c % p for x in s1]
-
-
 def ratrec_columns(ts, V, p):
-    """ratrec1() per column of V, the values at the points ts, in one call of the engine."""
+    """Per column of V, the values at the points ts, (numerator, denominator) of the rational function of one variable
+    with these values, the denominator monic: the step of the extended Euclidean algorithm before the quotient of
+    largest degree, at least three, so that the values exceed the number required by the degrees by three; None
+    otherwise."""
     V = np.ascontiguousarray(np.asarray(V, dtype=np.int64).reshape(len(ts), -1))
     return _core.io_ratrec(np.asarray(ts, dtype=np.int64), V, p, _threads())
 
@@ -875,8 +936,8 @@ def _plcm(a, b, p):
 
 
 def _line(vec, base, direction, p, npts, start=1):
-    """Per entry (numerator, denominator) of the restriction to the line base + t direction, t from `start`; None
-    where not found."""
+    """Per entry (numerator, denominator) of the restriction to the line base + t direction, t from `start`; None if one
+    of them is not determined."""
     ts, vals = [], []
     t = start - 1
     while len(ts) < npts:
@@ -908,6 +969,27 @@ def _degrees(fracs, p):
         q = _pdivmod(L, d, p)[0]
         out.append(len(_pmul(n, q, p)) - 1 if n else -1)
     return out
+
+
+def box_size(per, total):
+    """The number of exponent vectors of total degree at most `total` and degree at most per[v] in variable v."""
+    counts = [1] + [0] * total
+    for b in per:
+        # the counts per total degree times 1 + x + ... + x^b
+        sums = list(itertools.accumulate(counts))
+        counts = [s - (sums[t - b - 1] if t > b else 0) for t, s in enumerate(sums)]
+    return sum(counts)
+
+
+def box_monomials(per, total):
+    """The vectors of _monomials(len(per), total) with degree at most per[v] in variable v, in the same order."""
+
+    def exps(v, t):
+        if v == len(per):
+            return [()] if t == 0 else []
+        return [(a,) + r for a in range(min(t, per[v]), -1, -1) for r in exps(v + 1, t - a)]
+
+    return [m for t in range(total + 1) for m in exps(0, t)]
 
 
 def _box(nv, total, per):
@@ -946,8 +1028,8 @@ def _vander(pts, mons, p):
 
 def _ratrec(rows, primes):
     """Per column the rational number with these residues modulo the primes (one row each), by the Chinese remainder
-    theorem and rational reconstruction with numerator and denominator below the square root of half the product;
-    None where one has none."""
+    theorem and rational reconstruction with numerator and denominator below the square root of half the product; None
+    if a column has no such number."""
     M = math.prod(primes)
     lift = [(M // q) * pow(M // q, -1, q) for q in primes]
     bound = math.isqrt(M // 2)
@@ -971,20 +1053,21 @@ def _primes():
     return head + [q for q in prime_run(32) if q not in head]
 
 
-class _StoppedError(Exception):
-    """The search reached the cap on the entries of the matrices reduced."""
+class _StoppedError(LimitError):
+    """The search reached the cap on the number of entries of the reduced matrices."""
 
 
 class Coefficients:
     """The coefficients of a projection as rational functions of the parameters, N_e / D with one denominator,
-    interpolated modulo several primes and rebuilt over Q; candidates only."""
+    interpolated modulo several primes and reconstructed over Q; candidates only."""
 
     def __init__(self, proj, nparams, rng, stop):
         self.proj, self.n, self.rng, self.stop = proj, nparams, rng, stop
         self.why = None
 
     def _vec(self, order):
-        """The kernel vector on the monomials in `order` (the normalizing one last) at a parameter point."""
+        """The function that maps a parameter point to the kernel vector on the monomials in `order` (the normalizing
+        one last)."""
         mons = [self.proj.mons[j] for j in order]
 
         def f(theta, p):
@@ -1063,10 +1146,11 @@ class Coefficients:
                 v = vec(theta, q)
                 return None if v is None else np.array([sum(int(a) * b for a, b in zip(v, r)) % q], dtype=np.int64)
 
-            boxD = _box(self.n, dden, per_den)
-            if len(boxD) > _UNKNOWNS // 4:
-                self.why = f"{len(boxD)} unknowns of the denominator"
+            size = box_size(per_den, dden)
+            if size > _UNKNOWNS // 4:
+                self.why = f"{size} unknowns of the denominator"
                 return None
+            boxD = _box(self.n, dden, per_den)
             beta = [rng.randrange(1, 1 << 20) for _ in range(self.n)]
             width = max(dnum) + dden + 6
             again = (comb, beta, width)
@@ -1077,7 +1161,13 @@ class Coefficients:
                     return None
                 Dco[q] = got
         # the numerators over the denominator: in one box at once where it is small, else sparse per entry
-        boxes = [_box(self.n, max(dnum[k], 0), [max(x, 0) for x in per_num[k]]) for k in range(len(fr))]
+        shapes = [(max(dnum[k], 0), tuple(max(x, 0) for x in per_num[k])) for k in range(len(fr))]
+        size = sum(box_size(per, total) for total, per in shapes)
+        if size > _BOXES:
+            self.why = f"{size:,} exponent vectors in the boxes of the numerators"
+            return None
+        by = {(total, per): _box(self.n, total, per) for total, per in set(shapes)}
+        boxes = [by[s] for s in shapes]
         allm = sorted(set().union(*[set(b) for b in boxes]), key=lambda m: (sum(m), m))
 
         def numerators(q):
@@ -1126,8 +1216,8 @@ class Coefficients:
 
     @staticmethod
     def _lift_dicts(per_prime, used):
-        """Per entry the coefficients over Q from their residues per prime, None where the supports differ or a
-        coefficient has no bounded rational."""
+        """Per entry the coefficients over Q from their residues per prime, None if the supports differ or a coefficient
+        has no bounded rational reconstruction."""
         out = []
         for k in range(len(per_prime[0])):
             keys = sorted(per_prime[0][k])
@@ -1143,8 +1233,8 @@ class Coefficients:
         return out
 
     def _sparse(self, vec, dco, boxD, boxes, q):
-        """Per entry {monomial: coefficient modulo q} of the numerators by Ben-Or and Tiwari: values at the points
-        c_v b_v^j, b_v the first primes and c a random shift, one point for all entries."""
+        """Per entry {monomial: coefficient modulo q} of the numerators by the algorithm of Ben-Or and Tiwari: values at
+        the points c_v b_v^j, b_v the first primes and c a random shift, the same points for all entries."""
         bases = sieve(self.n)
         width = len(boxes)
         cap_len = 2 * TERMS + 2
@@ -1192,8 +1282,8 @@ class Coefficients:
         return None
 
     def _samples(self, vec, q, m):
-        """m random parameter points modulo q where `vec` has a value, and the values; (None, None) after many
-        misses."""
+        """m random parameter points modulo q at which `vec` is defined, and the values; (None, None) after too many
+        points without a value."""
         pts, vals = [], []
         tries = 0
         while len(pts) < m:
@@ -1228,14 +1318,15 @@ class Coefficients:
             vals.append(sum(L) % q * pow(L[0], -1, q) % q)
         A = np.hstack([_vander(pts, boxD, q), (-np.array(vals, dtype=np.int64)[:, None]) % q])
         work.tick(A.shape)
-        ker = _core.io_kernel(A, q, _threads())
+        ker = gf_kernel(A, q, _threads())
         if ker["free"] != [len(boxD)]:
             self.why = "the denominator is not determined by the box of degrees"
             return None
         return np.asarray(ker["basis"][0][: len(boxD)], dtype=np.int64) % q
 
     def _numerators(self, vec, dco, boxD, allm, width, q):
-        """The coefficients of every numerator on allm modulo q, one solve with the values times D."""
+        """The coefficients of every numerator on allm modulo q, from one linear system with the values multiplied by
+        D."""
         U = len(allm)
         pts, vals = self._samples(vec, q, U + 8)
         if pts is None:
@@ -1245,7 +1336,7 @@ class Coefficients:
         V = _vander(pts, allm, q)
         A = np.hstack([V, (-rhs) % q])
         work.tick(A.shape)
-        ker = _core.io_kernel(A, q, _threads())
+        ker = gf_kernel(A, q, _threads())
         piv = ker["pivots"]
         if piv[:U] != list(range(U)):
             self.why = "the numerators are not determined by their box"
@@ -1276,15 +1367,15 @@ class Coefficients:
         D = poly(self.den)
         out = [None] * len(self.order)
         for k, j in enumerate(self.order[:-1]):
-            out[j] = spy.cancel(poly(self.nums[k]) / D)
+            out[j] = cancel(poly(self.nums[k]) / D)
         out[self.order[-1]] = spy.Integer(1)
         return out
 
 
 def profiles(rel, unknown, p, rng, limit=6):
-    """Parametric profiles: per observable the number h_r of derivatives in a transcendence basis of the
-    derivatives of all of them over the states `unknown`, by the rank of their Jacobian at a random point modulo p;
-    greedy in rounds and depth first, from each observable."""
+    """Parametric profiles: per observable the number h_r of derivatives in a transcendence basis of the derivatives of
+    all of them over the states `unknown`, determined by the rank of their Jacobian at a random point modulo p; greedy
+    search in rounds and depth first, from each observable."""
     ny = len(rel.y)
     J = jets_of(rel)
     gens = [J.X[j] for j in unknown]
@@ -1338,7 +1429,7 @@ def _rank(rows, p):
     """The rank of the rows modulo p."""
     A = np.array(rows, dtype=np.int64)
     work.tick(A.shape)
-    ker = _core.io_kernel(A.T.copy(), p, 1)
+    ker = gf_kernel(A.T.copy(), p, 1)
     return A.shape[0] - len(ker["free"])
 
 
@@ -1382,7 +1473,7 @@ class _Series:
         self.mons.append(m)
 
     def order(self, X, k):
-        """The coefficients of order k of the monomials, X[v] the series of variable v known up to order k."""
+        """Compute the coefficients of order k of the monomials, X[v] the series of variable v known up to order k."""
         p = self.p
         for j, m in enumerate(self.mons[1:], 1):
             v = next(i for i, e in enumerate(m) if e)
@@ -1394,8 +1485,8 @@ class _Series:
 
 
 def trajectory(rel, values, p, K):
-    """Taylor coefficients up to order K, modulo p, of the observables and of the known states along the trajectory of
-    the first condition with the coordinates at `values` ({symbol: residue}); None at a pole."""
+    """(obs, {state: series}): Taylor coefficients up to order K, modulo p, of the observables and of the states
+    along the trajectory of the first condition with the coordinates at `values` ({symbol: residue}); None at a pole."""
     J = jets_of(rel)
     seg = rel.part["segs"][0]
     names = rel.names
@@ -1462,7 +1553,7 @@ def trajectory(rel, values, p, K):
 
 
 class _Terms:
-    """A polynomial of the series as {exponents: Fraction}, read as terms."""
+    """A polynomial of the series given as {exponents: Fraction}, with the interface terms()."""
 
     def __init__(self, d):
         self.d = d
@@ -1545,37 +1636,49 @@ def series_rank(rel, proj, mons, syms, rng, p):
         return None
     ser = _core.io_series_monomials(S, np.array(mons, dtype=np.int32), p, _threads())
     work.tick(ser.shape)
-    ker = _core.io_kernel(np.ascontiguousarray(ser.T), p, _threads())
+    ker = gf_kernel(np.ascontiguousarray(ser.T), p, _threads())
     return len(mons) - len(ker["free"])
 
 
 def combine(J, coeffs, quos):
-    """(numerator, exponents T): sum_j coeffs_j quos_j over the common denominator prod_k F_k^T_k, each term times
-    the powers of the factors it lacks; without gcds."""
+    """(numerator, exponents T): sum_j coeffs_j quos_j over the common denominator prod_k F_k^T_k, each term multiplied
+    by the powers of the missing factors; without gcds. A JetTooLargeError is raised before the products pass
+    _IDENTITY_PRODUCTS term products."""
     T = {}
     for q in quos:
         for k, x in q.exps:
             T[k] = max(T.get(k, 0), x)
     pw = {}
+    spent = [0]
+
+    def times(a, b):
+        spent[0] += len(a) * len(b)
+        if spent[0] > _IDENTITY_PRODUCTS:
+            raise JetTooLargeError(f"an identity takes more than {_IDENTITY_PRODUCTS:,} term products")
+        return a * b
+
+    def power(k, e):
+        if (k, e) not in pw:
+            pw[(k, e)] = J.fac[k] if e == 1 else times(power(k, e - 1), J.fac[k])
+        return pw[(k, e)]
+
     total = J.zero
     for c, q in zip(coeffs, quos):
         if c.is_zero():
             continue
-        term = c * q.numer
+        term = times(c, q.numer)
         have = dict(q.exps)
         for k, x in T.items():
             e = x - have.get(k, 0)
             if e:
-                if (k, e) not in pw:
-                    pw[(k, e)] = J.fac[k] ** e
-                term = term * pw[(k, e)]
+                term = times(term, power(k, e))
         total = total + term
     return total, T
 
 
 def products(J, base, mons, stop=None):
-    """The monomials of the base functions as Quo; JetTooLargeError as _mul(), or where the clock of the searches
-    passes `stop`."""
+    """The monomials of the base functions as Quo; a JetTooLargeError is raised as in _mul(), or if the clock of the
+    searches exceeds `stop`."""
     pw = {}
     out = []
     for m in mons:
@@ -1594,10 +1697,11 @@ def products(J, base, mons, stop=None):
     return out
 
 
-def identity(rel, proj, coef, params_pos):
+def identity(rel, proj, coef, params_pos, stop=None):
     """Whether sum_j a_j m_j(base) is zero, the coefficients a_j = N_j / D and the base functions N_v / prod_k F_k^e_vk:
     the polynomial sum_j N_j prod_v N_v^m_jv prod_k F_k^(T_k - t_jk) in the ring of the states and coordinates, t_jk
-    the exponent of F_k in the denominator of monomial j and T_k the largest; without gcds."""
+    the exponent of F_k in the denominator of monomial j and T_k the largest; without gcds. A JetTooLargeError is
+    raised as in products() and combine()."""
     J = jets_of(rel)
     ng = J.R.nvars()
     mons = proj.mons
@@ -1615,7 +1719,7 @@ def identity(rel, proj, coef, params_pos):
     for k, j in enumerate(coef.order[:-1]):
         coeffs[j] = ring_poly(coef.nums[k])
     coeffs[coef.order[-1]] = ring_poly(coef.den)
-    return combine(J, coeffs, products(J, proj.base.funcs, mons))[0].is_zero()
+    return combine(J, coeffs, products(J, proj.base.funcs, mons, stop))[0].is_zero()
 
 
 def coefficient_values(coef, theta, p):

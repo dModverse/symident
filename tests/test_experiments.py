@@ -7,7 +7,7 @@ import sympy as spy
 
 import symident as si
 from symident.sym.msolve import MsolveMissingError, _msolve_binary
-from symident.sym.numfield import NumberField, charpoly, cycle_type, rank_over_q
+from symident.sym.numfield import NumberField, cycle_type, rank_over_q
 
 
 def _has_msolve():
@@ -36,8 +36,6 @@ def test_a_number_field_reduces_modulo_its_polynomial():
     s = K.from_t([0, 1])
     assert K.mul(s, s) == K.rational(2)
     assert K.mul(s, K.inv(s)) == K.one
-    # det(z - A) of the companion matrix of z^2 - 2
-    assert charpoly(K, [[K.zero, K.one], [K.rational(2), K.zero]]) == [K.one, K.zero, K.rational(-2)]
     # s maps to a square root of 2 modulo p at a prime of degree one
     for p in (7, 17, 23):
         for tau in K.primes_of_degree_one(p):
@@ -155,7 +153,7 @@ def test_two_compartments_count_their_swap_on_several_experiments():
     assert ex["first_integrals"]["proven"]
     cert = info["certificate"]
     assert info["count"] == 2 and info["count_final"] and cert["route"]["experiments"] == ex["experiments"]
-    assert cert["complete"] in ("verified", "checked")
+    assert cert["level"] in ("verified", "checked")
     assert any("divides the size of the fiber" in p for p in cert["proven"])
     assert "counted on experiments with shared parameters" in str(r)
 

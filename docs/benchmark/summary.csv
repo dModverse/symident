@@ -1,0 +1,6 @@
+Part,Runs,Proven,Verified,Lower bound,Without result,With directions,Median s,Max s
+"PEtab, as published",36,35,1,0,0,10,3,1525
+"PEtab, before reduction",47,40,6,0,1,35,4,1290
+Cases,53,52,0,1,0,35,2,1134
+Ion channels,22,22,0,0,0,18,15,736
+Spintronics,36,36,0,0,0,16,10,320

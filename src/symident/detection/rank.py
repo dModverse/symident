@@ -5,7 +5,7 @@ import time
 import numpy as np
 
 from .. import session, state
-from ..errors import swallow
+from ..errors import ROUTE_FAILS, swallow
 from ..gfp import PRIMES, Pool, null_residues, random_point
 from .fields import rank_of, rank_score
 
@@ -15,8 +15,8 @@ def _ok(r):
 
 
 def _next_order(rk, nt, nt_end, need, cols):
-    """The Lie order of the next rank profile after `nt`: where the ranks `rk` reach `cols` at the rate of the last
-    orders, plus the plateau and a margin, at most four times `nt`; twice `nt` without a rate."""
+    """The Lie order of the next rank profile after `nt`: the order at which the ranks `rk` reach `cols` at the rate of
+    the last orders, plus the plateau and a margin, at most four times `nt`; twice `nt` without a rate."""
     top = 2 * nt
     if cols:
         back = max(1, min(8, nt // 4))
@@ -48,9 +48,9 @@ def saturate_certify(
     longest_first=False,
     stacked_profile=None,
 ):
-    """Saturated reference rank after raising the Lie and gap orders, or None without a usable point;
-    `longest_first` scans the blocks of the highest known orders first, for blocks without shared state;
-    `stacked_profile` gives the rank per Lie order of the stacked rows from one jet."""
+    """Saturated reference rank after raising the Lie and gap orders, or None without a usable point; `longest_first`
+    scans the blocks of the highest known orders first, for blocks without shared state; `stacked_profile` returns the
+    rank per Lie order of the stacked rows from one jet."""
     if rank_cap is None:
         rank_cap = nz
     block_call = block_call or []
@@ -334,6 +334,14 @@ def saturate_certify(
     # why the gap order stopped: "full" proves it sufficient, "plateau", "cap" and "failed" do not
     gap_stop = hint.get("gap_stop") if hinted else None
 
+    # a gap order known from fewer conditions is a start: the rank does not fall as the order rises
+    m0 = min(int(state.get("gap_start") or 0), max_m)
+    if m0 > 0 and not hinted and not state.get("inner") and rank_of(sat["res"]) < rank_cap:
+        sat_m = saturate_nt(point0, m0, sat.get("block_orders"))
+        if sat_m is not None and rank_score(sat_m["res"]) >= rank_score(sat["res"]):
+            sat_log(f"gap order {m0} from the start: Lie order {sat_m['Nt']}, score {rank_score(sat_m['res'])}")
+            sat, nt_used, mtot_used = sat_m, sat_m["Nt"], m0
+
     if max_m > 0 and not hinted:
         while True:
             if rank_of(sat["res"]) >= rank_cap:
@@ -359,6 +367,7 @@ def saturate_certify(
 
     if sat.get("block_orders"):
         set_caps(sat["block_orders"], point0, mtot_used, None)
+    mtot_rank = mtot_used
     while not hinted and rank_of(sat["res"]) < min(sat["res"]["rank"], rank_cap) and mtot_used < max_m:
         r = kcall(point0, P, nt_used, mtot_used + 1)
         if not _ok(r):
@@ -385,7 +394,7 @@ def saturate_certify(
         for rp in rand_pts:
             try:
                 rj = kcall(rp, P, nt_used, mtot_used)
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "uniform-point rank")
                 rj = None
             if _ok(rj):
@@ -411,7 +420,7 @@ def saturate_certify(
             for rp in rand_pts:
                 try:
                     rj = kcall(rp, P, nt_used, mtot_used)
-                except Exception as exc:
+                except ROUTE_FAILS as exc:
                     swallow(exc, "uniform-point rank")
                     rj = None
                 if _ok(rj):
@@ -429,6 +438,7 @@ def saturate_certify(
         "ref": sat["res"],
         "nt_used": nt_used,
         "mtot_used": mtot_used,
+        "mtot_rank": mtot_rank,
         "gap_stop": gap_stop,
         "point0": point0,
         "pool": pool,
@@ -445,7 +455,7 @@ def saturate_certify(
 
 
 def nullspace_basis(ref, free_cols, P):
-    """One column per free coordinate."""
+    """The nullspace basis of the reduced kernel result, one column per free coordinate."""
     dim = int(ref["dim"])
     if not free_cols:
         return np.zeros((dim, 0), dtype=np.int64)

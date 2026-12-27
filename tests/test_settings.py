@@ -8,6 +8,7 @@ import pytest
 
 import symident as si
 from symident import state
+from symident.errors import RouteError
 
 
 def test_diag_turns_every_diagnostic_switch_on():
@@ -34,23 +35,35 @@ def test_result_records_control_switches_and_primes():
     assert len(st["primes"]) == 8 and st["version"] == si.__version__
 
 
-def test_route_errors_are_recorded_or_raised(monkeypatch):
+def _broken_model(monkeypatch, error):
+    """A model whose field setup raises `error`."""
     from symident.detection.observability import reconstruct
 
     def broken(*a, **k):
-        raise RuntimeError("broken field setup")
+        raise error("broken field setup")
 
     monkeypatch.setattr(reconstruct, "field_setup", broken)
-    model = si.Model(
+    return si.Model(
         {"R": "-kR*R", "S": "kact*R/(1 + kinh*I) - kd*S", "I": "b + ks*S - dI*I"},
         {"z": "s2*S"},
         events=[{"var": "R", "time": 0, "value": "d0", "method": "add"}],
         conditions={"rows": ["a", "b"], "cols": {"d0": [1, 2]}},
     )
+
+
+def test_route_errors_are_recorded_or_raised_under_debug(monkeypatch):
+    model = _broken_model(monkeypatch, RouteError)
+    with si.switches(DEBUG="1"), pytest.raises(RouteError, match="broken field setup"):
+        si.detect(model, reconstruct=True, equilibrate=True)
     with si.switches(DEBUG="0"):
         r = si.detect(model, reconstruct=True, equilibrate=True)
     assert any("broken field setup" in e for e in r.info["errors"])
-    with si.switches(DEBUG="1"), pytest.raises(RuntimeError, match="broken field setup"):
+
+
+@pytest.mark.parametrize("debug", ["0", "1"])
+def test_faults_of_the_code_propagate(monkeypatch, debug):
+    model = _broken_model(monkeypatch, RuntimeError)
+    with si.switches(DEBUG=debug), pytest.raises(RuntimeError, match="broken field setup"):
         si.detect(model, reconstruct=True, equilibrate=True)
 
 

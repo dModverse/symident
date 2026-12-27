@@ -144,7 +144,7 @@ def test_reduction(path):
     gens = [
         {spy.Symbol(k): parse(v) for k, v in d["generator"].items()}
         for d in obj["symmetries"]
-        if d.get("generator") and d["type"] == "general"
+        if d.get("generator") and d["weights"] is None
     ]
     # the curved blocks are reduced after the scalings are pinned
     scal = {

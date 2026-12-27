@@ -1,5 +1,5 @@
-"""The parts of the prolonged model in rational form, with the same fiber: log coordinates, injective observables and
-exponentials in time."""
+"""Rational form of the parts of the prolonged model with the same fiber: log coordinates, injective transformations of
+observables and exponentials in time."""
 
 import sympy as spy
 
@@ -15,7 +15,7 @@ TIME = spy.Symbol("time")
 
 
 class NotRationalError(ValueError):
-    """A term keeps the model from being rational."""
+    """A term of the model has no rational form."""
 
 
 def _str(e):
@@ -23,7 +23,7 @@ def _str(e):
 
 
 def _blocking(e):
-    """The first subexpression of `e` that keeps it from being rational."""
+    """The first non-rational subexpression of `e`."""
     for a in spy.preorder_traversal(e):
         if a.is_Function or (a.is_Pow and not a.exp.is_Integer):
             return a
@@ -79,8 +79,8 @@ def _split_time(e, states):
 
 
 def _injective_forms(e):
-    """Expressions w(e) with w injective where e is real: exp(c*e) for the logarithms of base e, 10 and 2, the base
-    of a power with odd numerator, the argument of exp."""
+    """Expressions w(e) with w injective for real e: exp(c*e) for the logarithms of base e, 10 and 2, the base of a
+    power whose exponent has an odd numerator, the argument of exp."""
     out = []
     for c in (spy.Integer(1), spy.log(10), spy.log(2)):
         out.append(
@@ -104,8 +104,8 @@ def _transcendental(e):
 
 
 def _constant_states(parts, coords):
-    """Substitutes, per segment, the value of a state without dynamics that a transcendental term reads and that
-    starts at a number and is set to numbers by the events: within a segment the state is that number."""
+    """Substitute, per segment, the value of each state without dynamics that occurs in a transcendental term and has a
+    numeric start and numeric event values; such a state is constant within a segment."""
     out = []
     for part in parts:
         segs = part["segments"]
@@ -169,7 +169,7 @@ def _reciprocal_log_params(exprs, cs):
 
 
 def _reciprocal_sub(rp):
-    """Rewriter of exp(c/theta) to X^(c/g), rp: theta -> (X, g)."""
+    """Function that replaces exp(c/theta) by X^(c/g), rp: theta -> (X, g)."""
 
     def repl(at):
         terms = spy.expand(at.args[0]).as_coefficients_dict()
@@ -185,10 +185,118 @@ def _reciprocal_sub(rp):
     return lambda e: e.replace(lambda a: isinstance(a, spy.exp), repl)
 
 
-def rationalize(parts, coords, states):
+def _coordinate_exps(exprs, cs):
+    """{exp(a): name} of the exponentials of rational functions of the coordinates `cs`; None unless the exponents are
+    linearly independent over Q."""
+    atoms = []
+    for e in exprs:
+        for a in spy.preorder_traversal(e):
+            if isinstance(a, spy.exp) and a.free_symbols and a.free_symbols <= cs and _is_rational_expr(a.args[0]):
+                if a not in atoms:
+                    atoms.append(a)
+    if not atoms:
+        return None
+    parts_ = [a.args[0].as_coeff_Add()[1] for a in atoms]
+    if len(set(parts_)) != len(parts_):
+        return None
+    syms = sorted(cs, key=str)
+    import random
+
+    rng = random.Random(len(atoms))
+    rows = []
+    for _ in range(len(atoms) + 2):
+        at = {x: spy.Rational(rng.randint(2, 10**6), rng.randint(2, 10**6)) for x in syms}
+        try:
+            rows.append([spy.nsimplify(p.xreplace(at)) for p in parts_])
+        except (ZeroDivisionError, TypeError):
+            return None
+    if spy.Matrix(rows).rank() < len(atoms):
+        return None
+    taken = {str(x) for e in exprs for x in e.free_symbols}
+    out = {}
+    for j, a in enumerate(atoms, start=1):
+        nm = f"si_w{j}"
+        while nm in taken:
+            nm += "_"
+        out[a] = nm
+    return out
+
+
+def _trig_in_time(parts, states, cs, rewrites):
+    """Replace sin and cos of a*time + b in `parts`, in place, by states S, C with S' = a C, C' = -a S."""
+    found = {}
+    for d, k in _strings(parts):
+        for at in spy.preorder_traversal(d[k]):
+            if isinstance(at, (spy.sin, spy.cos)):
+                arg = spy.expand(at.args[0])
+                if arg.free_symbols != {TIME} or not spy.Poly(arg, TIME).degree() == 1:
+                    continue
+                a, b = spy.Poly(arg, TIME).all_coeffs()
+                if not (a.is_number and b.is_number):
+                    continue
+                s0, c0 = spy.nsimplify(spy.sin(b)), spy.nsimplify(spy.cos(b))
+                if not (s0.is_Rational and c0.is_Rational):
+                    continue
+                found.setdefault(arg, (a, s0, c0))
+    if not found:
+        return
+    for part in parts:
+        for seg in part["segments"]:
+            if seg.get("ic") is not None and spy.sympify(seg["t"]) != 0:
+                return
+    taken = {str(x) for d, k in _strings(parts) for x in d[k].free_symbols} | {str(x) for x in states}
+    pi = spy.Symbol("si_pi")
+    names = {}
+    for j, arg in enumerate(found, start=1):
+        sn, cn = f"si_sin{j}", f"si_cos{j}"
+        while sn in taken or cn in taken:
+            sn, cn = sn + "_", cn + "_"
+        names[arg] = (spy.Symbol(sn), spy.Symbol(cn))
+
+    def sub(e):
+        def one(at):
+            arg = spy.expand(at.args[0])
+            if arg not in names:
+                return at
+            S, C = names[arg]
+            return S if isinstance(at, spy.sin) else C
+
+        return e.replace(lambda at: isinstance(at, (spy.sin, spy.cos)), one)
+
+    for d, k in _strings(parts):
+        d[k] = sub(d[k])
+    for part in parts:
+        for j, seg in enumerate(part["segments"]):
+            for arg, (a, s0, c0) in found.items():
+                S, C = names[arg]
+                rate = a.xreplace({spy.pi: pi})
+                seg["f"][str(S)], seg["f"][str(C)] = rate * C, -rate * S
+                if j == 0 and seg.get("ic") is not None:
+                    free = any(v is None for x, v in seg["ic"].items() if x not in set(seg.get("inputs") or ()))
+                    seg["ic"][str(S)] = None if free else s0
+                    seg["ic"][str(C)] = None if free else c0
+    for arg, (S, C) in names.items():
+        rewrites.append(
+            {
+                "rewrite": "time",
+                "from": f"sin({_str(arg)}), cos({_str(arg)})",
+                "to": f"{S}, {C}",
+                "why": f"{S}' = a {C}, {C}' = -a {S} with a = {_str(found[arg][0])} and the values at time 0 have the "
+                "unique solution sin, cos",
+            }
+        )
+    if any(a.has(spy.pi) for a, _, _ in found.values()):
+        for d, k in _strings(parts):
+            d[k] = d[k].xreplace({spy.pi: pi})
+        cs.add(pi)
+
+
+def rationalize(parts, coords, states, relax_coordinates=False):
     """(parts, rewrites, logs): `parts` (as in discrete.Series) in rational form with the same fiber, the rewrites
-    applied and {coordinate: (base, L)} for a coordinate theta read as b^(theta/L). A ValueError names the term
-    that keeps the model from being rational."""
+    applied and {coordinate: (base, L)} for a coordinate theta that enters as b^(theta/L), or (e, g, "reciprocal") for
+    one that enters as exp(g/theta). A ValueError names the term without a rational form. With `relax_coordinates`, an
+    exponential of the coordinates alone becomes a new coordinate where _coordinate_exps() permits it; the rewrites
+    list it as "relaxed coordinate"."""
     states = {spy.Symbol(x) for x in states} | {
         spy.Symbol(x) for part in parts for seg in part["segments"] for x in seg["f"]
     }
@@ -333,6 +441,35 @@ def rationalize(parts, coords, states):
     from .startpow import normalize
 
     normalize(parts, cs, states)
+    if relax_coordinates:
+        _trig_in_time(parts, states, cs, rewrites)
+        if spy.Symbol("si_pi") in cs:
+            rewrites.append(
+                {
+                    "rewrite": "relaxed coordinate",
+                    "from": "pi",
+                    "to": "si_pi",
+                    "why": "si_pi is a new coordinate in place of pi, which is transcendental over the rational "
+                    "functions of the coordinates, so the points with si_pi at pi avoid every proper algebraic "
+                    "subset outside a null set of the coordinates",
+                }
+            )
+        exps = _coordinate_exps([d[k] for d, k in _strings(parts)], cs)
+        if exps:
+            for d, k in _strings(parts):
+                d[k] = d[k].xreplace({a: spy.Symbol(w) for a, w in exps.items()})
+            for a, w in exps.items():
+                rewrites.append(
+                    {
+                        "rewrite": "relaxed coordinate",
+                        "from": _str(a),
+                        "to": w,
+                        "why": f"{w} is a new coordinate in place of {_str(a)}; the exponentials of arguments "
+                        "linearly independent over Q modulo constants are algebraically independent over the "
+                        "rational functions of the coordinates (Ax 1971), so the points with the new coordinates "
+                        "at their values avoid every proper algebraic subset outside a null set of the coordinates",
+                    }
+                )
     for d, k in _strings(parts):
         bad = _blocking(d[k])
         if bad is not None:
@@ -346,19 +483,19 @@ def rationalize(parts, coords, states):
 
 
 def to_given(e, logs):
-    """An expression in the coordinates of the fiber, X = b^(theta/L) for the log coordinates, in theta."""
+    """An expression in the coordinates of the fiber, X = b^(theta/L) for the log coordinates, rewritten in theta."""
     sub = {spy.Symbol(t): _fiber_coordinate(t, spec) for t, spec in logs.items()}
     return spy.powsimp(spy.sympify(e).xreplace(sub))
 
 
 def _fiber_coordinate(t, spec):
-    """X in the given coordinate t: b^(t/L), or exp(g/t) for a reciprocal one."""
+    """X as a function of the given coordinate t: b^(t/L), or exp(g/t) for a reciprocal one."""
     t = spy.Symbol(t)
     return spy.exp(spec[1] / t) if len(spec) > 2 else spec[0] ** (t / spec[1])
 
 
 def map_to_given(sig, logs):
-    """{coordinate: image} of a map sigma of the fiber in the given coordinates: theta' = L log_b(sigma(X))."""
+    """{coordinate: image} of a map sigma of the fiber, in the given coordinates: theta' = L log_b(sigma(X))."""
     out = {}
     for s, e in sig.items():
         img = to_given(e, logs)
@@ -397,7 +534,8 @@ def relation_to_given(r, logs):
 
 
 def report_given(out, logs):
-    """The result `out` of discrete.analyze, computed in X = b^(theta/L), in place in the given coordinates theta."""
+    """Rewrite the result `out` of discrete.analyze, computed in X = b^(theta/L), in place in the given coordinates
+    theta."""
     for s in out["symmetries"]:
         sig = {spy.Symbol(k): model_sympify(v) for k, v in s["map"].items()}
         s["map"] = {str(k): _str(v) for k, v in map_to_given(sig, logs).items()}

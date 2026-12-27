@@ -115,7 +115,7 @@ def test_homotopy_directions_without_an_exact_proof_are_verified_on_the_resting_
         r = symmetry_detection(**SAT, equilibrate=True, reconstruct=True)
     on = [d for d in r["symmetries"] if d["type"] == "general"]
     assert [d["level"] for d in on] == ["verified"] * 2
-    b = r["info"]["bound"]
+    b = r["info"]["closed_form_bound"]
     # the identity on both conditions' resting varieties: a balance of degree 3 each
     assert b["degree"] > 9 and 0 < b["probability"] < 1e-4
     # the resting point of the order certificate is the first with a root of several draws
@@ -156,7 +156,8 @@ def test_homotopy_closes_a_saturating_state_seen_through_a_linear_one():
     assert [d["level"] for d in on] == ["exact"] * 2
 
 
-def test_homotopy_closes_a_direction_in_the_recast_coordinates_of_a_symbolic_exponent():
+def test_a_direction_in_the_recast_coordinates_of_a_symbolic_exponent_closes_without_homotopy():
+    # the kernel evaluates at the base point with the recast powers, so the fit closes the direction
     m = dict(
         f={"R": "k_pr/(1 + k_fb*FB^nh) - k_dg*R", "FB": "k_pf*R - k_df*FB"},
         g={"R_obs": "s1*R", "FB_obs": "s2*FB"},
@@ -164,12 +165,10 @@ def test_homotopy_closes_a_direction_in_the_recast_coordinates_of_a_symbolic_exp
         reconstruct=True,
     )
     off = symmetry_detection(**m, control=reconst_control(homotopy=False))
-    assert [s["level"] for s in off["symmetries"]].count("open") == 1
-    on = symmetry_detection(**m)
-    (hom,) = [s for s in on["symmetries"] if s["route"] == "homotopy fit"]
-    assert "nh" in hom["support"] and "log(FB)" in "".join(hom["generator"].values())
-    assert {s["level"] for s in on["symmetries"]} == {"exact"}
-    assert on["info"]["rank_status"]["status"] == "proven"
+    (d,) = [s for s in off["symmetries"] if "nh" in s["support"]]
+    assert "log(FB)" in "".join(d["generator"].values())
+    assert {s["level"] for s in off["symmetries"]} == {"exact"}
+    assert off["info"]["rank_status"]["status"] == "proven"
 
 
 def _guarded(recast=(), joint=True, gaps=False, ss=True, transient=False, at_one=False, tau="", **ctrl):
@@ -196,7 +195,6 @@ def _guarded(recast=(), joint=True, gaps=False, ss=True, transient=False, at_one
         {"joint": False},
         {"gaps": True, "at_one": True},
         {"gaps": True, "tau": "tau"},
-        {"homotopy": False},
         {"joint": False, "ss": False, "transient": True},
     ],
 )
@@ -212,17 +210,7 @@ def test_open_directions_list_the_routes_tried():
     assert all(len({route for route, _ in a["attempts"]}) > 1 for a in att)
 
 
-def test_homotopy_degree_is_its_own_setting():
-    from symident.detection.observability.homotopy import Homotopy
-
-    rec = SimpleNamespace(
-        an=SimpleNamespace(
-            sys=SimpleNamespace(hom_prepare=lambda base: None, hom_params=[]),
-            run=SimpleNamespace(slot=lambda nm: None),
-            ctrl=reconst_control(degree_cap=1, homotopy_degree=5),
-        )
-    )
-    assert Homotopy(rec, [0], 1).d_cap == 5
+def test_a_homotopy_degree_below_one_is_refused():
     with pytest.raises(ValueError):
         reconst_control(homotopy_degree=0)
 

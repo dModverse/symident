@@ -1,7 +1,9 @@
-"""Diagonal start: free parameters Z whose zero makes every resting condition coincide with the forward one."""
+"""Diagonal start: free parameters Z such that every resting condition coincides with the forward one at Z = 0."""
 
 import sympy as spy
 
+from ...sym.exact import bounded_cancel
+from ...sym.factor import factor
 from ...sym.parse import _clean, _make_local_parse
 
 
@@ -21,6 +23,12 @@ def _zero(expr):
     return spy.expand(spy.fraction(spy.together(expr))[0]) == 0
 
 
+def _occurring(e):
+    """The symbols of `e` after cancellation, those of `e` itself past the caps of bounded_cancel()."""
+    c = bounded_cancel(spy.together(e))
+    return (e if c is None else c).free_symbols
+
+
 class DiagonalStart:
     """Z and the invariant zero set S(Z) of the conditions `reps`, or `ok = False`."""
 
@@ -29,6 +37,7 @@ class DiagonalStart:
         self.keep = set(keep)
         self.rhs = {ci: _rhs(models[ci]) for ci in dict.fromkeys(self.reps + [fwd])}
         self.cand = set(candidates)
+        self.nd = {}
         base = {str(s) for s in self._symbols(self.fwd)}
         priv = [str(s) for ci in self.reps for s in self._symbols(ci) if str(s) in self.cand and str(s) not in base]
         Z = [z for z in dict.fromkeys(priv) if self._regular(Z=[z])]
@@ -56,8 +65,8 @@ class DiagonalStart:
             Z = Z + [best[1]]
 
     def _pruned(self, Z, S):
-        """Z without the parameters the conditions coincide without, at the same S; at zero such a parameter can
-        remove the only rate of a state in S and make the resting Jacobian singular."""
+        """Z without the parameters that are not required for the conditions to coincide, at the same S; at zero such
+        a parameter can remove the only rate of a state in S and make the resting Jacobian singular."""
         for z in sorted(Z):
             rest = [x for x in Z if x != z]
             if self._closure(rest) == S and not self._differences(rest, S):
@@ -65,12 +74,12 @@ class DiagonalStart:
         return Z
 
     def _denominators(self):
-        """The distinct denominators of every condition, as polynomials."""
+        """The distinct factors of the denominators of every condition, as polynomials."""
         out = {}
         for ci in self.rhs:
-            for e in self.rhs[ci].values():
-                den = spy.fraction(spy.together(e))[1]
-                for f in spy.Mul.make_args(spy.factor(den)):
+            for s, e in self.rhs[ci].items():
+                den = self._fraction((ci, s), e)[1]
+                for f in spy.Mul.make_args(factor(den)):
                     b = f.as_base_exp()[0]
                     if b.free_symbols:
                         out[str(b)] = spy.Poly(b, *sorted(b.free_symbols, key=str))
@@ -91,24 +100,36 @@ class DiagonalStart:
         return False
 
     def _dead(self, Z, S):
-        """Parameters of the forward condition that drop out at Z = 0 and S = 0, not to be solved for."""
+        """Parameters of the forward condition that do not occur at Z = 0 and S = 0, and are therefore not solved
+        for."""
         sub = {spy.Symbol(n): 0 for n in list(Z) + list(S) + list(self.held_of(self.fwd))}
         f0 = self.rhs[self.fwd]
         before = set().union(*(e.free_symbols for e in f0.values()))
-        after = set().union(
-            *(spy.cancel(spy.together(e.xreplace(sub))).free_symbols for k, e in f0.items() if k not in S)
-        )
+        after = set().union(*(_occurring(e.xreplace(sub)) for k, e in f0.items() if k not in S))
         return sorted(str(x) for x in before - after if str(x) in self.cand and str(x) not in Z)
+
+    def _fraction(self, key, e):
+        """Numerator and denominator of `e` from together(), computed once per key."""
+        if key not in self.nd:
+            self.nd[key] = spy.fraction(spy.together(e))
+        return self.nd[key]
+
+    def _vanishes(self, key, e, sub):
+        """Whether `e` at `sub` is zero, from the stored fraction where the denominator remains nonzero there."""
+        N, D = self._fraction(key, e)
+        if D == 1 or spy.expand(D.xreplace(sub)) != 0:
+            return spy.expand(N.xreplace(sub)) == 0
+        return _zero(e.xreplace(sub))
 
     def _symbols(self, ci):
         return set().union(*(e.free_symbols for e in self.rhs[ci].values()))
 
     def _regular(self, Z):
-        """No denominator of a condition vanishes at Z = 0."""
+        """Whether no denominator of a condition vanishes at Z = 0."""
         sub = {spy.Symbol(z): 0 for z in Z}
         for ci in self.rhs:
-            for e in self.rhs[ci].values():
-                den = spy.fraction(spy.together(e))[1]
+            for s, e in self.rhs[ci].items():
+                den = self._fraction((ci, s), e)[1]
                 if den != 1 and spy.expand(den.xreplace(sub)) == 0:
                     return False
         return True
@@ -124,7 +145,7 @@ class DiagonalStart:
             for ci in self.rhs:
                 held = set(self.held_of(ci))
                 sub = {spy.Symbol(n): 0 for n in list(Z) + sorted(S | held)}
-                drop |= {s for s in S - held if not _zero(self.rhs[ci][s].xreplace(sub))}
+                drop |= {s for s in S - held if not self._vanishes((ci, s), self.rhs[ci][s], sub)}
             if not drop:
                 return sorted(S)
             S -= drop
@@ -141,9 +162,8 @@ class DiagonalStart:
             for s, e in self.rhs[ci].items():
                 if s in S or s in zero or s not in f0:
                     continue
-                d = (e - f0[s]).xreplace(sub)
-                if not _zero(d):
-                    out.append(spy.expand(spy.fraction(spy.together(d))[0]))
+                if not self._vanishes(("diff", ci, s), e - f0[s], sub):
+                    out.append(spy.expand(spy.fraction(spy.together((e - f0[s]).xreplace(sub)))[0]))
             for s in set(self.held_of(self.fwd)) - set(self.held_of(ci)) - set(S):
                 out.append(spy.Symbol(s))
         return out

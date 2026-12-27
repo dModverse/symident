@@ -151,3 +151,47 @@ def test_the_line_mode_refuses_an_event_time_that_moves_along_the_line():
     assert not _core.sym_obs_null_chain(**dict(args, Mtot=1, point_ser=ser, ser_order=2))["ok"]
     with pytest.raises(ValueError):
         _core.sym_obs_null_chain(**dict(args, Mtot=1, point_ser=ser[:2], ser_order=2))
+
+
+def _block_system(n_sh, n_st, kc):
+    from symident.detection.observability.joint import JointSystem
+
+    js = object.__new__(JointSystem)
+    js.n_shared, js.nz_local, js.kc = n_sh, n_sh + n_st, kc
+    js.nz_wide = n_sh + kc * n_st
+    js.wide_cols = [np.concatenate([np.arange(n_sh), n_sh + mi * n_st + np.arange(n_st)]) for mi in range(kc)]
+    return js
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_the_wide_kernel_by_blocks_matches_the_dense_stack(seed):
+    from symident.detection.observability.joint import _rref
+    from symident.gfp import PRIMES
+
+    p = PRIMES[0]
+    rng = np.random.default_rng(seed)
+    n_sh, n_st, kc = 5, 4, 3
+    js = _block_system(n_sh, n_st, kc)
+    Ms = []
+    for mi in range(kc):
+        # low-rank rows, with columns zero in some conditions, so that state and shared columns are free
+        r = int(rng.integers(1, 7))
+        M = rng.integers(0, p, (r, 2)) @ rng.integers(0, 50, (2, n_sh + n_st)) if mi == 1 else None
+        M = rng.integers(0, p, (r, n_sh + n_st)) if M is None else M % p
+        M[:, int(rng.integers(0, n_sh + n_st))] = 0
+        Ms.append(M % p)
+    if seed % 2:
+        Ms[2] = None
+    cols = None if seed < 3 else sorted(rng.choice(js.nz_wide, size=js.nz_wide - 4, replace=False).tolist())
+    got = js.block_reduce(Ms, p, cols)
+    cl = list(range(js.nz_wide)) if cols is None else cols
+    W = np.vstack([_wide(js, mi, M) for mi, M in enumerate(Ms) if M is not None])
+    R, piv = _rref(W[:, cl] % p, p)
+    assert np.array_equal(got["R"] % p, R % p)
+    assert list(got["pivots"]) == list(piv)
+
+
+def _wide(js, mi, M):
+    W = np.zeros((M.shape[0], js.nz_wide), dtype=np.int64)
+    W[:, js.wide_cols[mi]] = M
+    return W

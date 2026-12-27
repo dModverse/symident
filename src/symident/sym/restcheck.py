@@ -1,4 +1,4 @@
-"""Whether the resting balances have a solution, and one in the declared domain, at random parameter values."""
+"""Existence of a solution of the resting balances, and of one in the declared domain, at random parameter values."""
 
 import math
 import os
@@ -9,8 +9,8 @@ from fractions import Fraction
 import sympy as spy
 
 from .. import session
-from ..errors import SYMPY_FAILS, InputError, sympy_fail
-from .parse import _make_local_parse
+from ..errors import SYMPY_FAILS, BalanceSizeError, InputError, sympy_fail
+from .parse import CLEAR_TERMS, _make_local_parse, term_count
 
 # the check runs on systems up to this many resting states, each msolve call within the short caps of work.CAPS
 _MAX_STATES = 12
@@ -18,8 +18,8 @@ _POINTS = 3
 
 
 def _run_msolve(names, eqs):
-    """The parsed msolve output over Q for `eqs` in `names`, or None on failure or past the short caps of msolve
-    (work.quick_msolve())."""
+    """The parsed msolve output over Q for `eqs` in `names`, or None on failure or if the short caps of msolve
+    (work.quick_msolve()) are exceeded."""
     from ..detection import work
     from .msolve import MsolveMissingError, _msolve_binary
 
@@ -85,10 +85,13 @@ def _positive_names(positive):
 
 
 def _cleared(e, gens):
-    """The numerator and the denominator of `e` as polynomials in `gens` with coprime integer coefficients."""
+    """The numerator and the denominator of `e` as polynomials in `gens` with coprime integer coefficients; raises a
+    BalanceSizeError past CLEAR_TERMS terms."""
     num, den = spy.fraction(spy.together(e))
     out = []
     for q in (num, den):
+        if term_count(q) > CLEAR_TERMS:
+            raise BalanceSizeError(f"more than {CLEAR_TERMS:,} terms over a common denominator")
         P = spy.Poly(spy.expand(q), *gens, domain="QQ")
         if P.is_zero:
             out.append(P)
@@ -100,9 +103,9 @@ def _cleared(e, gens):
 
 def modular_decision(eqs, unknowns, pos, rng, draws=_POINTS):
     """{"exists", "bound", "draws"} of the resting balances `eqs` in `unknowns` over Q(theta)
-    (docs/method/conditions.rst, "Resting states"): "proven" where a simple point modulo the count prime at an integer
+    (docs/method/conditions.rst, "Resting states"): "proven" if a simple point modulo the count prime at an integer
     point lifts by Hensel's lemma, "no" with the probability `bound` of a resting state for generic parameter values
-    where none exists modulo the prime at every point drawn, else "open"."""
+    if none exists modulo the prime and over Q at any sampled point, else "open"."""
     from ..detection import work
     from ..detection.discrete import _gb_count
     from ..gfp import PRIMES
@@ -114,7 +117,11 @@ def modular_decision(eqs, unknowns, pos, rng, draws=_POINTS):
     gens = th + xs
     nums, dens = [], []
     for e in eqs:
-        n, d = _cleared(e, gens)
+        try:
+            n, d = _cleared(e, gens)
+        except BalanceSizeError as exc:
+            session.note("limits", f"existence of a resting state: {exc}")
+            return {"exists": "open", "bound": None, "draws": []}
         if not n.is_zero:
             nums.append(n)
         if not d.is_ground:
@@ -148,7 +155,7 @@ def modular_decision(eqs, unknowns, pos, rng, draws=_POINTS):
         text = [str(q.as_expr()).replace("**", "^").replace(" ", "") for q in polys + [w]]
         dims = []
         with work.quick_msolve():
-            k = _gb_count(names, p, text, names, exact=True, dims=dims)
+            k = _gb_count(names, p, text, names, dims=dims)
         if k == 0:
             # none modulo p; the empty set over Q at the point decides, without a bad prime
             data = _run_msolve(names + ["si_w"], text)
@@ -178,7 +185,7 @@ def modular_decision(eqs, unknowns, pos, rng, draws=_POINTS):
 
 def rest_check(multi, zero_of, positive, points=_POINTS):
     """{"points", "consistent", "in_domain", "undecided", "checked"} of the resting balances at random
-    parameter values: an InputError where the balances have no solution over the complex numbers at any of them."""
+    parameter values; raises InputError if the balances have no solution over the complex numbers at any of them."""
     systems = _systems(multi, zero_of)
     if not systems:
         return None
@@ -195,7 +202,7 @@ def rest_check(multi, zero_of, positive, points=_POINTS):
         "undecided": 0,
         "checked": True,
         "how": "msolve over Q at random rational parameter values, real roots isolated; a check at "
-        "random points, not a proof. exists: a Groebner basis modulo a random prime at random "
+        "random points, not a proof. exists: a Groebner basis modulo a fixed prime at random "
         "integer points, proven by a simple point, or no with the error bound",
     }
     constant = set()
@@ -214,6 +221,9 @@ def rest_check(multi, zero_of, positive, points=_POINTS):
                 num, den = [], spy.Integer(1)
                 for x, e in zip(unknowns, eqs):
                     n, d = spy.fraction(spy.together(e.xreplace(at)))
+                    # few monomials remain at the numbers, so that more terms before their collection are expanded
+                    if max(term_count(n), term_count(d)) > 4 * CLEAR_TERMS:
+                        return {"checked": False, "why": "a balance is too large over a common denominator"}
                     n = spy.expand(n)
                     if n.is_number and n != 0:
                         # a balance that no resting value of the states solves

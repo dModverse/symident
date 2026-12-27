@@ -1,4 +1,4 @@
-"""Schwartz-Zippel bound on the chance that the kernel check at random points passes a wrong closed form."""
+"""Schwartz-Zippel bound on the probability that the kernel check at random points accepts an incorrect closed form."""
 
 import functools
 import math
@@ -7,41 +7,40 @@ import re
 import sympy as spy
 
 from ..errors import SYMPY_FAILS, sympy_fail
-from ..sym.parse import model_sympify
+from ..sym.parse import EXPAND_TERMS, expand_small, model_sympify, numer_denom, term_count
 
 # total degree past which no dense polynomial is built: SymPy stores a Poly densely in each generator
 _DENSE = 10000
 
 
-def _tree_degree(p, X):
-    """An upper bound on the total degree of the polynomial expression p in the symbols X, read off the expression
-    tree: a sum has at most the largest degree of the terms, a product the sum, a power k times that of the base."""
-    if not p.free_symbols & X:
+def _total_degree(p, X):
+    """The total degree of the polynomial p in the symbols X, or an upper bound. The degree of a product is the sum of
+    the degrees of the factors, that of a sum the largest degree of the terms. If several terms attain it, the sum is
+    expanded, up to EXPAND_TERMS terms and the degree _DENSE; beyond these limits the largest degree is returned as the
+    bound."""
+    X = X if isinstance(X, frozenset) else frozenset(X)
+    gens = p.free_symbols & X
+    if not gens:
         return 0
     if p.is_Symbol:
         return 1
-    if p.is_Add:
-        return max(_tree_degree(a, X) for a in p.args)
     if p.is_Mul:
-        return sum(_tree_degree(a, X) for a in p.args)
+        return sum(_total_degree(a, X) for a in p.args)
     if p.is_Pow and p.exp.is_Integer and p.exp >= 0:
-        return int(p.exp) * _tree_degree(p.base, X)
-    raise spy.PolynomialError(f"{p} is not a polynomial")
-
-
-def _total_degree(p, X):
-    """The total degree of the polynomial p in the symbols X, taken over those of X that p holds; past _DENSE the
-    bound of the expression tree."""
-    gens = [x for x in X if x in p.free_symbols]
-    if not gens:
-        return 0
-    d = _tree_degree(p, set(gens))
-    return int(spy.Poly(p, *gens).total_degree()) if d <= _DENSE else d
+        return int(p.exp) * _total_degree(p.base, X)
+    if not p.is_Add:
+        raise spy.PolynomialError(f"{p} is not a polynomial")
+    degs = [_total_degree(a, X) for a in p.args]
+    d = max(degs)
+    if degs.count(d) == 1 or d > _DENSE or term_count(p) > EXPAND_TERMS:
+        return d
+    P = spy.Poly(p, *sorted(gens, key=str))
+    return 0 if P.is_zero else int(P.total_degree())
 
 
 def _degs(e):
     """Total degrees of the numerator and the denominator of the rational expression e."""
-    num, den = spy.fraction(spy.together(e))
+    num, den = numer_denom(e)
     syms = sorted(e.free_symbols, key=str)
     if not syms:
         return 0, 0
@@ -54,48 +53,52 @@ def _rational(e):
 
 @functools.lru_cache(maxsize=65536)
 def _rational_cached(e):
-    """_rational(e), kept: segments and conditions repeat the same expressions."""
+    """Return _rational(e), cached because segments and conditions repeat the same expressions."""
     return _rational(e)
 
 
 @functools.lru_cache(maxsize=65536)
 def _ops(e):
-    """The operations of e, kept as _rational_cached."""
+    """Return the number of operations of e, cached as in _rational_cached."""
     return spy.count_ops(e)
 
 
 def _cleared(exprs, X):
-    """(numerators, dW): the degrees in the symbols X of the numerators of `exprs` over a common denominator W and
-    the degree of W. W is the least common multiple of the denominators while they are below _DENSE, else their
-    product, of degree at most the sum of the distinct ones."""
-    fr = [spy.fraction(spy.together(e)) for e in exprs]
-    if all(_total_degree(d, X) <= _DENSE for _, d in fr):
-        W = spy.Integer(1)
-        for _, d in fr:
-            W = spy.lcm(W, d)
-        dW = _total_degree(W, X)
-        return [_total_degree(n, X) + dW - _total_degree(d, X) for n, d in fr], dW
-    distinct = {}
+    """(numerators, dW): the degrees in the symbols X of the numerators of `exprs` over a common denominator W and the
+    degree of W. W is the product of the factors of the denominators, each to the highest power that occurs in one of
+    them; it is a multiple of every denominator, computed without a polynomial gcd."""
+    fr = [numer_denom(e) for e in exprs]
+    top, dds = {}, []
     for _, d in fr:
-        if not d.is_number:
-            distinct.setdefault(spy.expand(d), _total_degree(d, X))
-    dW = sum(distinct.values())
-    # W / d is the product of the other distinct denominators
-    return [_total_degree(n, X) + dW - (0 if d.is_number else distinct[spy.expand(d)]) for n, d in fr], dW
+        dd = 0
+        for a in spy.Mul.make_args(d):
+            if a.is_number:
+                continue
+            b, k = a.as_base_exp()
+            if not (k.is_Integer and k > 0):
+                b, k = a, 1
+            k, g = int(k), _total_degree(b, X)
+            dd += k * g
+            if top.get(b, (0, 0))[0] < k:
+                top[b] = (k, g)
+        dds.append(dd)
+    dW = sum(k * g for k, g in top.values())
+    return [_total_degree(n, X) + dW - dd for (n, _), dd in zip(fr, dds)], dW
 
 
 @functools.lru_cache(maxsize=65536)
 def _fraction_degrees(e, X):
-    """(numerator degree, expanded denominator or None for a number, denominator degree) of e in the symbols X
-    that e holds."""
-    num, den = spy.fraction(spy.together(e))
-    k = None if den.is_number else spy.expand(den)
+    """(numerator degree, denominator, denominator degree) of e in the symbols X that occur in e; the denominator is
+    None for a number and expanded up to EXPAND_TERMS terms."""
+    num, den = numer_denom(e)
+    k = None if den.is_number else expand_small(den)
     return _total_degree(num, X), k, (0 if k is None else _total_degree(den, X))
 
 
 def _over_common_denominator(exprs, X):
-    """The numerator and denominator degrees in the symbols X of each expression, the degree of a common
-    denominator B, the product of the distinct denominators, and the degree of each numerator over B."""
+    """The numerator and denominator degrees in the symbols X of each expression, the degree of a common denominator B
+    and the degree of each numerator over B. B is the product of the distinct denominators, or of their factors if a
+    denominator is too large to be expanded."""
     parts, distinct, keys = [], {}, []
     for e in exprs:
         fs = e.free_symbols
@@ -104,6 +107,9 @@ def _over_common_denominator(exprs, X):
             distinct.setdefault(k, dd)
         keys.append(k)
         parts.append((dn, 0 if k is None else distinct[k]))
+    if any(term_count(k) > EXPAND_TERMS for k in distinct):
+        nums, dB = _cleared(exprs, X)
+        return parts, dB, nums
     dB = sum(distinct.values())
     return parts, dB, [dn + dB - dd for dn, dd in parts]
 
@@ -113,10 +119,10 @@ _NAME = re.compile(r"(?<![0-9A-Za-z_.])(?:[A-Za-z_]|\.(?=[A-Za-z_]))[A-Za-z0-9_.
 
 
 def _model_degrees(f_items, g_items, x0_items):
-    """(dA, dB, gd, d0) of the field, observables and initial values, None where not rational.
+    """(dA, dB, gd, d0) of the field, observables and initial values, None if not rational.
 
-    The degrees do not change under a renaming of the symbols, so the lines are taken with the names
-    numbered in the order they occur: copies of a model that differ in names share the result."""
+    The degrees are invariant under a renaming of the symbols. The names are therefore numbered in the order of
+    occurrence, so that copies of a model that differ in names share the result."""
     names = {}
 
     def rename(text):
@@ -145,7 +151,8 @@ def _model_degrees_named(f_items, g_items, x0_items):
 
 
 def field_degrees(F, G, X):
-    """(dA, dB, gd) as in _model_degrees of the field F and the functions G in the symbols X, None if not rational."""
+    """(dA, dB, gd) as in _model_degrees of the field F and the functions G in the symbols X, None if not rational or
+    above _ROW_OPS operations."""
     try:
         F, G = [spy.sympify(e) for e in F], [spy.sympify(e) for e in G]
         if not all(_rational_cached(e) for e in F + G) or sum(_ops(e) for e in F + G) > _ROW_OPS:
@@ -159,7 +166,8 @@ def field_degrees(F, G, X):
 
 
 def no_degree(exprs):
-    """Why `exprs` have no degree bound: the first term that is not rational, or their size; None otherwise."""
+    """The reason why `exprs` have no degree bound: an expression SymPy cannot parse, the first term
+    that is not rational, or the size of the expressions; None otherwise."""
     from ..sym.parse import to_r
 
     try:
@@ -177,7 +185,7 @@ def no_degree(exprs):
 
 
 def total_degrees(model_lines, obs_lines):
-    """field_degrees() of the right-hand sides and observables in all their symbols, None where not rational."""
+    """field_degrees() of the right-hand sides and observables in all their symbols, None if not rational."""
     try:
         f = [model_sympify(str(l).split("=", 1)[1]) for l in model_lines]
         g = [model_sympify(str(l).split("=", 1)[1]) for l in obs_lines]
@@ -195,7 +203,7 @@ def lie_row_degree(md, k):
 
 
 def rows_degree(rows):
-    """The largest degree of a row over the common denominator of the row, None where not rational or too large."""
+    """The largest degree of a row over the common denominator of the row, None if not rational or too large."""
     out = 0
     try:
         for r in rows:
@@ -216,7 +224,7 @@ _ROW_OPS = 20000
 
 
 def identity_degree(f, g, x0, order, vector):
-    """Degree bound of the cleared identity sum_j O_kj v_j up to Lie order `order`, None where not rational."""
+    """Degree bound of the cleared identity sum_j O_kj v_j up to Lie order `order`, None if not rational."""
     try:
         md = _model_degrees(tuple(sorted(f.items())), tuple(sorted(g.items())), tuple(sorted(x0.items())))
         if md is None:
@@ -249,8 +257,8 @@ def _vector_degree(exprs):
 
 
 def balance_degrees(polys):
-    """(prod d_i, sum (d_i - 1)) of the total degrees d_i of the polynomials `polys`, None where one is not a
-    polynomial or too large."""
+    """(prod d_i, sum (d_i - 1)) of the total degrees d_i of the polynomials `polys`, None if one is not a polynomial or
+    is too large."""
     bez, jac = 1, 0
     try:
         for P in polys:
@@ -272,13 +280,14 @@ def balance_degrees(polys):
 
 def rest_identity_degree(identity, jac, bezout, other):
     """Degree of the bad parameter set of an identity of degree `identity` on resting varieties: the cleared identity
-    times the Bezout numbers `bezout` of the resting systems it reads, plus the parameters `other` over which a solve
-    leaves the resting component."""
+    and the Jacobian degree `jac`, times the Bezout numbers `bezout` of the resting systems on which it depends, plus
+    the parameters `other` over which a solve leaves the resting component."""
     return int((identity + jac) * math.prod(bezout) + sum(other))
 
 
 def chain_degree(f, g, x0, events, order, gap_order, vector, times=None):
-    """Degree bound of the cleared identity of the chain rows with events after the start, None where not rational."""
+    """Degree bound of the cleared identity of the chain rows with events after the start, None if not rational or if an
+    event value depends on a state."""
     fs = list(f) if isinstance(f, (list, tuple)) else [f] * (len(events) + 1)
     try:
         mds = [
@@ -340,7 +349,7 @@ def chain_degree(f, g, x0, events, order, gap_order, vector, times=None):
 
 
 def drawn(points):
-    """The most points a kernel check of the running session drew for the `points` that passed."""
+    """The maximum number of points drawn by a kernel check of the current session for the `points` that passed."""
     from .. import state
 
     ses = state.get("session")

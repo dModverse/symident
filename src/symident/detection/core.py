@@ -4,12 +4,16 @@ import re
 import time
 import warnings
 
+import numpy as np
+
 from .. import session, state
-from ..errors import SYMPY_FAILS, InputError, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, InputError, swallow, sympy_fail
 from ..options import reconst_control
+from ..par import process_map
 from ..rexpr import (
     eqn_lines,
     eval_numeric,
+    exact_numbers,
     free_exponent_bases,
     get_symbols,
     is_number,
@@ -19,8 +23,10 @@ from ..rexpr import (
     tokens,
 )
 from ..sym.charts import log_arg_chart, log_arg_event, sign_chart
-from ..sym.parse import model_sympify, to_r
-from ..sym.scaling import scaling_symmetries_multi
+from ..sym.exact import bounded_cancel, linear_in, vanishes
+from ..sym.parse import CLEAR_TERMS, expand_small, model_sympify, to_r
+from ..sym.scaling import scaling_symmetries_multi, verify_scalings
+from ..sym.steady import branch_premises, eliminant_notes
 from ..sym.switching import hybrid_model
 from ..sym.symbolic import observability_sympy_multi
 from ..sym.tape import _OP_SPOW, compile_observability_tape_multi
@@ -39,7 +45,14 @@ from .conditions import (
     scaling_component,
     start_time,
 )
-from .cq import check_conserved, cq_events, equil_zero_branches, pivot_decomposition, substitute_cq
+from .cq import (
+    check_conserved,
+    cq_events,
+    equil_zero_branches,
+    no_nonnegative_rest,
+    pivot_decomposition,
+    substitute_cq,
+)
 from .finalize import finalize, log_arg_back
 from .gauge import gauge_suggest, gauged_detection
 from .inputs import check_arguments
@@ -54,7 +67,7 @@ def _clean(e):
 
 
 def _log_coordinates(trafo, exprs):
-    """The coordinates the trafo passes only through b^theta, or none where that fails."""
+    """The coordinates that enter the trafo only through b^theta, or none on failure."""
     from ..sym.charts import log_coordinates
 
     trafos = [dict(t) for t in trafo if t] if isinstance(trafo, (list, tuple)) else [dict(trafo or {})]
@@ -70,12 +83,20 @@ def _sub_or_none(fn, e):
 
 
 def _at_start(ic, start):
-    """Initial values `ic` with the clock read at the start."""
+    """Initial values `ic` with the clock evaluated at the start."""
     return None if ic is None else {k: at_time(v, start) for k, v in ic.items()}
 
 
+def _free_name(name, taken):
+    """`name`, with underscores appended while it is in `taken`."""
+    while name in taken:
+        name += "_"
+    return name
+
+
 def _clock_texts(fdyn, gset, cond_subs, conditions):
-    """The right-hand sides, observables, per-condition trafo values and grid strings: where the model reads time."""
+    """The right-hand sides, observables, per-condition trafo values and grid strings: the expressions of the model that
+    may depend on time."""
     texts = list(fdyn.values()) + [v for g in gset if g for v in g.values()]
     texts += [v for cs in cond_subs or [] if cs for v in cs.values()]
     if conditions is not None:
@@ -84,8 +105,8 @@ def _clock_texts(fdyn, gset, cond_subs, conditions):
 
 
 def _clock_offset(fdyn, gset, cond_subs, conditions, tt0):
-    """The model read at time + tt0, for a clock that counts from zero at the start tt0."""
-    sub = subst(["time"], [f"time + {num_str(tt0)}" if tt0 > 0 else f"time - {num_str(-tt0)}"])
+    """The model evaluated at time + tt0, for a clock that is zero at the start tt0."""
+    sub = subst(["time"], [exact_numbers(f"time + {num_str(tt0)}" if tt0 > 0 else f"time - {num_str(-tt0)}")])
     fdyn = {k: v if k == "time" else sub(v) for k, v in fdyn.items()}
     gset = [_sub_or_none(sub, g) for g in gset]
     cond_subs = None if cond_subs is None else [{k: sub(v) for k, v in (cs or {}).items()} for cs in cond_subs]
@@ -98,18 +119,22 @@ def _clock_offset(fdyn, gset, cond_subs, conditions, tt0):
 
 
 def _zeroed(before, after):
-    """The right-hand sides `after`, "0" where a substitution of `before` makes one vanish identically."""
-    import sympy as spy
+    """The right-hand sides `after`, with "0" for each one that vanishes identically after the substitution in
+    `before`."""
 
     out = {}
     for k, v in after.items():
         if v != before.get(k) and str(v) != "0":
             try:
-                v = "0" if spy.expand(model_sympify(v)) == 0 else v
+                v = "0" if expand_small(model_sympify(v), CLEAR_TERMS) == 0 else v
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
         out[k] = v
     return out
+
+
+def _undecided(k, what):
+    session.note("limits", f"whether the right-hand side of {k} {what} is undecided within the caps of the zero test")
 
 
 def _rest_idle_states(fdyn, forcings, zero=()):
@@ -125,14 +150,17 @@ def _rest_idle_states(fdyn, forcings, zero=()):
         if k in set(forcings) or k in set(zero):
             continue
         e = parse(str(v).replace("^", "**"))
-        if e != 0 and spy.simplify(e.xreplace(at0)) == 0:
+        zero_there = e != 0 and vanishes(e.xreplace(at0))
+        if zero_there is None:
+            _undecided(k, "vanishes with the inputs at zero")
+        elif zero_there:
             out.append(k)
     return out
 
 
 def _ode_zeros(fdyn, forcings, known=(), nonzero=()):
-    """(forced, open): states a linear right-hand side holds at zero, those whose coefficient vanishes with others;
-    none of `nonzero`."""
+    """(forced, open): the states forced to zero by a linear right-hand side, and those whose coefficient vanishes
+    together with other states; none of `nonzero`."""
     import sympy as spy
 
     from ..sym.parse import _make_local_parse
@@ -142,9 +170,9 @@ def _ode_zeros(fdyn, forcings, known=(), nonzero=()):
     zero = {spy.Symbol(u): 0 for u in list(forcings) + list(known)}
     found = []
 
-    def vanishes(e):
-        v = spy.cancel(spy.together(e))
-        return v == 0 or v.has(spy.nan, spy.zoo)
+    def may_vanish(e):
+        # undecided counts as vanishing: the state is then a named branch and not forced to zero
+        return e.has(spy.nan, spy.zoo) or vanishes(e) is not False or vanishes(spy.fraction(spy.together(e))[1]) is True
 
     while True:
         cand = {}
@@ -152,18 +180,16 @@ def _ode_zeros(fdyn, forcings, known=(), nonzero=()):
             if k in found or k in forcings or k in known or k in nonzero:
                 continue
             x = spy.Symbol(k)
-            e0 = spy.expand(e.xreplace(zero))
+            e0 = expand_small(e.xreplace(zero), CLEAR_TERMS)
             if e0.xreplace({x: 0}) != 0:
                 continue
-            num = spy.fraction(spy.together(e0))[0]
-            try:
-                linear = spy.Poly(num, x).degree() == 1
-            except spy.PolynomialError:
-                linear = False
+            linear = linear_in(spy.fraction(spy.together(e0))[0], x)
+            if linear is None:
+                _undecided(k, f"is linear in {k}")
             a = spy.diff(e0, x).xreplace({x: 0}) if linear else spy.Integer(0)
             if a != 0:
                 cand[k] = a
-        new = [k for k, a in cand.items() if not vanishes(a.xreplace({spy.Symbol(o): 0 for o in cand if o != k}))]
+        new = [k for k, a in cand.items() if not may_vanish(a.xreplace({spy.Symbol(o): 0 for o in cand if o != k}))]
         if not new:
             return found, list(cand)
         found += new
@@ -171,9 +197,9 @@ def _ode_zeros(fdyn, forcings, known=(), nonzero=()):
 
 
 def _zero_face(fdyn, forcings, known=(), nonzero=()):
-    """The largest set of states whose right-hand sides all vanish with the set, the inputs and `known` at zero,
-    with a Jacobian on the set invertible at generic values: an invariant face that rests at zero. States a left
-    kernel vector of that Jacobian reads, such as those of a conserved total, are left out. None of `nonzero`."""
+    """The largest set of states whose right-hand sides all vanish with the set, the inputs and `known` at zero, with a
+    Jacobian on the set invertible at generic values: an invariant face that rests at zero. States in the support of a
+    left kernel vector of that Jacobian, such as those of a conserved total, are excluded. None of `nonzero`."""
     import random
 
     import sympy as spy
@@ -187,7 +213,7 @@ def _zero_face(fdyn, forcings, known=(), nonzero=()):
     rng = random.Random(1)
     while face:
         at = {**base, **{spy.Symbol(k): 0 for k in face}}
-        keep = [k for k in face if spy.cancel(spy.together(rhs[k].xreplace(at))) == 0]
+        keep = [k for k in face if vanishes(rhs[k].xreplace(at)) is True]
         if keep != face:
             face = keep
             continue
@@ -201,15 +227,34 @@ def _zero_face(fdyn, forcings, known=(), nonzero=()):
     return []
 
 
+# results of _rest_zeros() with the branch notes, by model; a detection asks for them once per pass and pivot set
+_REST_ZEROS: dict = {}
+
+
 def _rest_zeros(fdyn, reactions, forcings, nonzero=()):
-    """The states at zero at rest: those the network and the right-hand sides force, then one per branch, noted;
-    none of `nonzero` (``free_initial``), whose resting value is free."""
-    zero = []
+    """The states at zero at rest: those forced by the network and the right-hand sides, then one per branch, recorded
+    as a note; none of `nonzero` (``free_initial``), whose resting value is free."""
+    net = None
+    if reactions is not None:
+        S = np.nan_to_num(np.asarray(reactions["smatrix"], dtype=float))
+        net = (S.tobytes(), S.shape, tuple(map(str, reactions["species"])), tuple(map(str, reactions["rates"])))
+    key = (tuple((str(k), str(v)) for k, v in fdyn.items()), net, tuple(forcings), tuple(nonzero))
+    if key not in _REST_ZEROS:
+        if len(_REST_ZEROS) >= 16:
+            _REST_ZEROS.clear()
+        _REST_ZEROS[key] = _rest_zeros_noted(fdyn, reactions, forcings, nonzero)
+    zero, notes = _REST_ZEROS[key]
+    for n in notes:
+        session.note("branches", n)
+    return list(zero)
+
+
+def _rest_zeros_noted(fdyn, reactions, forcings, nonzero):
+    """(zero, notes) of _rest_zeros()."""
+    zero, notes = [], []
     nonzero = [x for x in nonzero if x in fdyn]
     if reactions is not None:
         zero, notes = equil_zero_branches(reactions["smatrix"], reactions["species"], reactions["rates"], forcings)
-        for n in notes:
-            session.note("branches", n)
         zero = [z for z in zero if z not in set(nonzero)]
     while True:
         forced, open_ = _ode_zeros(fdyn, forcings, zero, nonzero)
@@ -217,23 +262,22 @@ def _rest_zeros(fdyn, reactions, forcings, nonzero=()):
         if not open_:
             face = _zero_face(fdyn, forcings, zero, nonzero)
             if face:
-                session.note(
-                    "branches",
+                notes.append(
                     f"the resting states {', '.join(face)}: their right-hand sides vanish where all of them are "
-                    "zero; the result holds for them at zero, `free_initial` takes another branch",
+                    "zero; the result holds for them at zero, `free_initial` takes another branch"
                 )
-            return list(dict.fromkeys(zero + face))
-        session.note(
-            "branches",
+            return list(dict.fromkeys(zero + face)), notes
+        notes.append(
             f"the resting states {', '.join(open_)}: the right-hand side of {open_[0]} "
             f"vanishes at {open_[0]} = 0 and where another of them is zero; the result holds "
-            f"for {open_[0]} = 0",
+            f"for {open_[0]} = 0"
         )
         zero.append(open_[0])
 
 
 def _note_signed_totals(totals, cq, positive):
-    """A limit for each total of `reduce_cq` with coefficients of both signs, a coordinate taken positive."""
+    """Record a limit for each total of `reduce_cq` with coefficients of both signs, a coordinate assumed to be
+    positive."""
     dec = cq.get("decomposition")
     if dec is None or positive is False:
         return
@@ -251,8 +295,8 @@ def _note_signed_totals(totals, cq, positive):
 
 
 def _zero_factor(fdyn, x, zero, forcings):
-    """(a, states of a): the right-hand side of the state `x` at rest is x times a, the other states of `zero` and
-    the inputs at zero; None where it is not."""
+    """(a, states of a), where the right-hand side of the state `x` at rest equals x times a, with the other states of
+    `zero` and the inputs at zero; None if it has no such factor."""
     import sympy as spy
 
     from ..sym.parse import _make_local_parse
@@ -260,18 +304,18 @@ def _zero_factor(fdyn, x, zero, forcings):
     _, parse = _make_local_parse([f"{k} = {v}" for k, v in fdyn.items()])
     at0 = {spy.Symbol(u): 0 for u in list(forcings) + list(zero) if u != x}
     try:
-        a = spy.cancel(parse(str(fdyn[x]).replace("^", "**")).xreplace(at0) / spy.Symbol(x))
+        a = bounded_cancel(parse(str(fdyn[x]).replace("^", "**")).xreplace(at0) / spy.Symbol(x))
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
-    if spy.Symbol(x) in a.free_symbols or spy.fraction(a)[1].has(spy.Symbol(x)):
+    if a is None or spy.Symbol(x) in a.free_symbols or spy.fraction(a)[1].has(spy.Symbol(x)):
         return None
     return a, {str(v) for v in a.free_symbols} & (set(fdyn) - set(zero) - set(forcings))
 
 
 def _note_zero_branches(fdyn, zero, totals, forcings, free_initial):
-    """A branch note for each state of a total at zero at rest whose right-hand side is the state times a factor
-    of other states: where that factor vanishes, the state rests away from zero."""
+    """Record a branch note for each state of a total at zero at rest whose right-hand side is the state times a factor
+    of other states: on the branch where that factor vanishes, the state rests away from zero."""
     if not totals or not zero:
         return
     inside = set(get_symbols([str(v) for v in totals.values()]))
@@ -289,26 +333,29 @@ def _note_zero_branches(fdyn, zero, totals, forcings, free_initial):
 
 
 def _free_zero_states(fdyn, reactions, forcings, free_initial):
-    """The states at zero at rest with the states of `free_initial` away from zero; InputError for such a state
-    that rests at zero on every branch."""
-    zero = _rest_zeros(fdyn, reactions, forcings)
+    """The states at zero at rest with the states of `free_initial` away from zero; raises an InputError for such a
+    state that rests at zero on every branch."""
+    zero = _rest_zeros_noted(fdyn, reactions, forcings, ())[0] if free_initial else []
     hit = [x for x in free_initial if x in set(zero)]
+    if not hit:
+        return _rest_zeros(fdyn, reactions, forcings)
+    others = [z for z in zero if z not in set(hit)]
     for x in hit:
-        za = _zero_factor(fdyn, x, zero, forcings)
-        if za is None or not za[1]:
+        # with the other states of free_initial away from zero, a state whose balance is x times a factor free of
+        # the states rests at zero
+        za = _zero_factor(fdyn, x, others, forcings)
+        if za is not None and not za[1]:
             raise InputError(f"`free_initial` names {x}, which rests at zero at every resting state")
-    if hit:
-        session.note(
-            "branches",
-            f"free_initial: {', '.join(hit)} {'rests' if len(hit) == 1 else 'rest'} away from "
-            "zero; the result holds on that branch of the resting set",
-        )
-        zero = _rest_zeros(fdyn, reactions, forcings, free_initial)
-    return zero
+    session.note(
+        "branches",
+        f"free_initial: {', '.join(hit)} {'rests' if len(hit) == 1 else 'rest'} away from "
+        "zero; the result holds on that branch of the resting set",
+    )
+    return _rest_zeros(fdyn, reactions, forcings, free_initial)
 
 
-def _drop_sinks(fdyn, g_exprs, trafo, events, reactions, totals, keep, zero=()):
-    """The model without the states that no right-hand side, observable, event or trafo value holds."""
+def _drop_sinks(fdyn, g_exprs, trafo, events, reactions, totals, keep, zero=(), forcings=()):
+    """The model without the states that occur in no right-hand side, observable, event or trafo value."""
     import sympy as spy
 
     trafos = (trafo if isinstance(trafo, (list, tuple)) else [trafo]) if trafo is not None else []
@@ -326,6 +373,18 @@ def _drop_sinks(fdyn, g_exprs, trafo, events, reactions, totals, keep, zero=()):
         )
     )
     sinks = [s for s in fdyn if s not in used and s not in set(keep) and s not in set(zero)]
+    if totals and sinks:
+        # a species of a total idle at rest stays: without it the others of the total rest at any sum
+        in_totals = set(get_symbols([str(v) for v in totals.values()]))
+        cand = {s: fdyn[s] for s in sinks if s in in_totals}
+        idle = set(_rest_idle_states(cand, forcings, zero)) | {s for s, v in cand.items() if model_sympify(str(v)) == 0}
+        sinks = [s for s in sinks if s not in idle]
+        if moving := sorted(set(cand) - idle):
+            session.note(
+                "limits",
+                f"the species {', '.join(moving)} of a total, which nothing reads, need not rest; the resting state "
+                "is solved without them",
+            )
     if not sinks:
         return fdyn, trafo, events, reactions, totals, []
     drop = set(sinks)
@@ -352,7 +411,8 @@ def _drop_sinks(fdyn, g_exprs, trafo, events, reactions, totals, keep, zero=()):
 
 
 def _off_domain(exprs, positive, generic=()):
-    """A log, fractional or symbolic power whose argument the signs do not make positive, as a message, or None."""
+    """The message for a logarithm or a fractional or symbolic power whose argument is not positive by the declared
+    signs, or None."""
     import sympy as spy
 
     from ..sym.domain import is_positive
@@ -395,7 +455,7 @@ _STEPS = ("floor", "ceiling", "round")
 
 
 def _check_steps(kw):
-    """ValueError for a call of floor(), ceiling() or round() in the model."""
+    """Raise a ValueError for a call of floor(), ceiling() or round() in the model."""
     texts = []
     for key in ("f", "g", "trafo", "events"):
         for x in kw.get(key) if isinstance(kw.get(key), (list, tuple)) else [kw.get(key)]:
@@ -414,7 +474,7 @@ def _check_steps(kw):
 
 
 def _check_names(kw):
-    """ValueError for a state, parameter or input named pi."""
+    """Raise a ValueError for a state, parameter or input named pi."""
     names = list(dict(kw.get("f") or {}))
     for key in ("parameters", "fixed", "forcings", "free_initial", "unknown_inputs", "known_inputs"):
         names += [str(x) for x in kw.get(key) or []]
@@ -430,7 +490,7 @@ _NAME = re.compile(r"[A-Za-z.][A-Za-z0-9._]*")
 
 
 def _check_input_starts(kw):
-    """ValueError for an initial value of an input in `trafo` or a condition column: inputs start at zero."""
+    """Raise a ValueError for an initial value of an input in `trafo` or a condition column: inputs start at zero."""
     trafo = kw.get("trafo")
     grid = Grid.from_any(kw.get("conditions"))
     for u in [str(u) for u in kw.get("forcings") or []]:
@@ -449,7 +509,8 @@ def _check_input_starts(kw):
 
 
 def _check_declared(kw, known):
-    """ValueError for a declared name that the model does not hold; a warning for such a name in `positive`."""
+    """Raise a ValueError for a declared name that does not occur in the model; for such a name in `positive`, issue a
+    warning."""
     f = {str(k): str(v) for k, v in dict(kw.get("f") or {}).items()}
     states = set(f)
     eq = set(get_symbols(_model_texts(kw)))
@@ -520,7 +581,7 @@ def _model_texts(kw):
 
 
 def _check_unknown_inputs(kw):
-    """ValueError for unknown inputs on a model or setting they do not support yet."""
+    """Raise a ValueError for unknown inputs in a model or with a setting for which they are not supported yet."""
     unknown = [str(w) for w in kw.get("unknown_inputs") or []]
     if not unknown:
         return
@@ -559,7 +620,8 @@ def _check_unknown_inputs(kw):
 
 
 def _input_jets(f, unknown, order, taken):
-    """(right-hand sides, jet names) with each input a chain of `order` jet states w, w_d1, ..., the last constant."""
+    """(right-hand sides, jet names) with each input represented by a chain of `order` jet states w, w_d1, ..., the last
+    constant."""
     jets = {}
     for w in unknown:
         names = [w] + [f"{w}_d{k}" for k in range(1, order)]
@@ -577,18 +639,70 @@ def _input_jets(f, unknown, order, taken):
 
 
 def _jet_order(kw):
-    """The jets per unknown input: twice the model's symbols plus the guard margin."""
+    """The number of jets per input: twice the number of symbols that are not fixed, plus the guard margin and 4."""
     n = len(set(get_symbols(_model_texts(kw))) | set(dict(kw.get("f") or {}))) - len(set(kw.get("fixed") or []))
     return 2 * max(1, n) + int(state.env_value("VERIFY_MARGIN", "6")) + 4
 
 
+_NO_REST = "the implicit steady-state path could not be evaluated"
+
+
+class _NoRestError(ValueError):
+    """Raised if no resting point of the balances was found."""
+
+
+def _no_nonnegative_rest(kw):
+    """The conditions (numbered from 1) with no nonnegative resting state at any positive coordinates; [] if
+    undecided."""
+    net = kw.get("reactions")
+    grid = Grid.from_any(kw.get("conditions"))
+    if net is None or kw.get("unknown_inputs") or kw.get("known_inputs") or (grid is not None and grid.cols):
+        return []
+    S = net.get("smatrix", net.get("stoichiometry"))
+    trafo = kw.get("trafo")
+    trafos = list(trafo) if isinstance(trafo, (list, tuple)) else [trafo or {}]
+    totals = kw.get("totals") or {}
+    positive = kw.get("positive", True)
+    if positive is True:
+        texts = [str(r) for r in net["rates"]] + [str(v) for t in trafos for v in dict(t or {}).values()]
+        texts += [str(v) for v in totals.values()]
+        positive = set(get_symbols(texts)) - set(map(str, kw.get("fixed") or ()))
+    elif positive is False:
+        positive = set()
+    out, seen = [], {}
+    for c, t in enumerate(trafos):
+        key = tuple(sorted((str(k), str(v)) for k, v in dict(t or {}).items()))
+        if key not in seen:
+            inputs = kw.get("forcings") or ()
+            seen[key] = no_nonnegative_rest(S, net["species"], net["rates"], inputs, totals, t, positive)
+        if seen[key]:
+            out.append(c + 1)
+    return out
+
+
+def _with_rest_proof(kw):
+    """_with_input_jets(); raises an InputError if neither a resting start nor a nonnegative resting state exists."""
+    try:
+        return _with_input_jets(kw)
+    except ValueError as exc:
+        if not kw.get("equilibrate") or not isinstance(exc, _NoRestError):
+            raise
+        conds = _no_nonnegative_rest(kw)
+        if not conds:
+            raise
+        raise InputError(
+            f"the resting balances of condition {', '.join(map(str, conds))} have no solution with every state "
+            "nonnegative at positive values of the coordinates: `equilibrate` has no nonnegative resting start"
+        ) from exc
+
+
 def _with_input_jets(kw):
-    """The detection with unknown inputs as jet chains, lengthened until exact at every Lie order taken."""
+    """The detection with unknown inputs as jet chains, lengthened until they are exact at every Lie order used."""
     unknown = [str(w) for w in kw.get("unknown_inputs") or []]
     if not unknown:
         return detection_with_primes(kw)
     order = int(dict(kw.get("control") or {}).get("input_jet_order") or 0) or _jet_order(kw)
-    while True:
+    for _ in range(_JET_DOUBLINGS + 1):
         res = detection_with_primes(dict(kw, unknown_inputs=unknown, jet_order=order))
         ui = (res.get("info") or {}).get("unknown_inputs") if isinstance(res, dict) else None
         if not ui or not ui.get("short") or dict(kw.get("control") or {}).get("input_jet_order"):
@@ -605,7 +719,7 @@ def _with_input_jets(kw):
 
 
 def _gauged(kw):
-    """The gauged detection on the arguments `kw`, unknown inputs included."""
+    """The gauged detection for the arguments `kw`, including unknown inputs."""
     from ..gfp import all_primes
 
     gp = kw["gauge_preference"]
@@ -620,7 +734,8 @@ def _gauged(kw):
 
 
 def _with_known_inputs(kw, known, order):
-    """The arguments with each known input a chain of `order` jets whose initial values are fixed symbols."""
+    """The arguments with each known input represented by a chain of `order` jets whose initial values are fixed
+    symbols."""
     taken = set(get_symbols(_model_texts(kw))) | set(dict(kw.get("f") or {}))
     f, jets = _input_jets(dict(kw["f"]), known, int(order), taken)
     kw = dict(
@@ -661,7 +776,7 @@ def _model_symbols(kw):
 
 
 def _held(kw):
-    """States, inputs, fixed symbols and the symbols the trafo, the grid and the events read."""
+    """States, inputs, fixed symbols and the symbols in the trafo, the grid and the events."""
     held = set(dict(kw["f"])) | {"time"}
     for key in ("forcings", "fixed", "unknown_inputs"):
         held |= {str(u) for u in kw.get(key) or []}
@@ -676,7 +791,7 @@ def _held(kw):
 
 
 def _excluded_coords(kw, hy):
-    """Symbols that only a regime the declared signs exclude holds; no allowed regime depends on them."""
+    """Symbols that occur only in a regime excluded by the declared signs; no allowed regime depends on them."""
     if isinstance(hy, dict):
         hg = hy["g"] if isinstance(hy["g"], (list, tuple)) else [hy["g"]]
         after = _symbols_of(list(hy["f"].values()) + [v for x in hg if x for v in dict(x).values()])
@@ -690,7 +805,7 @@ def _excluded_coords(kw, hy):
 
 
 def _lost_coords(kw, kw2):
-    """Symbols of `kw` that the model `kw2` on the zero set of the states of `kw2` no longer reads."""
+    """Symbols of `kw` that `kw2`, the model without the states that stay at zero, no longer contains."""
     return sym_sort(_model_symbols(kw) - _model_symbols(kw2) - _held(kw) - _held(kw2))
 
 
@@ -701,7 +816,8 @@ def _with_excluded(
     route="a coordinate of excluded regimes only",
     proof="full rank on the coordinates of the allowed regimes",
 ):
-    """The result with each coordinate of `names` as a separate direction, exact: no observable depends on it."""
+    """The result extended by each coordinate of `names` as a separate exact direction, since no observable depends on
+    it."""
     from .finalize import complete, display_form
 
     info = res.get("info") if isinstance(res, dict) else None
@@ -741,13 +857,13 @@ def _with_excluded(
     return res
 
 
-# doublings of the known-input chains past which their order is left as a limit
-_KNOWN_DOUBLINGS = 3
+# doublings of the jet chains of the inputs past which their order is left as a limit
+_JET_DOUBLINGS = 3
 
 
 def symmetry_detection(*args, **kw):
-    """The detection on plain inputs (see _symmetry_detection); a model with switches that
-    the declared signs leave open goes to the hybrid analysis."""
+    """Run the detection on plain inputs (see _symmetry_detection); a model with switches not decided by the declared
+    signs is passed to the hybrid analysis."""
     import inspect
 
     known = [str(u) for u in kw.pop("known_inputs", None) or []]
@@ -775,7 +891,8 @@ _STATUS = {"proven": 2, "verified": 1}
 
 
 def _quality(raw):
-    """The order of results of several pivot sets: rank status, rank, levels, then kinds of the directions."""
+    """The sort key for the results of several pivot sets: rank status, rank, levels, then the kinds of the
+    directions."""
     syms = raw.get("symmetries") or []
     lv = [s.get("level") for s in syms]
     kinds = [s.get("kind") for s in syms]
@@ -792,8 +909,10 @@ def _quality(raw):
 
 
 def _settled(raw):
-    """Whether no pivot set gives a better result: a proven rank and exact scalings only."""
-    return ((raw.get("info") or {}).get("rank_status") or {}).get("status") == "proven" and all(
+    """Whether no pivot set can improve the result: the rank is proven, possibly only on the resting branch taken, and
+    every direction is an exact scaling."""
+    st = (raw.get("info") or {}).get("rank_status") or {}
+    return (st.get("status") == "proven" or st.get("branch") is not None) and all(
         s.get("level") == "exact" and s.get("kind") == "scaling" for s in raw.get("symmetries") or []
     )
 
@@ -802,10 +921,12 @@ def _n_open(raw):
     return sum(s.get("level") == "open" for s in raw.get("symmetries") or [])
 
 
-def pivot_choice(run, free_initial=None, reduce_cq=False):
-    """The result of ``run(free_initial, cq_pivots)`` over the pivot sets of the conserved totals that tie by
-    structure, the best by _quality(), so that it does not depend on the names or the order of the states and
-    totals; then, while directions stay open, over further pivot sets without ``reduce_cq``."""
+def pivot_choice(run, free_initial=None, reduce_cq=False, cores=1):
+    """The best result by _quality() of ``run(free_initial, cq_pivots)`` over the pivot sets of the conserved totals
+    that are tied by structure, so that it does not depend on the names or the order of the states and totals. Without
+    ``reduce_cq``, further pivot sets are compared as long as directions remain open. With `cores` > 1 the runs of the
+    tied pivot sets are distributed to forked workers; the seeds of a run are derived from the model of that run, so the
+    choice agrees with that of sequential runs."""
     raw = run(free_initial, None)
     sets = (raw.get("info") or {}).pop("pivot_sets", None) or {}
     if free_initial is not None or not sets:
@@ -816,10 +937,15 @@ def pivot_choice(run, free_initial=None, reduce_cq=False):
         (r.get("info") or {}).pop("pivot_sets", None)
         return r
 
-    for pivots in sets.get("ties") or []:
+    ties = list(sets.get("ties") or [])
+    if cores > 1 and len(ties) > 1 and not _settled(raw):
+        gets = [lambda r=r: r for r in process_map(alt, ties, min(len(ties), int(cores)))]
+    else:
+        gets = [lambda p=p: alt(p) for p in ties]
+    for get in gets:
         if _settled(raw):
             break
-        r = alt(pivots)
+        r = get()
         if _quality(r) > _quality(raw):
             raw = r
     if not reduce_cq:
@@ -843,7 +969,7 @@ def _with_kinds(res):
 
 
 def _numeric_base_note(fixed):
-    """The limit that holding b^n of a number b as a constant leaves in the result."""
+    """The limit of the result that follows from treating b^n of a number b as a constant."""
     return (
         "a power b^n of the number "
         + ", ".join(str(b) for b in fixed.values())
@@ -857,7 +983,7 @@ def _detect_known(kw, known):
     fixed_order = int(dict(kw.get("control") or {}).get("input_jet_order") or 0)
     order = fixed_order or _jet_order(kw)
     # the chains of known inputs are lengthened until exact at every Lie order taken
-    for _ in range(_KNOWN_DOUBLINGS + 1):
+    for _ in range(_JET_DOUBLINGS + 1):
         res = _detection(_with_known_inputs(kw, known, order))
         ki = (res.get("info") or {}).get("known_inputs") if isinstance(res, dict) else None
         if fixed_order or not ki or not ki.get("short"):
@@ -867,7 +993,7 @@ def _detect_known(kw, known):
 
 
 def _detection(kw):
-    """symmetry_detection() on the bound arguments, the known inputs already chains."""
+    """symmetry_detection() on the bound arguments, with the known inputs already represented by chains."""
     _check_steps(kw)
     _check_names(kw)
     _check_input_starts(kw)
@@ -919,7 +1045,7 @@ def _detection(kw):
             elif kw.get("gauge_preference", False) is not False and not kw.get("scalings_only"):
                 res = _gauged(kw)
             else:
-                res = _with_input_jets(kw)
+                res = _with_rest_proof(kw)
             res = _with_excluded(res, excluded, kw.get("positive", True))
         finally:
             ses.depth -= 1
@@ -928,30 +1054,40 @@ def _detection(kw):
             and not switched
             and isinstance(res, dict)
             and isinstance(res.get("info"), dict)
-            and res["info"].get("bound") is None
+            and res["info"].get("closed_form_bound") is None
         ):
-            res["info"]["bound"] = _kernel_bound(kw_res, res)
+            res["info"]["closed_form_bound"] = _kernel_bound(kw_res, res)
         if outer and isinstance(res, dict) and isinstance(res.get("info"), dict):
             res["info"]["zero_states"] = zero or None
+            if (
+                res.get("dim") is not None
+                and res.get("rank") == res["dim"]
+                and not res["info"].get("lie_certified")
+                and not (res["info"].get("unknown_inputs") or {}).get("short")
+            ):
+                # a full rank at a point cannot rise with the order
+                res["info"]["lie_certified"] = True
+                res["info"]["lie_certificate"] = "full rank at a point"
             _gap_settled(res["info"])
             _bound_needs_orders(res["info"])
             _checked_without_bound(res)
             pj = res["info"].get("projection") or {}
-            if pj.get("status") == "verified" and pj.get("probability") is None:
-                pj["probability"] = _projection_bound(kw_res, res)
+            if pj.get("status") == "verified" and pj.get("error_bound") is None:
+                pj["error_bound"] = _projection_bound(kw_res, res)
         if (
             outer
             and isinstance(res, dict)
             and isinstance(res.get("info"), dict)
             and res.get("method") == "observability"
         ):
+            res["info"]["branches"] = eliminant_notes(ses.notes["branches"], ses.notes["eliminants"])
             res["info"]["rank_status"] = _rank_status(res)
     if outer and isinstance(res, dict) and isinstance(res.get("info"), dict):
         from .. import __version__
 
         res["info"]["limits"] = list(ses.notes["limits"])
         res["info"]["errors"] = list(ses.notes["errors"])
-        res["info"]["branches"] = list(ses.notes["branches"])
+        res["info"]["branches"] = eliminant_notes(ses.notes["branches"], ses.notes["eliminants"])
         if getattr(ses, "resting", None) is not None:
             res["info"]["resting"] = ses.resting
         st = res["info"].setdefault("settings", {})
@@ -968,8 +1104,9 @@ def _detection(kw):
 
 
 def _rest_check(multi, equil_zero, cond_zero, forcings, positive):
-    """The resting balances solved at random parameter values, once per session: an InputError without a solution
-    over the complex numbers, a warning and info["resting"] where no solution lies in the declared domain."""
+    """Solve the resting balances at random parameter values, once per session. Raises an InputError if no solution
+    exists over the complex numbers and issues a warning if a point has no solution in the declared domain; the counts
+    are stored in info["resting"]."""
     from ..sym.restcheck import rest_check
 
     ses = session.current()
@@ -995,8 +1132,8 @@ def _rest_check(multi, equil_zero, cond_zero, forcings, positive):
 
 
 def _rest_leaves(multi):
-    """The resting states inside non-rational terms with their leaves, and the states whose resting value is drawn
-    and one leaf solved from the balance, for info["settings"]["rest_leaves"]."""
+    """The resting states inside non-rational terms with their leaves, and the states whose resting value is drawn while
+    one leaf is computed from the balance, for info["settings"]["rest_leaves"]."""
     rel = multi.get("exp_relation") or {}
     if not multi.get("rest_aux") or not rel:
         return
@@ -1016,8 +1153,8 @@ def _rest_leaves(multi):
 
 
 def _checked_without_bound(res):
-    """A verified direction whose error bound has no probability is checked, not verified."""
-    b = res["info"].get("bound")
+    """Set the level of the verified directions to checked if the error bound has no probability."""
+    b = res["info"].get("closed_form_bound")
     if isinstance(b, dict) and b.get("probability") is not None:
         return
     for s in res.get("symmetries") or []:
@@ -1026,25 +1163,27 @@ def _checked_without_bound(res):
 
 
 def _assumptions(res):
-    """The declared domain and switch starts the result assumes, and the error probability of the result."""
+    """The declared domain and switch starts assumed by the result, and the error probability of the result."""
     info = res["info"]
-    b = info.get("bound")
+    b = info.get("closed_form_bound")
     levels = [s.get("level") for s in res.get("symmetries") or []]
     starts = {
         c["name"]: c["declared"] for c in (info.get("switching") or {}).get("conditions") or [] if c.get("declared")
     }
     rs = info.get("rank_status") or {}
+    closed = b.get("probability") if isinstance(b, dict) and "verified" in levels else None
+    rank = rs.get("error_bound") if rs.get("status") == "verified" else None
+    # a rank that rests on another check than the closed forms adds the error of that check
+    errors = {p for p in (closed, rank) if p is not None}
     return {
         "domain": (info.get("settings") or {}).get("positive", True),
         "starts": starts or None,
-        "error_bound": b.get("probability")
-        if isinstance(b, dict) and "verified" in levels
-        else (rs.get("probability") if rs.get("status") == "verified" else None),
+        "error_bound": min(1.0, sum(errors)) if errors else None,
     }
 
 
 def _past_premature_order(oam, out, tries=3):
-    """The analysis repeated from past the Lie order at which the saturation guard saw the rank grow."""
+    """Repeat the analysis from above the Lie order at which the saturation guard detected a growth of the rank."""
     plateau = max(1, int(state.env_value("LIEPLATEAU", "3")))
     for _ in range(tries):
         ver = out.get("verification") if isinstance(out, dict) else None
@@ -1060,39 +1199,53 @@ def _past_premature_order(oam, out, tries=3):
 
 
 def _rank_status(res):
-    """{"status", "why", "probability"} of the rank: "proven", "verified" or "lower bound"; None without a rank."""
-    st = _rank_status_plain(res)
+    """{"status", "why", "error_bound"} of the rank: "proven", "verified" or "lower bound"; None without a rank."""
+    st = _on_branch_taken(_rank_status_plain(res), res["info"])
     pj = (res.get("info") or {}).get("projection")
     if st is None or not pj or pj.get("status") == "proven" or st["status"] == "lower bound":
         return st
     of = pj.get("of", "the unknown inputs")
-    if pj.get("status") == "verified" and pj.get("probability") is not None:
+    if pj.get("status") == "verified" and pj.get("error_bound") is not None:
         return {
             "status": "verified",
-            "probability": float(min(1.0, pj["probability"] + (st["probability"] or 0))),
+            "error_bound": float(min(1.0, pj["error_bound"] + (st["error_bound"] or 0))),
             "why": f"{st['why']}; the rank modulo {of} holds at a random point modulo a prime",
         }
     why = {
         "differs": f"the rank modulo {of} differs between the base point and a random point",
         "unchecked": f"the rank modulo {of} rests on the base point, where their columns may drop rank",
     }.get(pj.get("status"), f"the rank modulo {of} holds at a random point, without an error bound")
-    return {"status": "lower bound", "why": why, "probability": None}
+    return {"status": "lower bound", "why": why, "error_bound": None}
+
+
+def _on_branch_taken(st, info):
+    """Reduce a proven rank to verified if the resting root taken is not shown to have the rank of every branch."""
+    prem = branch_premises(info.get("branches") or [])
+    if st is None or st["status"] != "proven" or not prem:
+        return st
+    return {
+        "status": "verified",
+        "error_bound": None,
+        "branch": prem[0],
+        "why": f"{st['why']}, on the resting branch taken; the branch the preequilibration reaches is not "
+        "shown to have this rank",
+    }
 
 
 def _rank_status_plain(res):
-    """_rank_status() without the check of a rank modulo unknown inputs."""
+    """_rank_status() without the checks of the projection and of the resting branch taken."""
     info = res["info"]
     if res.get("rank") is None or res.get("dim") is None:
         return None
     if res["rank"] >= res["dim"]:
-        return {"status": "proven", "why": "full rank at a point", "probability": None}
+        return {"status": "proven", "why": "full rank at a point", "error_bound": None}
     if info.get("rank_proven") is not None:
-        return {"status": "proven", "why": info.get("rank_proof"), "probability": None}
+        return {"status": "proven", "why": info.get("rank_proof"), "error_bound": None}
     sw = (info.get("switching") or {}).get("uncertified")
     if sw:
         return {
             "status": "lower bound",
-            "probability": None,
+            "error_bound": None,
             "why": "the rule of the switches is not proven for every direction",
         }
     fields = None
@@ -1101,13 +1254,13 @@ def _rank_status_plain(res):
         if b.get("probability") is not None:
             return {
                 "status": "verified",
-                "probability": b["probability"],
+                "error_bound": b["probability"],
                 "why": "invariant fields hold the kernel at every order, checked at random points modulo a prime",
             }
         # without a bound of the fields, verified closed forms with a bound still verify the rank
         fields = {
             "status": "lower bound",
-            "probability": None,
+            "error_bound": None,
             "why": "invariant fields hold the kernel at every order, checked at random points modulo "
             f"a prime without an error bound ({b.get('why') or 'not taken'})",
         }
@@ -1130,20 +1283,34 @@ def _rank_status_plain(res):
         why = "a direction has no closed form"
     elif any(s.get("level") == "checked" for s in syms):
         why = "a closed form is checked without an error bound"
-    elif not isinstance(info.get("bound"), dict) or info["bound"].get("probability") is None:
+    elif not isinstance(info.get("closed_form_bound"), dict) or info["closed_form_bound"].get("probability") is None:
         why = "the closed forms have no error bound"
     else:
         return {
             "status": "verified",
-            "probability": info["bound"]["probability"],
+            "error_bound": info["closed_form_bound"]["probability"],
             "why": "every direction is closed and lies in the kernel; the rank holds unless a "
             "verified closed form is wrong",
         }
-    return fields or {"status": "lower bound", "why": why, "probability": None}
+    return fields or {"status": "lower bound", "why": why, "error_bound": None}
+
+
+_SPOW_LIMIT = (
+    "a free power of a state that starts at 0 is expanded in t and (c t^k)^n; the stopping rule "
+    "of the Lie order does not apply there, so the order is not proven sufficient"
+)
 
 
 def _gap_settled(info):
-    """A proven rank proves the gap and series orders sufficient; otherwise a stopped order is a limit."""
+    """A proven rank proves the Lie, gap and series orders sufficient; otherwise a stopped order is recorded as a
+    limit."""
+    if not info.get("lie_certified") and info.get("rank_proven") is not None:
+        info["lie_certified"] = True
+        info["lie_certificate"] = f"the rank is proven: {info.get('rank_proof')}"
+    if info.get("lie_certified"):
+        s = state.get("session")
+        if s is not None and _SPOW_LIMIT in s.notes["limits"]:
+            s.notes["limits"].remove(_SPOW_LIMIT)
     for key, what in (("gap", "gap order"), ("series", "series order of the resting states")):
         if info.get(f"{key}_certified") is not False:
             continue
@@ -1154,8 +1321,9 @@ def _gap_settled(info):
 
 
 def _bound_needs_orders(info):
-    """info["bound"] plus the chance of a wrong certified order, dropped where an unproven order leaves it open."""
-    b = info.get("bound")
+    """info["closed_form_bound"] plus the probability of an incorrect certified order; removed if an unproven order
+    leaves it undetermined."""
+    b = info.get("closed_form_bound")
     fields = (
         info.get("rank_fields") is not None and (info.get("rank_fields_bound") or {}).get("probability") is not None
     )
@@ -1178,15 +1346,18 @@ def _bound_needs_orders(info):
             f" ({info['order_bound_why']})" if info.get("order_bound_why") else ""
         )
     else:
-        info["bound"] = dict(
+        info["closed_form_bound"] = dict(
             b, probability=float(min(1.0, b["probability"] + info["order_bound"])), orders=float(info["order_bound"])
         )
         return
-    info["bound"] = dict(b, probability=None, applies=False, why=f"{why}, and the check runs at the order reached")
+    info["closed_form_bound"] = dict(
+        b, probability=None, applies=False, why=f"{why}, and the check runs at the order reached"
+    )
 
 
 def _projection_bound(kw, res):
-    """Schwartz-Zippel bound on the unknown-input columns dropping rank at the point of info["projection"], or None."""
+    """Schwartz-Zippel bound for a loss of rank of the unknown-input columns at the point of info["projection"], or
+    None."""
     info = res["info"]
     pj, ui = info.get("projection"), info.get("unknown_inputs")
     if not pj or pj.get("status") != "verified" or not ui:
@@ -1201,7 +1372,8 @@ def _projection_bound(kw, res):
 
 
 def _kernel_bound(kw, res):
-    """The kernel-check error bound of the verified directions, or why it does not apply; None without them."""
+    """The kernel-check error bound of the verified directions, or the reason why it does not apply; None without such
+    directions."""
     vecs = [s["generator"] for s in res.get("symmetries") or [] if s.get("level") == "verified" and s.get("generator")]
     if not vecs:
         return None
@@ -1211,7 +1383,8 @@ def _kernel_bound(kw, res):
 
 
 def _model_bound(kw, res, vecs, points, order, draws=None):
-    """kernel_bound() of `vecs` over the model of `kw` up to Lie order `order`, worst over trafos and observables."""
+    """kernel_bound() of `vecs` over the model of `kw` up to Lie order `order`, the largest over the trafos and
+    observables."""
     from ..gfp import verify_prime
     from .bound import kernel_bound, no_degree
 
@@ -1271,7 +1444,7 @@ def _model_bound(kw, res, vecs, points, order, draws=None):
 
 
 def _log_back(expr, la):
-    """`expr` with the log coordinates of the chart `la` written in the coordinates they replace."""
+    """`expr` with the log coordinates of the log recast `la` written in the coordinates they replace."""
     if la is None:
         return str(expr)
     import sympy as spy
@@ -1281,7 +1454,7 @@ def _log_back(expr, la):
 
 
 def _scalings_without_jets(dirs, jets):
-    """Scalings on the model's coordinates, the weights of the unknown inputs as their input change."""
+    """The scalings on the coordinates of the model, with the weights of the unknown inputs as the input change."""
     every = {x for names in jets.values() for x in names}
     out = []
     for d in dirs:
@@ -1301,10 +1474,10 @@ def _scalings_without_jets(dirs, jets):
 
 
 def _resolved_scalings(fdyn, gset, g_per_cond, res, inputs, fixed, jets, multi, held, rest_zero=None):
-    """The scalings of every segment's equations with the initial values, event values and times of the segment held,
-    on the
-    coordinates of the compiled tapes `multi` (None: the free or `held` states and the parameters), with the jet
-    weights; with `rest_zero`, the inputs at rest, a start at rest also holds the resting model."""
+    """The scalings of the equations of every segment that preserve the initial values, event values and times of the
+    segment, on the coordinates of the compiled tapes `multi` (None: the free or `held` states and the parameters), with
+    the jet weights; with `rest_zero`, the inputs at rest, a start at rest also requires that the resting model is
+    preserved."""
     import sympy as spy
 
     model, obs, xm, xo = [], [], [], []
@@ -1342,8 +1515,14 @@ def _resolved_scalings(fdyn, gset, g_per_cond, res, inputs, fixed, jets, multi, 
         session.note(
             "limits",
             f"scalings: {r['skipped']} term(s) without polynomial form left out of the "
-            "scaling conditions; a scaling they forbid may be reported",
+            "scaling conditions; each scaling is checked on them, and one that fails is not reported",
         )
+        tapes = [
+            {"model_lines": m, "ver_ic": x, "obs_lines": g + o} for m, x, g, o in zip(model, xm, obs, xo, strict=True)
+        ]
+        found = r.get("non_identifiable") or []
+        held_by = verify_scalings([d["vector"] for d in found], tapes)
+        r = dict(r, non_identifiable=[d for d, ok in zip(found, held_by, strict=True) if ok])
     every = {x for names in jets.values() for x in names}
     if multi is not None:
         drop = set(multi.get("z_state_names") or []) if multi.get("joint_steady_state") else set()
@@ -1371,12 +1550,12 @@ def _resolved_scalings(fdyn, gset, g_per_cond, res, inputs, fixed, jets, multi, 
         if spy.Matrix(rows + [row]).rank() == len(rows):
             continue
         rows.append(row)
-        dirs.append(dict(d, vector=vec, support=sym_sort(list(vec)), exact=not r.get("skipped")))
+        dirs.append(dict(d, vector=vec, support=sym_sort(list(vec)), exact=True))
     return {"method": "scaling", "non_identifiable": dirs, "coordinates": coords}
 
 
 def _mark_nuisance(multi, spec):
-    """The nuisance coordinates of `spec` marked in the tapes: states, kept, tops, exact order, prolonged, starts."""
+    """Mark the nuisance coordinates of `spec` in the tapes: states, kept, tops, exact order, prolonged, starts."""
     every = set(spec["states"])
     multi["nuisance"] = [z for z in multi["znames"] if z in every]
     multi["nuisance_tops"] = list(spec.get("tops") or [])
@@ -1395,8 +1574,8 @@ def _mark_nuisance(multi, spec):
 
 
 def _subs(text, sub, memo=None):
-    """`text` with the parameter rules of `sub` applied, as a string; `memo` keeps the parsed rules and texts
-    over calls with the same `sub`."""
+    """`text` with the parameter rules of `sub` applied, as a string; `memo` caches the parsed rules and texts across
+    calls with the same `sub`."""
     if not sub:
         return str(text)
     import sympy as spy
@@ -1412,7 +1591,7 @@ def _subs(text, sub, memo=None):
 
 
 def detection_with_primes(kw):
-    """_symmetry_detection on `kw`, rerun under primes that hold the square roots the model needs."""
+    """_symmetry_detection on `kw`, repeated with primes modulo which the square roots required by the model exist."""
     import contextlib
 
     from ..gfp import NeedPrimesError, all_primes, use_primes
@@ -1463,9 +1642,11 @@ def _symmetry_detection(
     nuisance=None,
     known_order=None,
     cq_pivots=None,
+    rest_model=None,
 ):
-    """The result dictionary of the detection on plain inputs; `cq_pivots` are the species that `reduce_cq`
-    eliminates, chosen by structure when None."""
+    """The result dictionary of the detection on plain inputs; `cq_pivots` are the species that `reduce_cq` eliminates,
+    chosen by structure when None; `rest_model` (internal) contains per condition the balances, one per state, whose
+    zero is the start at rest, in place of the right-hand sides, None for a state fixed at zero."""
     control = {**reconst_control(), **dict(control or {})}
     equilibrate = bool(equilibrate)
     method = "scaling" if scalings_only else "observability"
@@ -1478,7 +1659,7 @@ def _symmetry_detection(
         "equilibrate": equilibrate,
         "reconstruct": bool(reconstruct),
         "verify": bool(verify),
-        "sym_engine": sym_engine,
+        "engine": sym_engine,
         "degree_cap": control["degree_cap"],
         "scalings_only": bool(scalings_only),
     }
@@ -1507,7 +1688,7 @@ def _symmetry_detection(
         res["info"]["model_inputs"] = list(forcings)
         if jets:
             every = {x for names in jets.values() for x in names}
-            # a jet under a log chart is a nuisance coordinate in the log coordinate of the chart
+            # a jet under a log recast is a nuisance coordinate in the log coordinate of the recast
             charted = {m["L"] for m in (log_arg or {}).get("map") or [] if m["v"] in every}
             for s in res["symmetries"]:
                 # the input change of a proven field; a kernel vector holds it only at the start
@@ -1559,7 +1740,7 @@ def _symmetry_detection(
                 res["info"]["gauge_suggestion"] = gauge_suggest(
                     res["symmetries"], raw["kernel"], res["info"]["coordinates"], fixed=fixed
                 )
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "gauge suggestion")
                 res["info"]["gauge_suggestion"] = None
         return res
@@ -1606,12 +1787,14 @@ def _symmetry_detection(
 
     trafo_list = isinstance(trafo, (list, tuple))
     zero = []
-    if equilibrate:
+    if rest_model is not None and not equilibrate:
+        raise ValueError("internal: `rest_model` needs `equilibrate`")
+    if equilibrate and rest_model is None:
         held_free = [] if reduce_cq else [str(x) for x in free_initial or []]
         zero = _free_zero_states(fdyn, reactions, forcings, held_free)
         _note_zero_branches(fdyn, zero, totals, forcings, held_free)
         fdyn, trafo, events, reactions, totals, held = _drop_sinks(
-            fdyn, g_char(), trafo, events, reactions, totals, forcings + list(free_initial or []), zero
+            fdyn, g_char(), trafo, events, reactions, totals, forcings + list(free_initial or []), zero, forcings
         )
         fixed = list(dict.fromkeys(fixed + held))
         states = list(fdyn)
@@ -1796,6 +1979,13 @@ def _symmetry_detection(
         # eliminated, and a species at zero at rest stays a state held there
         told = [] if equilibrate else ic_names
         avoid_cq = free_exponent_bases(list(fdyn.values()) + g_char(), list(fdyn)) + told + list(zero) + forcings
+        if equilibrate:
+            # a species idle at rest keeps a separate resting value where each total that holds it has another
+            # species away from zero at rest; eliminated, it would leave that total unpinned
+            held_cq = set(zero) | set(forcings)
+            in_total = [set(get_symbols([str(v)])) & set(fdyn) for v in totals.values()]
+            idle = _rest_idle_states(fdyn, forcings, zero)
+            avoid_cq += [s for s in idle if all(t - {s} - held_cq for t in in_total if s in t)]
         # an observed species stays a state
         seen = set(get_symbols(g_char()))
         cq = substitute_cq(
@@ -1838,6 +2028,27 @@ def _symmetry_detection(
             subst_model(subst([ci["elim_state"] for ci in cq["cq_info"]], [ci["recon_expr"] for ci in cq["cq_info"]]))
             # an event on a species of a total changes the total: the total is a state without dynamics
             events, cq_moved = cq_events(events, totals, cq["cq_info"])
+            given = set(trafo_subs) | {k for cs in cond_subs or [] for k in cs}
+            given |= set() if conditions is None else set(conditions.colnames())
+            split = [t for t in cq_moved if t in given]
+            if split:
+                # a total with a given value stays a parameter, and the jumps are a state that rests at zero
+                taken = set(fdyn) | set(parameters) | set(g_names()) | set(get_symbols(list(fdyn.values()) + g_char()))
+                jump = {t: _free_name(f"{t}_jump", taken) for t in split}
+                sub_t = subst(split, [f"({t} + {jump[t]})" for t in split])
+                fdyn = sub_t(fdyn)
+                subst_model(sub_t)
+                for e in events:
+                    e["value"], e["time"] = (sub_t({"v": str(e[k])})["v"] for k in ("value", "time"))
+                    e["var"] = jump.get(e["var"], e["var"])
+                cq_moved = [jump.get(t, t) for t in cq_moved]
+                if equilibrate:
+                    forcings = forcings + list(jump.values())
+                elif trafo_list:
+                    zero_jump = dict.fromkeys(jump.values(), "0")
+                    cond_initial_box["v"] = [dict(x or {}, **zero_jump) for x in cond_initial_box["v"]]
+                else:
+                    initial_box["v"] = dict(initial_box["v"] or {}, **dict.fromkeys(jump.values(), "0"))
             for t in cq_moved:
                 fdyn[t] = "0"
             parameters = [p for p in parameters if p not in set(cq_moved)]
@@ -1853,6 +2064,9 @@ def _symmetry_detection(
             sub_cq = subst(hit_cq, [trafo_subs[k] for k in hit_cq])
             fdyn = _zeroed(fdyn, sub_cq(fdyn))
             subst_model(sub_cq)
+            # an event value that read an eliminated species reads the total
+            for e in events:
+                e["value"], e["time"] = (next(iter(sub_cq({"v": str(e[k])}).values())) for k in ("value", "time"))
             parameters = [p for p in parameters if p not in hit_cq]
             trafo_hit = list(dict.fromkeys(trafo_hit + hit_cq))
     if trafo_subs:
@@ -1875,6 +2089,8 @@ def _symmetry_detection(
         )
         if sc.get("why") is not None:
             raise ValueError(f"{sc['why']}.")
+        if rest_model is not None:
+            raise ValueError("internal: `rest_model` holds the model before the sign recast")
         fdyn = {k: to_r(v) for k, v in sc["f"].items()}
         gset = [({k: to_r(v) for k, v in x.items()} or None) for x in sc["g"]]
     off = None if cq_totals and off_full is None else off_domain()
@@ -1899,6 +2115,8 @@ def _symmetry_detection(
         )
         if lc is not None and lc.get("why") is not None:
             raise ValueError(f"{lc['why']}.")
+        if lc is not None and rest_model is not None:
+            raise ValueError("internal: `rest_model` holds the model before the log recast")
         if lc is not None:
             vs = [m["v"] for m in lc["map"]]
             Ls = [m["L"] for m in lc["map"]]
@@ -1980,7 +2198,7 @@ def _symmetry_detection(
         const_states = [k for k in const_states if k not in dep]
     has_net = reactions is not None
     equil_zero = []
-    if equilibrate:
+    if equilibrate and rest_model is None:
         # a signed net rate such as -k*(x - u) rests at zero without a dead producer; the states at zero in the
         # model before reduce_cq stay there
         equil_zero = [
@@ -2003,12 +2221,16 @@ def _symmetry_detection(
         avoid_fv = list(dict.fromkeys(equil_zero + forcings + bases))
         # an observed species holds the free resting value first
         seen = set(get_symbols(g_char()))
+        # a state of free_initial that rests at zero otherwise selects the branch, not the pivot of a total
+        branch = set()
+        if free_initial:
+            branch = set(free_initial) & set(_rest_zeros_noted(fdyn, reactions if has_net else None, forcings, ())[0])
         dec = pivot_decomposition(
             totals,
             states,
             parameters,
             avoid=avoid_fv,
-            prefer=free_initial,
+            prefer=[x for x in free_initial if x not in branch],
             extra={x: int(x not in seen) for x in states},
         )
         piv = [p for p in dec["basis"] if p in states and p not in set(equil_zero) | set(forcings)]
@@ -2016,13 +2238,13 @@ def _symmetry_detection(
         settings["free_initial"] = list(piv)
         if not free_initial:
             pivot_box.update(ties=list(dec["ties"]), valid=list(dec["valid"]))
-    if equilibrate:
+    if equilibrate and rest_model is None:
         # a state whose right-hand side vanishes at rest keeps a separate resting value
         for x in _rest_idle_states(fdyn, forcings, equil_zero):
             held_state_params.setdefault(x, x)
         # a total that events change by an amount that reads the states rests at the value of the total
         for t in cq_moved:
-            if t not in set(const_states):
+            if t not in set(const_states) | set(forcings):
                 held_state_params.setdefault(t, t)
     res = resolve_conditions(
         conditions,
@@ -2040,9 +2262,7 @@ def _symmetry_detection(
     )
     seg_obs = [g_lines(c - 1) for c in res["chain_of"]] if g_per_cond else None
     cond_zero = []
-    if equilibrate and method == "observability":
-        from ..par import process_map
-
+    if equilibrate and method == "observability" and rest_model is None:
         subs_z = []
         for i in range(len(res["subs"])):
             sub = dict(res["subs"][i])
@@ -2060,12 +2280,14 @@ def _symmetry_detection(
                 if sub:
                     rates = replace_symbols(list(sub), list(sub.values()), list(rates))
                 net = dict(reactions, rates=list(rates))
-            z = _rest_zeros(rhs, net, forcings)
+            z = _rest_zeros(rhs, net, forcings, free_initial)
             return [s for s in z if s in states and s not in equil_zero]
 
         nzc = min(max(1, int(cores)), len(uk))
         zs = process_map(zero_one, uk, nzc)
         cond_zero = [zs[uk.index(keys.index(k))] for k in keys]
+    elif rest_model is not None:
+        cond_zero = [[x for x, v in (rest_model[k - 1] or {}).items() if v is None] for k in res["chain_of"]]
     model_syms = get_symbols(list(fdyn.values()) + g_char())
     pinned_ic = list(
         dict.fromkeys(
@@ -2161,15 +2383,13 @@ def _symmetry_detection(
             const_states=const_states,
             positive=positive,
             condition_chain=res["chain_of"] if res["n_gaps"] > 0 else None,
+            condition_rest_model=None if rest_model is None else [rest_model[k - 1] for k in res["chain_of"]],
         )
         if multi.get("ok") and any(_OP_SPOW in list(t["op"]) for t in multi["tapes"]):
-            session.current().notes["limits"].append(
-                "a free power of a state that starts at 0 is expanded in t and (c t^k)^n; the stopping rule "
-                "of the Lie order does not apply there, so the order is not proven sufficient"
-            )
+            session.note("limits", _SPOW_LIMIT)
     if multi.get("ok") and jets:
         # the k-th Lie derivative of an observable holds the input and the input derivatives up to order k
-        # a jet state under a log chart is a nuisance coordinate in the log coordinate of the chart
+        # a jet state under a log recast is a nuisance coordinate in the log coordinate of the recast
         logs = {m["v"]: m["L"] for m in (log_arg or {}).get("map") or []}
 
         def nm(x):
@@ -2227,7 +2447,14 @@ def _symmetry_detection(
         _rest_check(multi, equil_zero, cond_zero, forcings, positive)
         _rest_leaves(multi)
 
+    seen = []
+
     def oam():
+        # a rerun starts the gap orders at the order an earlier pass reached
+        with state.options(gap_seen=seen, gap_start=max(seen) if seen else None):
+            return _oam()
+
+    def _oam():
         return observability_analytic_multi(
             multi,
             closed_form=reconstruct,
@@ -2257,9 +2484,15 @@ def _symmetry_detection(
                 if reduce_cq
                 else "reduce conserved moieties (`reduce_cq`)"
             )
-            raise ValueError(
-                "the implicit steady-state path could not be "
-                "evaluated (e.g. a singular resting Jacobian from an unreduced "
+            capped = [
+                n
+                for n in session.current().notes["limits"]
+                if n.startswith(("the linear elimination", "the resting balance"))
+            ]
+            if capped:
+                raise _NoRestError(f"{_NO_REST}: {capped[0]}. Supply an explicit steady state through `trafo`.")
+            raise _NoRestError(
+                f"{_NO_REST} (e.g. a singular resting Jacobian from an unreduced "
                 f"conserved moiety). {hint[0].upper()}{hint[1:]} or "
                 "supply an explicit steady state through `trafo`."
             )

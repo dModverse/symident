@@ -1,8 +1,9 @@
-"""Polynomial relations of values given with radicals."""
+"""Polynomial relations of values that contain radicals."""
 
 import sympy as spy
 
 from ..errors import SYMPY_FAILS, sympy_fail
+from .factor import factor_list
 
 
 def radical_relation(name, expr):
@@ -25,7 +26,7 @@ def radical_relation(name, expr):
         F = spy.numer(spy.together(F))
         for r, rel in reversed(rels):
             F = spy.resultant(F, rel, r)
-        _, factors = spy.factor_list(spy.expand(F))
+        _, factors = factor_list(spy.expand(F))
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None

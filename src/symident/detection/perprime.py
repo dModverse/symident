@@ -129,7 +129,8 @@ def interpolate_perprime(
     aux_leaves=(),
     phys_cols=None,
 ):
-    """Per-prime fits over the points each prime solves, coefficients lifted by CRT."""
+    """Fits per prime over the points that are solvable modulo the respective prime, with the coefficients lifted by
+    CRT."""
     n_p = len(PRIMES)
     aux = set(aux_leaves)
 

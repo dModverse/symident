@@ -1,6 +1,6 @@
-"""The relaxed model of discrete(): every non-rational term of the states as a new state that starts at a number,
-times or plus a new coordinate, the value of the term at the start (docs/method/global.rst, "Rational form of the
-fiber")."""
+"""The relaxed model of discrete(): every non-rational term of the states is replaced by a new state with a numeric
+start, times or plus a new coordinate, the value of the term at the start (docs/method/global.rst, "Rational form of
+the fiber")."""
 
 import random
 
@@ -39,7 +39,7 @@ def _fresh(stem, taken):
 
 def _monotone_in(w, c):
     """Whether the value `w`, b^mu, exp(u) or log(b), is strictly monotone in the positive coordinate c with the
-    other coordinates held: mu free of c and b = c^(+-1) times a factor free of c, or u = a*c^(+-1) + d with a, d
+    other coordinates fixed: mu free of c and b = c^(+-1) times a factor free of c, or u = a*c^(+-1) + d with a, d
     free of c."""
     if isinstance(w, spy.log):
         w = w.args[0] ** spy.Integer(2)
@@ -72,8 +72,8 @@ def _same_leaf(leaves, value):
 
 
 def _log_states(f, g, pos):
-    """{x: (R, k)} of the positive states x that the model reads only through log(x), through the factor x of
-    f_x = x*R(log x, ...) and through observables x^k with an integer k: L = log x then solves L' = R."""
+    """{x: R} of the positive states x that enter the model only through log(x), through the factor x of f_x =
+    x*R(log x, ...) and through observables x^k with an integer k: L = log x then satisfies L' = R."""
     out = {}
     for x, e in f.items():
         if pos is not True and str(x) not in pos:
@@ -96,10 +96,10 @@ def _log_states(f, g, pos):
 
 
 def _start_power(x, al, B, f, g, tr, starts, states, ins, leaves, rewrites, taken, positive):
-    """(f, g, tr) with B = x^alpha of a state x at 0 as Z N, N = (x/c_x)^alpha and Z = c_x^alpha, c_x the leading
-    coefficient of x. Z goes where it cancels against a leaf c_x^(q alpha); else on the slice Z = 1 of the scaling
-    of Z and the leaves b^(q alpha) that keeps the model, each such leaf then (b/c_x)^(q alpha); else Z is a leaf
-    (docs/method/global.rst, "Rational form of the fiber")."""
+    """(f, g, tr) with B = x^alpha of a state x at 0 written as Z N, N = (x/c_x)^alpha and Z = c_x^alpha, c_x the
+    leading coefficient of x. Z is eliminated where it cancels against a leaf c_x^(q alpha); else on the slice Z = 1 of
+    the scaling of Z and the leaves b^(q alpha) that preserves the model, each such leaf then (b/c_x)^(q alpha); else Z
+    is a leaf (docs/method/global.rst, "Rational form of the fiber")."""
     f0 = {str(s): v.xreplace({B: spy.Integer(0)}) for s, v in f.items()}
     ic = {str(s): starts.get(s, s) for s in f}
     # a known input is a chain of jets with free starts: the leading coefficient must not read them
@@ -190,21 +190,23 @@ def _start_power(x, al, B, f, g, tr, starts, states, ins, leaves, rewrites, take
 
 
 def terms_of_states(odes, observables):
-    """Whether a non-rational term of the model reads a state."""
+    """Whether a non-rational term of the model depends on a state."""
     states = {spy.Symbol(x) for x in odes}
     exprs = [model_sympify(str(v)) for v in list(odes.values()) + list(dict(observables).values())]
     return any(a.free_symbols & states for e in exprs for a in spy.preorder_traversal(e) if _non_rational(a))
 
 
 def relax(odes, observables, trafo, coords, inputs=(), positive=True):
-    """The relaxed model as {"odes", "observables", "trafo", "leaves", "dropped", "positive", "rewrites"}.
+    """The relaxed model as {"odes", "observables", "trafo", "leaves", "dropped", "positive", "rewrites", "inputs",
+    "known"}.
 
     A term phi(psi) of the states (exp, log, a power with a non-integer exponent) is W*nu for exp and powers, W + nu
-    for log, with nu a new state that starts at 1 (0 for log), so that nu = exp(psi - psi0), (b/b0)^mu or
+    for log, with nu a new state with start 1 (0 for log), so that nu = exp(psi - psi0), (b/b0)^mu or
     log(psi/psi0), and W = phi(psi0) a new coordinate. A term of the coordinates alone is a new coordinate P. A
-    coordinate that no equation reads afterwards and that one P or W determines on the positive reals is dropped. A
-    known input inside a term becomes a state with a known start and a new known input as rate. A ValueError names
-    a term that cannot be rewritten."""
+    coordinate that occurs in no equation afterwards and is determined on the positive reals by one P or W is dropped.
+    A known input inside a term becomes a state with a known start and a new known input as rate. A ValueError names a
+    term that cannot be rewritten.
+    """
     taken = {str(s) for s in coords} | set(odes) | set(observables) | set(inputs)
     f = {spy.Symbol(x): model_sympify(v) for x, v in odes.items()}
     g = {y: model_sympify(v) for y, v in observables.items()}
@@ -401,21 +403,55 @@ def relax(odes, observables, trafo, coords, inputs=(), positive=True):
     }
 
 
-def scalings_keep_leaves(symmetries, leaves, dropped):
+def _start_reads(leaves, dropped):
+    """The names on which the starts of the leaves without an absorbed coordinate depend, a dropped coordinate replaced
+    by the constant P that determines it and the other coordinates of P."""
+    at = {lf["name"]: lf for lf in leaves}
+    todo = [str(s) for lf in leaves if lf["absorbs"] is None for s in lf["value"].free_symbols]
+    out, seen = set(), set()
+    while todo:
+        c = todo.pop()
+        if c in seen:
+            continue
+        seen.add(c)
+        if c not in dropped:
+            out.add(c)
+            continue
+        out.add(dropped[c])
+        todo += [str(s) for s in at[dropped[c]]["value"].free_symbols]
+    return out
+
+
+def _is_positive(x, positive):
+    return positive is True or str(x) in {str(p) for p in positive or ()}
+
+
+def _signed_scaled(rows, cols, additive, positive):
+    """The first coordinate not positive on the domain that the scalings with the weights `rows` multiply by a factor
+    other than one at some complex parameters that fix the leaves `cols`, the leaves `additive` shifted; None if no such
+    coordinate exists."""
+    M = spy.Matrix([[model_sympify(str(w.get(n, 0))) for n in cols] for w in rows])
+    inv = M.inv()
+    for x in sorted({k for w in rows for k in w} - set(cols)):
+        if _is_positive(x, positive):
+            continue
+        # the factor is one at all of them where the weights are an integer combination of those of the leaves
+        comb = inv * spy.Matrix([model_sympify(str(w.get(x, 0))) for w in rows])
+        if any(n not in additive and not spy.cancel(a).is_Integer for n, a in zip(cols, comb)):
+            return x
+    return None
+
+
+def scalings_keep_leaves(symmetries, leaves, dropped, positive=True):
     """None if each orbit of the continuous directions of the relaxed model meets the starts of the leaves in a
-    connected set, else the reason: every direction that moves a leaf W is exact, a scaling or a constant shift of the
-    leaves it moves, and moves no coordinate the starts read, the weights or shifts on these leaves form an
-    invertible matrix, and no direction moves a coordinate read by the start of a leaf that none of them moves."""
-
-    def reads(lfs):
-        out = set()
-        for lf in lfs:
-            out |= {str(s) for s in lf["value"].free_symbols}
-        # a coordinate replaced by a constant term P is a coordinate of the relaxed model
-        return out - set(dropped)
-
+    connected set, else the reason. The conditions are: every direction that moves a leaf W is exact, is a scaling or a
+    constant shift of the leaves it moves, and moves no coordinate on which the starts depend; the weights or shifts on
+    these leaves form an invertible matrix; no direction moves a coordinate in the start of a leaf that none of them
+    moves. The orbits are those of real parameters: a coordinate not in `positive` may be scaled only by a factor that
+    is determined by the leaves over the complex numbers as well."""
     names = {lf["name"] for lf in leaves if lf["absorbs"] is None}
-    every = reads(leaves)
+    every = _start_reads(leaves, dropped)
+    every |= {str(s) for lf in leaves for s in lf["value"].free_symbols} - set(dropped)
     rows, moved = [], set()
     for s in symmetries:
         sup = set(s.get("support") or [])
@@ -424,7 +460,7 @@ def scalings_keep_leaves(symmetries, leaves, dropped):
         gen = s.get("generator") or {}
         if s.get("level") != "exact":
             return f"the direction on {', '.join(sorted(sup))} that moves a new coordinate is not exact"
-        if s.get("type") == "scaling":
+        if s.get("weights") is not None:
             rows.append(s.get("weights") or {})
         elif all(model_sympify(str(gen.get(n, 0))).is_number for n in sup & names):
             # a translation of the leaves it moves, with a log leaf in place of the log of a scaled one
@@ -440,7 +476,13 @@ def scalings_keep_leaves(symmetries, leaves, dropped):
         or spy.Matrix([[model_sympify(str(w.get(n, 0))) for n in cols] for w in rows]).rank() < len(cols)
     ):
         return "the weights or shifts on the new coordinates they move are no invertible matrix"
-    still = reads([lf for lf in leaves if lf["absorbs"] is None and lf["name"] not in moved])
+    if rows:
+        additive = {lf["name"] for lf in leaves if lf["kind"] == "log" or isinstance(lf["value"], spy.log)}
+        x = _signed_scaled(rows, cols, additive, positive)
+        if x is not None:
+            return f"a scaling moves {x}, not positive on the domain, by a factor the new coordinates do not determine"
+    kept = {lf["name"] for lf in leaves if lf["absorbs"] is None and lf["name"] in moved}
+    still = _start_reads([lf for lf in leaves if lf["name"] not in kept], dropped)
     for s in symmetries:
         hit = set(s.get("support") or []) & still
         if hit:
@@ -449,16 +491,13 @@ def scalings_keep_leaves(symmetries, leaves, dropped):
 
 
 def _orbit_rates(symmetries, leaves, dropped):
-    """(reason, fields, rates): the exact directions that move a leaf W or a coordinate a start reads, as fields
-    {symbol: component}, and per leaf the rates X(c_W) at which each changes c_W = Lambda(W) - Lambda(omega_W(theta)),
+    """(reason, fields, rates): the exact directions that move a leaf W or a coordinate in a start, as fields
+    {symbol: component}, and per leaf the rates X(c_W) of c_W = Lambda(W) - Lambda(omega_W(theta)) along each field,
     Lambda the logarithm for a product leaf and the identity for a log leaf; the reason where the directions are not
     exact or do not commute."""
     rows = [lf for lf in leaves if lf["absorbs"] is None]
     names = {lf["name"] for lf in rows}
-    every = set()
-    for lf in rows:
-        every |= {str(x) for x in lf["value"].free_symbols}
-    every -= set(dropped)
+    every = _start_reads(leaves, dropped)
     fields = []
     for s in symmetries:
         sup = set(s.get("support") or [])
@@ -477,6 +516,9 @@ def _orbit_rates(symmetries, leaves, dropped):
             for x in set(X) | set(Y):
                 if spy.simplify(_apply(X, Y.get(x, 0)) - _apply(Y, X.get(x, 0))) != 0:
                     return "the directions that move the new coordinates or their starts do not commute", [], []
+    fields, why = _with_dropped(fields, leaves, dropped)
+    if why is not None:
+        return why, [], []
     rates = []
     for lf in rows:
         W, w = spy.Symbol(lf["name"]), lf["value"]
@@ -485,15 +527,59 @@ def _orbit_rates(symmetries, leaves, dropped):
     return None, fields, rates
 
 
+def _with_dropped(fields, leaves, dropped):
+    """(fields, reason): each field with the components of the dropped coordinates, X(c) = (X(P) - sum of dP/dd X(d))
+    / (dP/dc), d the other coordinates of P; the reason where dropped coordinates determine each other."""
+    at = {lf["name"]: lf["value"] for lf in leaves}
+    todo = {spy.Symbol(c): spy.Symbol(P) for c, P in dropped.items()}
+    out = [dict(X) for X in fields]
+    while todo:
+        c = next((c for c, P in todo.items() if not (at[str(P)].free_symbols - {c}) & set(todo)), None)
+        if c is None:
+            return fields, "the coordinates replaced by new coordinates determine each other"
+        P = todo.pop(c)
+        e = at[str(P)]
+        for X in out:
+            v = X.get(P, spy.Integer(0)) - sum(
+                (spy.diff(e, d) * X.get(d, 0) for d in e.free_symbols - {c}), spy.Integer(0)
+            )
+            if v != 0:
+                X[c] = spy.simplify(v / spy.diff(e, c))
+    return out, None
+
+
+def _real_orbits(fields, positive):
+    """None if two points of the domain on one orbit over the complex numbers lie on one orbit over the real ones, else
+    the reason: each component is free of the moved coordinates (a shift) or a positive coordinate times such a
+    factor (a scaling)."""
+    moved = {x for X in fields for x in X}
+    for X in fields:
+        for x, v in X.items():
+            if not v.free_symbols & moved:
+                continue
+            if spy.cancel(v / x).free_symbols & moved:
+                return f"a direction moves {x} neither by a scaling nor by a shift"
+            if not _is_positive(x, positive):
+                return f"a scaling moves {x}, not positive on the domain"
+    return None
+
+
+def _moves_dropped(fields, dropped):
+    return any(spy.Symbol(c) in X for X in fields for c in dropped)
+
+
 def _apply(X, e):
     return spy.together(sum((v * spy.diff(e, x) for x, v in X.items()), spy.Integer(0)))
 
 
-def affine_on_orbits(symmetries, leaves, dropped):
+def affine_on_orbits(symmetries, leaves, dropped, positive=True):
     """None if each orbit of the continuous directions of the relaxed model meets the starts of the leaves in a
-    connected set, else the reason: the directions of _orbit_rates() change each c_W at a rate they do not move;
-    then c is affine in the group parameters on every orbit, and the solutions of c = 0 form an affine subspace."""
+    connected set, else the reason. The condition is that the rate of each c_W along the directions of _orbit_rates() is
+    invariant under them; then c is affine in the group parameters on every orbit, and the solutions of c = 0 form an
+    affine subspace. The orbits are those of real parameters (_real_orbits())."""
     why, fields, rates = _orbit_rates(symmetries, leaves, dropped)
+    if why is None:
+        why = _real_orbits([{x: v for x, v in X.items() if str(x) not in dropped} for X in fields], positive)
     if why is not None:
         return why
     for row in rates:
@@ -504,8 +590,8 @@ def affine_on_orbits(symmetries, leaves, dropped):
 
 
 def _sign_on_orthant(e, syms):
-    """+1 or -1 where the rational function e has this sign wherever the symbols are positive, by the signs of the
-    coefficients of numerator and denominator; else 0."""
+    """+1 or -1 where the rational function e has this sign for all positive values of the symbols, determined from the
+    signs of the coefficients of numerator and denominator; else 0."""
     num, den = spy.fraction(spy.together(e))
     out = 1
     for p in (num, den):
@@ -516,6 +602,8 @@ def _sign_on_orthant(e, syms):
                 return 0
             out *= 1 if p > 0 else -1
             continue
+        if not p.is_polynomial(*p.free_symbols):
+            return 0
         cs = spy.Poly(spy.expand(p), *sorted(p.free_symbols, key=str)).coeffs()
         if all(c > 0 for c in cs):
             continue
@@ -527,24 +615,43 @@ def _sign_on_orthant(e, syms):
 
 
 def monotone_on_orbits(symmetries, leaves, dropped, positive, limit=5000):
-    """None if each orbit of the continuous directions of the relaxed model meets the starts of the leaves in one point
-    at most, else the reason. The directions of _orbit_rates() are scalings or shifts, so their orbits are images of
-    R^r; where r of the conditions c_W, with signs, have a matrix of rates X_i(c_W) whose principal minors are positive
-    wherever the coordinates they read are positive, t -> c(g_t q) is injective on R^r (Gale and Nikaido)."""
+    """None if each orbit of the continuous directions of the relaxed model meets the starts of the leaves in at most
+    one point, else the reason. The directions of _orbit_rates() are scalings or shifts, no positive coordinate with two
+    shifts, so the part of an orbit in the domain is the image of a box of R^r. If r of the conditions c_W, with
+    signs, have a matrix of rates X_i(c_W) whose principal minors are positive for all positive values of the
+    coordinates in them, t -> c(g_t q) is injective on the box (Gale and Nikaido)."""
     why, fields, rates = _orbit_rates(symmetries, leaves, dropped)
     if why is not None:
         return why
     if not fields:
         return None
+    if _moves_dropped(fields, dropped) and any(
+        {str(s) for s in lf["value"].free_symbols} & set(dropped) for lf in leaves if lf["absorbs"] is None
+    ):
+        return "a direction moves a replaced coordinate that the start of a new coordinate reads"
+    fields = [{x: v for x, v in X.items() if str(x) not in dropped} for X in fields]
+    why = _real_orbits(fields, positive)
+    if why is not None:
+        return why
     for X in fields:
         for x, v in X.items():
             if not (v.is_number or (v / x).is_number):
                 return "a direction that moves a new coordinate or a start is neither a scaling nor a shift"
+    # the parameters that keep the orbit in the domain form a box only if no positive coordinate has two shifts
+    shifted = [x for X in fields for x, v in X.items() if v.is_number and v != 0]
+    held = None if positive is True else {str(p) for p in positive or ()}
+    if held is not None and any(not p.isidentifier() for p in held):
+        return "the domain holds an expression declared positive"
     rows = [lf for lf in leaves if lf["absorbs"] is None]
-    pos = {spy.Symbol(lf["name"]) for lf in rows if lf["kind"] != "log"}
+    # the start of a logarithm takes both signs
+    signed = {spy.Symbol(lf["name"]) for lf in leaves if lf["kind"] == "log" or isinstance(lf["value"], spy.log)}
+    pos = {spy.Symbol(lf["name"]) for lf in rows}
     pos |= {x for row in rates for e in row for x in e.free_symbols} if positive is True else set()
     if positive is not True:
         pos |= {spy.Symbol(str(p)) for p in positive or ()}
+    pos -= signed
+    if any(shifted.count(x) > 1 and (x in pos or positive is True) and x not in signed for x in shifted):
+        return "two shifts move one positive coordinate"
     r = len(fields)
     sign = {(j, i): _sign_on_orthant(rates[j][i], pos) for j in range(len(rates)) for i in range(r)}
     tried = 0
@@ -599,10 +706,10 @@ def keeps_leaves(sigma, leaves, dropped):
 
 
 def private_leaves(leaves, coords):
-    """Whether every leaf has a coordinate that no other leaf reads and on which the leaf is transcendental over the
-    rational functions of it: the exponent of exp(psi0), the argument of log(psi0), the exponent of b0^mu with b0 not
-    reading it. Then the leaves are algebraically independent over the rational functions of the coordinates, by
-    induction on the leaves (docs/method/global.rst, "Rational form of the fiber")."""
+    """Whether every leaf has a coordinate that occurs in no other leaf and in which the leaf is transcendental over the
+    rational functions of this coordinate: in the exponent of exp(psi0), the argument of log(psi0), or the exponent of
+    b0^mu with b0 free of it. Then the leaves are algebraically independent over the rational functions of the
+    coordinates, by induction on the leaves (docs/method/global.rst, "Rational form of the fiber")."""
     cs = {spy.Symbol(c) for c in coords}
     vals = [lf["value"] for lf in leaves]
     for k, w in enumerate(vals):
@@ -623,7 +730,7 @@ def private_leaves(leaves, coords):
 
 def independent_leaves(leaves, coords, seed=0):
     """Whether the Jacobian of the exponents of the leaves (psi0 of exp(psi0), mu*log(b0) of b0^mu, and log(psi0))
-    in the coordinates has full rank at a random rational point, the logarithms of the bases read as new symbols."""
+    in the coordinates has full rank at a random rational point, the logarithms of the bases treated as new symbols."""
     rng = random.Random(seed)
     cs = [spy.Symbol(c) for c in coords]
     lam = {}

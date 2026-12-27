@@ -13,7 +13,6 @@ from .charts import (
     _log_param_denominators,
     _log_param_sub,
     _log_params_only_in_atoms,
-    _power_exponent,
     _split_power_bases,
     _strip_log_obs,
 )
@@ -24,6 +23,7 @@ from .parse import (
     _make_local_parse,
     _NotRationalError,
     _read_equations,
+    cleared,
 )
 from .recast import (
     SeriesCos,
@@ -55,17 +55,31 @@ _OP_SPOW = 10
 
 
 class StartPow(spy.Function):
-    """base^n of a state that starts at 0, which the kernel expands in t and (c t^k)^n."""
+    """base^n of a state that starts at 0, expanded by the kernel in t and (c t^k)^n."""
 
     nargs = 2
 
 
+def _monomial_exponent(ex):
+    """(c0, c, n) of an exponent c0 + c*n with c0, c rational and n a monomial in symbols, else None."""
+    c0, rest = ex.as_coeff_Add()
+    c, n = rest.as_coeff_Mul()
+    if not (c0.is_Rational and c.is_Rational and n.free_symbols):
+        return None
+    factors = n.args if n.is_Mul else (n,)
+    if not all(f.is_Symbol or (f.is_Pow and f.base.is_Symbol and f.exp.is_Integer and f.exp > 0) for f in factors):
+        return None
+    return c0, c, n
+
+
 def _start_powers(per_cond, S, fixed_names, blocked):
     """`per_cond` with every free power base^(c0 + c*n) of a state that starts at 0 in every condition as
-    base^c0 * StartPow(base, n)^c, and None; or (None, why) where such a power is not supported."""
+    base^c0 * StartPow(base, n)^c, n a monomial in the coordinates, and None; or (None, why) if such a power
+    is not supported. The exponents are checked per condition, since each condition is one trajectory."""
     states = {str(X) for X in S}
-    exps, at_zero, at_other = {}, set(), set()
+    exps, at_zero, at_other = [], set(), set()
     for f_c, g_c, ic_c, _f_ss in per_cond:
+        exps.append({})
         for e in list(f_c) + list(g_c):
             for pw in spy.sympify(e).atoms(spy.Pow):
                 if pw.exp.is_number or not pw.base.is_Symbol or str(pw.base) not in states:
@@ -75,7 +89,7 @@ def _start_powers(per_cond, S, fixed_names, blocked):
                     at_zero.add(b)
                 else:
                     at_other.add(b)
-                exps.setdefault(b, set()).add(pw.exp)
+                exps[-1].setdefault(b, set()).add(pw.exp)
     # events, segment times and resting starts keep the recast, which needs a start other than 0
     if not at_zero or blocked:
         return per_cond, None
@@ -85,38 +99,40 @@ def _start_powers(per_cond, S, fixed_names, blocked):
             "the state %s starts at 0 in one condition and not in another, and a free power of it "
             "is expanded differently at a start of 0; analyze the conditions separately" % mixed[0]
         )
-    sym_of, owner = {}, {}
-    for b in sorted(at_zero):
-        ns = set()
-        for ex in exps[b]:
-            cn = _power_exponent(ex)
-            if cn is None or not (cn[0].is_Integer and cn[0] >= 0 and cn[1].is_Integer and cn[1] > 0):
+    for cond in exps:
+        owner = {}
+        for b in sorted(set(cond) & at_zero):
+            ns = set()
+            for ex in cond[b]:
+                cn = _monomial_exponent(ex)
+                if cn is None or not (cn[0].is_Integer and cn[0] >= 0 and cn[1].is_Integer and cn[1] > 0):
+                    return None, (
+                        "the power %s^(%s) of a state that starts at 0 is supported as %s^(c0 + c*n) with "
+                        "integers c0 >= 0, c > 0 and a monomial n in the parameters" % (b, ex, b)
+                    )
+                ns.add(cn[2])
+            if len(ns) > 1:
+                return None, "the state %s starts at 0 and has powers with several free exponents" % b
+            n = ns.pop()
+            bad = sorted(str(x) for x in n.free_symbols if str(x) in fixed_names or str(x) in states)
+            if bad:
                 return None, (
-                    "the power %s^(%s) of a state that starts at 0 is supported as %s^(c0 + c*n) with "
-                    "integers c0 >= 0, c > 0 and a parameter n" % (b, ex, b)
+                    "the exponent %s of the state %s, which starts at 0, must be a monomial in coordinates; "
+                    "%s is a fixed value or a state" % (n, b, bad[0])
                 )
-            ns.add(cn[2])
-        if len(ns) > 1:
-            return None, "the state %s starts at 0 and has powers with several free exponents" % b
-        n = ns.pop()
-        if str(n) in fixed_names or str(n) in states:
-            return None, (
-                "the exponent %s of the state %s, which starts at 0, must be a coordinate, "
-                "not a fixed value or a state" % (n, b)
-            )
-        if n in owner:
-            return None, (
-                "the free exponent %s is the exponent of %s and %s, which both start at 0; "
-                "their powers are not independent functions of t" % (n, owner[n], b)
-            )
-        owner[n] = b
-        sym_of[b] = n
+            # distinct monomials have exponents linearly independent with 1, so the powers are independent
+            if n in owner:
+                return None, (
+                    "the free exponent %s is the exponent of %s and %s, which both start at 0; "
+                    "their powers are not independent functions of t" % (n, owner[n], b)
+                )
+            owner[n] = b
 
     def sub(e):
         def repl(pw):
-            if pw.exp.is_number or str(pw.base) not in sym_of:
+            if pw.exp.is_number or str(pw.base) not in at_zero:
                 return pw
-            c0, c, n = _power_exponent(pw.exp)
+            c0, c, n = _monomial_exponent(pw.exp)
             return pw.base**c0 * StartPow(pw.base, n) ** c
 
         return spy.sympify(e).replace(lambda x: x.is_Pow, repl)
@@ -167,11 +183,6 @@ def _emit_tape_shared(fexpr, gexpr, slot_of, base, allow_sqrt=False):
             s = emit(_OP_CONST, 0, 0, int(e), 1)
         elif e.is_Rational:
             s = emit(_OP_CONST, 0, 0, int(e.p), int(e.q))
-        elif e.is_Float:
-            r = spy.nsimplify(e, rational=True)
-            if not r.is_Rational:
-                r = spy.Rational(e)
-            s = emit(_OP_CONST, 0, 0, int(r.p), int(r.q))
         elif e.is_Add:
             args = list(e.args)
             s = build(args[0])
@@ -219,7 +230,8 @@ def _emit_tape_shared(fexpr, gexpr, slot_of, base, allow_sqrt=False):
 
 
 def _compose_t0_events(ic_map, t0evs, pval, subs_map):
-    """Apply a segment's t0 events in place: x0 = E(x_ss), f = 0 stays on x_ss, values see the pre-event states."""
+    """Apply a segment's t0 events in place: x0 = E(x_ss), f = 0 remains imposed on x_ss, and event values
+    depend on the pre-event states."""
     pre = dict(ic_map)
     for e in t0evs or []:
         Xv = spy.Symbol(str(e["var"]))
@@ -319,7 +331,7 @@ def _str_memo():
 
 
 def _zero_powers(e, positive):
-    """0^n replaced by 0 where the exponent n is positive on the declared domain."""
+    """`e` with 0^n replaced by 0 if the exponent n is positive on the declared domain."""
 
     def pos(x):
         sub = {
@@ -338,7 +350,7 @@ def _zero_powers(e, positive):
 
 
 def _unmarked(e, S):
-    """`e` with every pre_state() symbol as the state of S it stands for."""
+    """`e` with every pre_state() symbol replaced by the state of S it denotes."""
     sym_of = {str(x): x for x in S}
     return e.xreplace(
         {x: sym_of.get(nm, spy.Symbol(nm)) for x in e.free_symbols if (nm := pre_state_name(x)) is not None}
@@ -346,7 +358,7 @@ def _unmarked(e, S):
 
 
 def _reads_states(e, S):
-    """Whether e holds exp(), log() or a non-integer power of an expression in the states S."""
+    """Whether e contains exp(), log() or a non-integer power of an expression in the states S."""
     e, states = spy.sympify(e), set(S)
     return any(
         a.free_symbols & states for a in e.atoms(spy.exp, spy.log, spy.Pow) if not (a.is_Pow and a.exp.is_Integer)
@@ -354,7 +366,7 @@ def _reads_states(e, S):
 
 
 def _power_events(ev_per, power_recast, S):
-    """`ev_per` with the states E = base^n and L = log(base) of the power recast moved by the events on the base."""
+    """`ev_per` with the states E = base^n and L = log(base) of the power recast updated by the events on the base."""
     sym_of = {str(x): x for x in S}
     out = []
     for evs in ev_per:
@@ -403,8 +415,11 @@ def compile_observability_tape_multi(
     const_states=None,
     positive=True,
     condition_chain=None,
+    condition_rest_model=None,
 ):
-    """Per-condition observability tapes over shared coordinates, without `const_states`, or {'ok': False, ...}."""
+    """Per-condition observability tapes over shared coordinates, without `const_states`, or {'ok': False, ...};
+    `condition_rest_model` contains per condition None or {state: balance}, the balances of the resting solve in place
+    of the right-hand sides, None for a state held at zero."""
     if not state.env("NOSHARED"):
         shared = shared_tape_compile(
             compile_observability_tape_multi,
@@ -430,6 +445,7 @@ def compile_observability_tape_multi(
                 const_states=const_states,
                 positive=positive,
                 condition_chain=condition_chain,
+                condition_rest_model=condition_rest_model,
             ),
         )
         if shared is not None:
@@ -463,6 +479,8 @@ def compile_observability_tape_multi(
     for d in condition_ic0:
         for k, v in dict(d).items():
             extra += [_s(k), _s(v)]
+    for d in condition_rest_model or []:
+        extra += [_s(v) for v in dict(d or {}).values() if v is not None]
     all_lines = model + observation + [l for o in obs_per_cond for l in o] + _as_list(parameters) + extra
     # symbol collection is order-insensitive and conditions repeat the same
     # trafo/IC strings, so tokenize each distinct line once
@@ -555,6 +573,10 @@ def compile_observability_tape_multi(
                 if _s(k) not in forcings:
                     subs_map_nf[ks] = pval(v)
         f_ss = [zero_powers(subs_memo(subs_memo(e, subs_map_nf), forc_zero)) for e in Srhs]
+        own = dict(condition_rest_model[c] or {}) if condition_rest_model and c < len(condition_rest_model) else {}
+        if own:
+            # the balances are given in the coordinates of the condition, with the inputs at zero
+            f_ss = [zero_powers(pval(own[_s(X)])) if own.get(_s(X)) is not None else e for X, e in zip(S, f_ss)]
         ic_c = {}
         for X in S:
             e = pval(ic0[_s(X)]) if _s(X) in ic0 else X
@@ -660,13 +682,24 @@ def compile_observability_tape_multi(
     )
     if why is not None:
         return {"ok": False, "why": why}
-    pairs = _detect_power_atoms(per_cond, S)
-    if pairs is None:
-        return {"ok": False, "nonrational": ["unsupported power form: base must be a symbol and exponent c*param"]}
-    if pairs:
-        S, per_cond, power_recast = _apply_power_recast(pairs, S, per_cond)
-        ev_per = _power_events(ev_per, power_recast, S[:n_s])
+    # a power b^(s*m) with a monomial exponent becomes E^m with E = b^s, a power of the state E recast in turn
+    while True:
+        pairs = _detect_power_atoms(per_cond, S)
+        if pairs is None:
+            return {
+                "ok": False,
+                "nonrational": [
+                    "unsupported power form: base must be a symbol and exponent a polynomial in parameters "
+                    "with rational coefficients"
+                ],
+            }
+        if not pairs:
+            break
+        S, per_cond, step = _apply_power_recast(pairs, S, per_cond)
+        ev_per = _power_events(ev_per, step, S[:n_s])
         n_s = len(S)
+        power_recast += step
+    if power_recast:
         if equilibrate:
             # a base with a linear turnover term is solved directly; otherwise the
             # balance is linear in E and it is "inverted": E is solved, base and L
@@ -1152,7 +1185,7 @@ def compile_observability_tape_multi(
                 else:
                     solve_s = [S[i] for i in range(n_real) if _s(S[i]) not in forcings]
                     fss_polys = [
-                        spy.expand(spy.fraction(spy.together(spy.sympify(f_ss[i])))[0])
+                        cleared(f_ss[i], f"the resting balance of {S[i]}")
                         for i in range(n_real)
                         if _s(S[i]) not in forcings
                     ]

@@ -2,9 +2,9 @@
 
 The fiber of the output coefficients is overdetermined. A square subsystem of coefficients with independent
 gradients is solved by parameter homotopies around random loops in the space of the values, starting from the
-known point; the points that also keep the other coefficients are proposed as points of the fiber. Each is then
+known point; the points that also preserve the other coefficients are proposed as points of the fiber. Each is then
 enclosed in a box with a unique zero of the square subsystem (docs/method/global.rst, "Monodromy and certified points").
-The numbers only propose: a map read from the points counts once it is proven exactly."""
+The numerical results are proposals only: a map derived from the points is accepted only after an exact proof."""
 
 import itertools
 from fractions import Fraction
@@ -97,7 +97,7 @@ class _Batch:
 
 def _flat(ys, orders, gap, free):
     """The coefficients of the observables as one list, coefficient k of observable j up to orders[j], each with
-    the coefficients in eps up to `gap`; the rows of copies with a free start are left out."""
+    the coefficients in eps up to `gap`; the rows of copies with a free start are omitted."""
     out, index = [], []
     for j, y in enumerate(ys):
         if j in free:
@@ -111,7 +111,7 @@ def _flat(ys, orders, gap, free):
 
 def coefficients(series, X, orders, gap=0, jac=True):
     """(values (P, M), Jacobian (P, M, n) or None, index) of the output coefficients at the rows of X (P, n),
-    complex; None where a point of the batch meets a pole."""
+    complex; None where a point of the batch is a pole."""
     X = np.atleast_2d(np.asarray(X, dtype=complex))
     P, n = X.shape
     eye = np.eye(n, dtype=complex)
@@ -136,7 +136,7 @@ def coefficients(series, X, orders, gap=0, jac=True):
 
 class _System:
     """The fiber at a base point: the square subsystem `rows` of the coefficients, solved for given values, and all
-    coefficients up to `orders`, which a point of the fiber keeps."""
+    coefficients up to `orders`, which are preserved by every point of the fiber."""
 
     def __init__(self, series, orders, rows, base, gap=0):
         self.series, self.orders, self.gap = series, list(orders), gap
@@ -191,7 +191,7 @@ def _solve(J, r):
 
 
 def _eval_safe(F, X):
-    """F at the rows of X, row by row where the batch meets a pole: (values, Jacobian, ok)."""
+    """F at the rows of X, evaluated row by row where the batch contains a pole: (values, Jacobian, ok)."""
     got = F(X)
     if got is not None:
         return got[0], got[1], np.ones(len(X), dtype=bool)
@@ -208,8 +208,8 @@ def _eval_safe(F, X):
 
 def track(F, X0, wa, wb, meter=None, weight=1):
     """The end points at w = wb of the paths of F(x) = w from the points X0 at w = wa along the segment, by an
-    Euler predictor and a Newton corrector with step control; a row of NaN where a path fails or stops at the cap
-    of `meter`, which counts `weight` units per step of all paths at once."""
+    Euler predictor and a Newton corrector with step control; a row of NaN where a path fails or is terminated by the
+    cap of `meter`, which counts `weight` units per joint step of all paths."""
     meter = meter or work.unlimited()
     X = np.array(X0, dtype=complex)
     P = len(X)
@@ -252,7 +252,7 @@ def track(F, X0, wa, wb, meter=None, weight=1):
 
 
 def _newton(F, X, w, steps=6):
-    """Newton steps on F(x) = w from the rows of X, a row of NaN where a step fails."""
+    """The result of Newton steps on F(x) = w from the rows of X, a row of NaN where a step fails."""
     for _ in range(steps):
         v, J, ok = _eval_safe(F, X)
         step = _solve(np.where(ok[:, None, None], J, np.eye(J.shape[1])), np.where(ok[:, None], v - w, 0))
@@ -267,10 +267,10 @@ def _new(points, x, tol=1e-6):
 
 
 def monodromy(system, rng, meter, target=None, stall=5, cap=400):
-    """(fiber, square): the points of the square subsystem of `system` found by loops w0 -> w1 -> w2 -> w0 in the
-    space of the values from the base point, and those among them that keep every coefficient up to the orders of
-    the system. Stops after `stall` loops without a new point, at `cap` points, at `target` points of the fiber
-    or at the cap of `meter` on the work of the steps of the paths (_step_work())."""
+    """(fiber, square): `square` the points of the square subsystem of `system` obtained by loops w0 -> w1 -> w2 -> w0
+    in the space of the values from the base point, `fiber` those among them that preserve every coefficient up to the
+    orders of the system. The computation ends after `stall` loops without a new point, at `cap` points, at `target`
+    points of the fiber or at the cap of `meter` on the work of the steps of the paths (_step_work())."""
     n = system.n
     F = system.square
     w0 = system.target
@@ -313,7 +313,7 @@ def _step_work(system):
 
 def rur_points(fib, point, digits=40):
     """The complex points of the fiber at the rational `point`, coordinates in the order of the series, from the
-    rational parametrization of msolve over Q per block, the roots taken numerically; None on failure."""
+    rational parametrization of msolve over Q per block, the roots computed numerically; None on failure."""
     import mpmath
 
     from .discrete import FiberTooLargeError
@@ -548,8 +548,8 @@ def _ivalues(series, cv, orders, gap, rows):
 
 
 def square_rows(series, orders, gap, x):
-    """n rows of the coefficients up to `orders` with independent gradients at x, chosen by a pivoted QR
-    decomposition of the Jacobian with rows of unit norm: the best conditioned square subsystem it finds."""
+    """n rows of the coefficients up to `orders` with independent gradients at x, selected for a well-conditioned
+    square subsystem by a pivoted QR decomposition of the Jacobian with rows of unit norm."""
     import scipy.linalg as sl
 
     got = coefficients(series, np.asarray(x)[None, :], orders, gap)
@@ -568,7 +568,7 @@ def krawczyk(series, orders, gap, rows, base, x, radius):
     """The box around x (complex, one entry per coordinate) with the given radius per coordinate, as
     [((re_lo, re_hi), (im_lo, im_hi))], if the Krawczyk operator proves a unique zero of the square subsystem
     c_rows(x') = c_rows(base) in it, else None; `rows` index the coefficients up to `orders` as coefficients()
-    lists them, and `base` holds rationals."""
+    lists them, and the entries of `base` are rational."""
     n = len(series.cs)
     _IDual.n = n
     tb = _ivalues(series, [_IDual(_Rect.const(Fraction(str(base[s])))) for s in series.cs], orders, gap, rows)
@@ -621,8 +621,8 @@ def krawczyk(series, orders, gap, rows, base, x, radius):
 
 
 def certify(series, orders, gap, base, x):
-    """The Krawczyk box of x on the square subsystem of square_rows(), trying radii from small to large; None if
-    none is proven."""
+    """The Krawczyk box of x on the square subsystem of square_rows() for the smallest radius with a proof among the
+    radii tested; None if no box is proven."""
     with np.errstate(all="ignore"):
         rows = square_rows(series, orders, gap, x)
         if rows is None:
@@ -659,8 +659,8 @@ def _nice(z, den=12, tol=1e-7):
 
 
 def _coordinate_forms(base, img, moved, syms):
-    """The images c*theta_j^e (e = 1, -1) and c*theta_j + d of the base point that reproduce the value of each
-    image coordinate, c and d Gaussian rationals; per coordinate a list of sympy expressions."""
+    """The images c*theta_j^e (e = 1, -1) and theta_i + d of the base point that reproduce the value of each image
+    coordinate, c and d Gaussian rationals; per coordinate a list of sympy expressions."""
     out = []
     for i, z in enumerate(img):
         forms = []
@@ -681,8 +681,8 @@ def _coordinate_forms(base, img, moved, syms):
 
 
 def read_maps(system, points, rng, meter, cap=64):
-    """Maps sigma with sigma(base) at one of `points` whose image coordinates are c*theta_j^(+-1) or theta_i + d,
-    that keep the coefficients at two further random points within the tolerance; sympy dicts."""
+    """Maps sigma with sigma(base) equal to one of `points` whose image coordinates are c*theta_j^(+-1) or theta_i + d
+    and that preserve the coefficients at two further random points within the tolerance, as sympy dicts."""
     syms = list(system.series.cs)
     base = system.base
     maps = []
@@ -708,7 +708,7 @@ def read_maps(system, points, rng, meter, cap=64):
 
 
 def _keeps(system, sig, rng, points=2):
-    """Whether the map `sig` keeps the coefficients of `system` at `points` random points within _TOL."""
+    """Whether the map `sig` preserves the coefficients of `system` at `points` random points within _TOL."""
     syms = list(system.series.cs)
     f = spy.lambdify(syms, [sig[s] for s in syms], "numpy")
     for _ in range(points):
@@ -724,11 +724,11 @@ def _keeps(system, sig, rng, points=2):
 
 
 def propose(series, fib, meter=None, target=None):
-    """{"points", "square", "source", "certified", "boxes", "base", "why"} and the maps read from the points
+    """{"points", "square", "source", "certified", "boxes", "base", "why"} and the maps derived from the points
     (unproven): the points of the fiber at a random rational point, by monodromy where the square subsystem has
-    at most _SQUARE points modulo a prime, and where it stops short of the count `target`, from the rational
-    parametrization of msolve over Q; those enclosed in disjoint Krawczyk boxes. The paths stop at the cap
-    monodromy_products of work.CAPS on the work of their steps (_step_work()), or of `meter`."""
+    at most _SQUARE points modulo a prime, and from the rational parametrization of msolve over Q where monodromy
+    yields fewer points than the count `target`; those enclosed in disjoint Krawczyk boxes. The work of the steps of
+    the paths (_step_work()) is limited by the cap monodromy_products of work.CAPS, or by that of `meter`."""
     from .discrete import Fiber, complex_count
 
     meter = meter or work.Meter("the monodromy", work.CAPS["monodromy_products"], "term products")
@@ -790,7 +790,7 @@ def propose(series, fib, meter=None, target=None):
 
 def proposals(series, fib, k, known, meter=None):
     """(info, maps): the result of propose() at the orders of the fiber `fib` and the proposed maps that are not in
-    `known`, where the group of the known maps has fewer points than the count `k` or no count exists; (None, [])
+    `known`, where the group of the known maps has fewer elements than the count `k` or no count exists; (None, [])
     otherwise."""
     from .discrete import _same_map, group
 

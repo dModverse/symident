@@ -12,11 +12,13 @@ import threading
 import time
 from fractions import Fraction
 
+import flint
 import numpy as np
 import sympy as spy
 
 from .. import _core, session
 from ..gfp import all_primes, rref_modp
+from ..sym.factor import cancel
 from . import ioproj, work
 
 # the largest number of unknown coefficients of a rational expression in the output coefficients
@@ -39,6 +41,10 @@ _SUBSYSTEM = 8
 _DENSE = 0.1
 # the steps along a chain of known states that the relations keep
 _CHAIN = 8
+# the units of work.budget() per term product of polynomials over Q, about as many products modulo p in the same time
+_EXACT_UNITS = 100
+# the most terms of all coefficients of a relation by elimination that enter as functions of the coordinates
+_PIN_TERMS = 50000
 # the largest group whose generators are expanded
 _GROUP = 8
 
@@ -48,24 +54,29 @@ _REL: dict = {}
 
 
 class _Factored:
-    """Quotients (N, {k: e}) = N / prod_k F_k^e of polynomials in the coordinates over a shared list F of monic
-    factors, without gcds: a sum takes the largest power of each factor, so that the denominators grow linearly
-    along a recursion."""
+    """Quotients (N, {k: e}) = N / prod_k F_k^e of polynomials in the coordinates over a shared list F of monic factors,
+    without gcds: the denominator of a sum contains the largest power of each factor, so that the denominators grow
+    linearly along a recursion."""
 
     def __init__(self, R, cs, params):
-        self.R, self.fac, self.at, self._pw = R, [], {}, {}
-        self.gens = R.gens
+        self.R, self.fac, self._pw = R, [], {}
+        self.gens = R.gens()
         self.pidx = [cs.index(s_) for s_ in params]
 
     def const(self, c):
         c = Fraction(c)
-        return (self.R.ground_new(self.R.domain.convert(c.numerator) / self.R.domain.convert(c.denominator)), {})
+        return (self.R.constant(flint.fmpq(c.numerator, c.denominator)), {})
 
     def zero(self):
-        return (self.R.zero, {})
+        return (self.R.constant(0), {})
+
+    def _times(self, a, b):
+        """The product of two polynomials, the term products charged to the meter of work.budget() before."""
+        work.charge(_EXACT_UNITS * len(a) * len(b))
+        return a * b
 
     def _poly(self, terms, idx):
-        out = self.R.zero
+        out = self.R.constant(0)
         for m, c in terms:
             t = self.const(c)[0]
             for j, e in zip(idx, m):
@@ -79,27 +90,26 @@ class _Factored:
         return (self._poly(terms, self.pidx), {})
 
     def start(self, num, den):
-        """num / den for polynomials {exponents: Fraction} in the coordinates; None where den is zero."""
+        """num / den for polynomials {exponents: Fraction} in the coordinates; None if den is zero."""
         idx = range(len(self.gens))
         d = self._poly(den.items(), idx)
         return None if not d else self.quo(self._poly(num.items(), idx), d)
 
     def factor(self, P):
-        P = P.monic()
-        if P not in self.at:
-            self.at[P] = len(self.fac)
+        P = P / P.leading_coefficient()
+        if P not in self.fac:
             self.fac.append(P)
-        return self.at[P]
+        return self.fac.index(P)
 
     def power(self, k, e):
         if (k, e) not in self._pw:
-            self._pw[(k, e)] = self.fac[k] ** e
+            self._pw[(k, e)] = self.fac[k] if e == 1 else self._times(self.power(k, e - 1), self.fac[k])
         return self._pw[(k, e)]
 
     def quo(self, n, d):
         """n / d for polynomials, d nonzero."""
-        c = self.R.domain.quo(self.R.domain.one, d.LC)
-        return (n * c, {}) if d.is_ground else (n * c, {self.factor(d): 1})
+        n = n / d.leading_coefficient()
+        return (n, {}) if d.is_constant() else (n, {self.factor(d): 1})
 
     def mul(self, a, b):
         if not a[0] or not b[0]:
@@ -107,7 +117,7 @@ class _Factored:
         e = dict(a[1])
         for k, x in b[1].items():
             e[k] = e.get(k, 0) + x
-        return (a[0] * b[0], e)
+        return (self._times(a[0], b[0]), e)
 
     def scale(self, a, c):
         return (a[0] * self.const(c)[0], a[1])
@@ -119,11 +129,11 @@ class _Factored:
         for _, e in terms:
             for k, x in e.items():
                 T[k] = max(T.get(k, 0), x)
-        out = self.R.zero
+        out = self.R.constant(0)
         for n, e in terms:
             for k, x in T.items():
                 if x - e.get(k, 0):
-                    n = n * self.power(k, x - e.get(k, 0))
+                    n = self._times(n, self.power(k, x - e.get(k, 0)))
             out = out + n
         return (out, T) if out else self.zero()
 
@@ -131,7 +141,7 @@ class _Factored:
         return not b[0]
 
     def div(self, a, b):
-        """a / b for b with a nonzero numerator: the numerator of b joins the factors."""
+        """a / b for b with a nonzero numerator: the numerator of b is added to the factors."""
         num, ea = self.quo(a[0], b[0])
         for k, x in a[1].items():
             ea[k] = ea.get(k, 0) + x
@@ -139,7 +149,7 @@ class _Factored:
             if ea.get(k, 0) >= x:
                 ea[k] -= x
             else:
-                num = num * self.power(k, x - ea.get(k, 0))
+                num = self._times(num, self.power(k, x - ea.get(k, 0)))
                 ea[k] = 0
         return (num, {k: x for k, x in ea.items() if x})
 
@@ -210,9 +220,9 @@ class _Modular:
 
 
 class _Taylor:
-    """The Taylor coefficients of the observables at the start of the first segment of a condition, in the
-    arithmetic `ar` (_Factored or _Modular), by the recursion D(x) x' = N(x) order by order, each monomial in the
-    states from one of lower degree: no symbolic derivative and no gcd."""
+    """The Taylor coefficients of the observables at the start of the first segment of a condition, in the arithmetic
+    `ar` (_Factored or _Modular), by the recursion D(x) x' = N(x) order by order, with each monomial in the states
+    computed from one of lower degree, without symbolic derivatives and gcds."""
 
     def __init__(self, series, ar, pi, order):
         self.ok, self.ar = False, ar
@@ -288,7 +298,7 @@ class _Taylor:
 
 def output_rows(series):
     """The indices of the rows of Series._outputs that are Taylor coefficients of an observable at the start of an
-    experiment: the first segment of each condition, without the copies that start free."""
+    experiment: the first segment of each condition, excluding the copies with a free start."""
     rows, i = [], 0
     for part in series.parts:
         for j, seg in enumerate(part["segs"]):
@@ -300,7 +310,7 @@ def output_rows(series):
 
 
 def _rat_recon(a, m):
-    """The rational number n/d with |n|, d <= sqrt(m/2) and n = a d mod m, None where there is none."""
+    """The rational number n/d with |n|, d <= sqrt(m/2) and n = a d mod m, None if no such number exists."""
     a %= m
     bound = math.isqrt(m // 2)
     r0, r1, s0, s1 = m, a, 0, 1
@@ -362,7 +372,23 @@ class _Outputs:
         return out
 
     def mod_many(self, pts, p):
-        """The coefficients at the points modulo p, one row each, and the rows at no pole."""
+        """The coefficients at the points modulo p, one row each, and a mask of the points at no pole, computed by
+        Series.numeric_batch() if it supports the model and by _Taylor otherwise."""
+        s = self.series
+        first = [part["segs"][0] for part in s.parts]
+        if (
+            p < 2**31
+            and s.given is None
+            and not s.inputs
+            and not s.start_powers
+            and not any(seg.get("free") or seg.get("on") is not None for seg in first)
+        ):
+            got = s.numeric_batch([[int(v) % p for v in x] for x in pts], self.order, 0, p)
+            ok = np.array([v is not None for v in got], dtype=bool)
+            if not ok.any():
+                return None, ok
+            rows = [[v[i][k][0] for i, k in self.index] if v is not None else [0] * len(self.index) for v in got]
+            return np.array(rows, dtype=np.int64).reshape(len(pts), len(self.index)), ok
         ar = _Modular(pts, p, self.series.cs, self.series.params)
         got = self._taylor(ar, self.order)
         if got is None:
@@ -377,7 +403,7 @@ class _Outputs:
         """(ring, factors, {index: quotient}) of the coefficients up to `order` as _Factored quotients in the
         coordinates; None at a pole."""
         if order not in self._exact:
-            R = spy.ring(",".join(f"t{i}" for i in range(len(self.series.cs))), spy.QQ)[0]
+            R = flint.fmpq_mpoly_ctx.get(tuple(f"t{i}" for i in range(len(self.series.cs))), "lex")
             F = _Factored(R, self.series.cs, self.series.params)
             out = self._taylor(F, order)
             self._exact[order] = None if out is None else (R, F, out)
@@ -385,10 +411,11 @@ class _Outputs:
 
 
 def generators(grp, syms):
-    """(alpha, F, traces, others): a function alpha of the coordinates with |G| distinct images under the group
-    `grp` (maps {symbol: expr}, the identity first), the functions F to prove in the field of the outputs, the
-    coordinates the group fixes and the coefficients of prod_g (Z - g(alpha)), the traces sum_g g(theta_i) of the
-    moved coordinates, which may help, and the other coordinates, to prove in F(alpha); None without alpha."""
+    """(alpha, F, traces, others): a function alpha of the coordinates with |G| distinct images under the group `grp`
+    (maps {symbol: expr}, the identity first), the functions F to be proven in the field of the outputs, the coordinates
+    the group fixes and the coefficients of prod_g (Z - g(alpha)), the traces sum_g g(theta_i) of the moved coordinates,
+    as optional functions, and the other coordinates, to be proven in F(alpha); None without alpha or if a coefficient
+    is not over Q."""
     k = len(grp)
     imgs = {s: [spy.cancel(g.get(s, s)) for g in grp] for s in syms}
     fixed = [s for s in syms if all(spy.cancel(v - s) == 0 for v in imgs[s])]
@@ -440,6 +467,44 @@ def generators(grp, syms):
         if not (t.numer.is_ground and t.denom.is_ground) and t not in F and t not in traces[:n_]
     ]
     return alpha, [f.as_expr() for f in F], [t.as_expr() for t in traces], [s for s in moved if s != alpha]
+
+
+def _affine(t, u):
+    """Whether t = c u + d with numbers c, d: then t and u generate the same field."""
+    if not u.free_symbols:
+        return False
+    x = next(iter(u.free_symbols))
+    c = spy.cancel(spy.diff(t, x) / spy.diff(u, x))
+    return not c.free_symbols and not spy.cancel(t - c * u).free_symbols
+
+
+def invariant_generators(grp, syms):
+    """(targets, moved): generators of the field fixed by the group `grp` (maps {symbol: expr}, the identity first)
+    besides the coordinates it fixes, the coefficients of prod_g (Z - g(alpha)) and the traces sum_g g(theta_i)
+    g(alpha)^j, j < |G|, of the other moved coordinates; and the moved coordinates. None if a generator is not over Q or
+    no alpha separates the group."""
+    got = generators(grp, syms)
+    if got is None:
+        return None
+    alpha, F, _, others = got
+    imgs = {s: [spy.cancel(g.get(s, s)) for g in grp] for s in syms}
+    moved = [s for s in syms if not all(spy.cancel(v - s) == 0 for v in imgs[s])]
+    if not moved:
+        return [], []
+    aims = [spy.cancel(alpha.xreplace({s: g.get(s, s) for s in syms})) for g in grp]
+    targets = []
+    for f in F:
+        if f not in syms and not any(_affine(f, u) for u in targets):
+            targets.append(f)
+    for s_ in others:
+        for j in range(len(grp)):
+            t = spy.cancel(spy.expand(sum(v * a**j for v, a in zip(imgs[s_], aims))))
+            if t.has(spy.I):
+                return None
+            if not t.free_symbols or t in syms or any(_affine(t, u) for u in targets):
+                continue
+            targets.append(t)
+    return targets, moved
 
 
 def _monomials(R, d):
@@ -494,7 +559,7 @@ class _Var:
     def __init__(self, name, c=None, expr=None, syms=()):
         self.name, self.c, self.expr = name, c, expr
         if expr is not None:
-            num, den = spy.fraction(spy.cancel(spy.together(expr)))
+            num, den = spy.fraction(cancel(spy.together(expr)))
             self.tn, self.td = _poly_terms(num, syms), _poly_terms(den, syms)
             self.num, self.den = num, den
             self.free = expr.free_symbols
@@ -531,8 +596,8 @@ class _Var:
 
 
 def _find(f, W, syms, outs, pool, d, stop, mons=None):
-    """(A, B) as text with f = A(W)/B(W) of total degree d, or on the monomials `mons` (lowest degree first),
-    proven by _check; None where none is found."""
+    """(A, B) as text with f = A(W)/B(W) of total degree d, or on the monomials `mons` (lowest degree first), proven by
+    _check; None if none is found."""
     target = _TARGETS.setdefault((f, tuple(syms)), _Var("f", expr=f, syms=syms))
     mons = mons or _monomials(len(W), d)
     U = 2 * len(mons)
@@ -555,9 +620,12 @@ def _find(f, W, syms, outs, pool, d, stop, mons=None):
         test.setdefault(p, [int(t) for t in M[0]])
         rows = np.hstack([M, M * ((-np.array(fvs, dtype=np.int64)) % p)[:, None] % p])
         work.tick(rows.shape)
-        ker = _core.io_kernel(np.ascontiguousarray(rows), p, ioproj._threads())
+        ker = ioproj.gf_kernel(np.ascontiguousarray(rows), p, ioproj._threads())
         piv, free = list(ker["pivots"]), list(ker["free"])
         if not free:
+            return None
+        # only a vector with B nonzero at the test point of the first prime expresses f: without one, none is found
+        if p == primes[0] and not _dot_test(ker["basis"], len(mons), test[p], p).any():
             return None
         key = (tuple(piv), tuple(free))
         basis = basis or key
@@ -586,9 +654,16 @@ def _find(f, W, syms, outs, pool, d, stop, mons=None):
     return None
 
 
+def _dot_test(basis, n, test, p):
+    """Per kernel vector the B part (entries from n on) times the row `test`, modulo p < 2^31."""
+    B = np.asarray(basis, dtype=np.int64)[:, n:] % p
+    t = np.asarray(test, dtype=np.int64) % p
+    return ((B @ (t >> 16)) % p * 65536 + B @ (t & 0xFFFF)) % p
+
+
 def _check(vec, mons, W, target, syms, outs):
-    """(A, B) of `vec` where A(W) den_f = num_f B(W) and B(W) != 0 hold as polynomials in the coordinates, over
-    shared factors of the denominators and without gcds; None otherwise."""
+    """(A, B) of `vec` if A(W) den_f = num_f B(W) and B(W) != 0 hold as polynomials in the coordinates, over shared
+    factors of the denominators and without gcds; None otherwise."""
     n = len(mons)
     terms = [m for m, q in zip(mons + mons, vec) if q]
     used = sorted({i for m in terms for i, e in enumerate(m) if e})
@@ -597,12 +672,11 @@ def _check(vec, mons, W, target, syms, outs):
     if got is None:
         return None
     R, F, cs = got
-    tsym = dict(zip(syms, [spy.Symbol(f"t{i}") for i in range(len(syms))]))
 
-    def ring(e):
-        return R.from_expr(spy.sympify(e).xreplace(tsym))
+    def ring(terms):
+        return R.from_dict({m: flint.fmpq(a, b) for m, a, b in terms})
 
-    fr = {i: cs[W[i].c] if W[i].c is not None else F.quo(ring(W[i].num), ring(W[i].den)) for i in used}
+    fr = {i: cs[W[i].c] if W[i].c is not None else F.quo(ring(W[i].tn), ring(W[i].td)) for i in used}
     pw = {}
 
     def power(i, e):
@@ -626,7 +700,7 @@ def _check(vec, mons, W, target, syms, outs):
     if not B[0]:
         return None
     A = value(vec[:n])
-    diff = F.total([F.mul(A, (ring(target.den), {})), F.scale(F.mul(B, (ring(target.num), {})), Fraction(-1))])
+    diff = F.total([F.mul(A, (ring(target.td), {})), F.scale(F.mul(B, (ring(target.tn), {})), Fraction(-1))])
     if diff[0]:
         return None
     names = [W[i].name for i in range(len(W))]
@@ -645,7 +719,8 @@ def _check(vec, mons, W, target, syms, outs):
 
 
 def _reynolds(grp, syms, degree):
-    """The sums over the group of the monomials of `degree` in the coordinates the group moves, one at a time."""
+    """The sums over the group of the monomials of `degree` in the coordinates the group moves, yielded one at a
+    time."""
     moved = [s for s in syms if any(spy.cancel(g.get(s, s) - s) != 0 for g in grp)]
     for m in itertools.combinations_with_replacement(moved, degree):
         e = spy.prod(m)
@@ -660,7 +735,7 @@ class _Relations:
     the matrix of the Taylor coefficients of the phi_i, whose entries are polynomials in output coefficients."""
 
     def __init__(self, series, syms):
-        self.ok = False
+        self.ok, self.why = False, "no relations for this model"
         part = series.parts[0]
         seg = part["segs"][0]
         if seg.get("free") or seg.get("on") is not None:
@@ -728,10 +803,15 @@ class _Relations:
         self.syms = syms
         self.ny = len(self.y)
         self.observed = []
+        try:
+            ioproj.jets_of(self)
+        except ioproj.JetTooLargeError as exc:
+            self.why = str(exc)
+            return
         self.ok = True
 
     def observe(self, i):
-        """State i joins the observables: the series of the state lies in the field of the outputs."""
+        """Add the state i to the observables; the series of the state lies in the field of the outputs."""
         if i not in self.observed:
             self.observed.append(i)
             self.y.append(self.X[i])
@@ -754,7 +834,7 @@ class _Relations:
         return ys
 
     def inputs(self, m):
-        """The known states read by the others and their derivatives along the known chain, up to order m."""
+        """The known states on which the others depend and their derivatives along the known chain, up to order m."""
         out = list(self.read)
         for i in self.read:
             j = i
@@ -769,7 +849,7 @@ class _Relations:
 
 
 def _relations(series, syms):
-    """The _Relations of a series, built once: the derivatives and their compiled functions are shared."""
+    """The _Relations of a series, constructed once, so that the derivatives and their compiled functions are shared."""
     key = (id(series), tuple(str(s_) for s_ in syms))
     if key not in _REL:
         _REL[key] = (series, _Relations(series, syms))
@@ -791,19 +871,19 @@ def _kernel_canonical(M, p):
     """(pivots, free, basis) of the kernel of M over GF(p), each basis vector the identity on the free columns."""
     M = np.array(M, dtype=np.int64)
     work.tick(M.shape)
-    ker = _core.io_kernel(M, p, ioproj._threads())
+    ker = ioproj.gf_kernel(M, p, ioproj._threads())
     return tuple(ker["pivots"]), tuple(ker["free"]), [[int(x) for x in v] for v in ker["basis"]]
 
 
 def _crt_rational(vals):
-    """{prime: residue} as a rational number by the Chinese remainder theorem, None without a bounded one."""
+    """{prime: residue} as a rational number by the Chinese remainder theorem, None if no bounded one exists."""
     M = math.prod(vals)
     r = sum(v * (M // p) * pow(M // p, -1, p) for p, v in vals.items())
     return _rat_recon(r % M, M)
 
 
 class _Samples:
-    """Points modulo each prime with the values of a vector function there, kept for every degree."""
+    """Points modulo each prime with the values of a vector function at these points, reused for every degree."""
 
     def __init__(self, values, n, rng, primes):
         self.values, self.n, self.rng, self.pts = values, n, rng, {p: [] for p in primes}
@@ -829,12 +909,10 @@ def _polys_at_once(S, entries, scale, primes, stop, degrees=range(0, 12), box=No
         todo = [e for e in entries if e not in out]
         if not todo:
             break
-        mons = _monomials(S.n, d)
-        if box is not None:
-            mons = [m for m in mons if all(e <= b for e, b in zip(m, box))]
-        U = len(mons)
+        U = ioproj.box_size([d] * S.n if box is None else box, d)
         if U > _INTERP:
             break
+        mons = _monomials(S.n, d) if box is None else ioproj.box_monomials(box, d)
         par = _parents(mons) if box is None else None
         sols = {}
         for p in primes:
@@ -870,8 +948,8 @@ def _polys_at_once(S, entries, scale, primes, stop, degrees=range(0, 12), box=No
 
 
 def _line_degrees(S, width, p, stop, top=24):
-    """Per entry the degrees (numerator, denominator) of the restriction to a random line, the least sum first and
-    a polynomial first; the total degrees of the entries at a generic line. None where not found."""
+    """Per entry the degrees (numerator, denominator) of the restriction to a random line, the least sum first and a
+    polynomial first; for a generic line these are the total degrees of the entries. None if not found."""
     rng = S.rng
     b = [rng.randrange(1, p) for _ in range(S.n)]
     d = [rng.randrange(1, p) for _ in range(S.n)]
@@ -904,8 +982,8 @@ def _line_degrees(S, width, p, stop, top=24):
 
 
 def _variable_degrees(S, entries, p, stop, top):
-    """Per variable the highest degree of the entries in it alone, the others at random values: a box of
-    monomials that holds every term, at a generic point. None where not found."""
+    """Per variable the highest degree of the entries in this variable, with the others at random values; at a generic
+    point these degrees define a box of monomials that contains every term. None if not found."""
     rng = S.rng
     out = []
     for i in range(S.n):
@@ -934,13 +1012,13 @@ def _variable_degrees(S, entries, p, stop, top):
 
 
 def _rational_one(S, e, dn, dd, primes, stop):
-    """(numerator monomials and coefficients, denominator monomials and coefficients) of entry e with total degrees
-    at most dn and dd, None where the kernel is not one vector."""
-    mn, md = _monomials(S.n, dn), _monomials(S.n, dd)
-    pn, pd = _parents(mn), _parents(md)
-    U = len(mn) + len(md)
+    """(numerator monomials and coefficients, denominator monomials and coefficients) of entry e with total degrees at
+    most dn and dd, None if the kernel is not spanned by one vector."""
+    U = math.comb(S.n + dn, dn) + math.comb(S.n + dd, dd)
     if U > _INTERP:
         return None
+    mn, md = _monomials(S.n, dn), _monomials(S.n, dd)
+    pn, pd = _parents(mn), _parents(md)
     vecs = {}
     for p in primes:
         pts = S.get(p, U + 8, stop)
@@ -962,9 +1040,9 @@ def _rational_one(S, e, dn, dd, primes, stop):
 
 
 def _interpolate(values, n, rng, stop):
-    """Rational functions of the n variables, one per entry of the vector function `values(x, p)` (None at a bad
-    point), rebuilt over Q: the degrees from a random line, the polynomials of all entries at once, the rational
-    entries over the denominator of one of them; candidates only."""
+    """Rational functions of the n variables, one per entry of the vector function `values(x, p)` (None at a bad point),
+    reconstructed over Q: the degrees from a random line, the polynomials of all entries at once, the rational entries
+    over the denominator of one of them; the results are candidates only."""
     primes = all_primes()[:2]
     S = _Samples(values, n, rng, primes)
     first = S.get(primes[0], 1, stop)
@@ -1022,8 +1100,8 @@ def _base(rel, ms):
 
 
 def _configs(ny, ni, cap, floor=0):
-    """(orders per observable, degree) of the relations tried with more than `floor` and at most `cap` monomials,
-    fewest monomials first; an order -1 leaves the observable out."""
+    """(orders per observable, degree) of the relations to be tested with more than `floor` and at most `cap` monomials,
+    fewest monomials first; an order -1 excludes the observable."""
     out = []
     # every combination of orders for a few observables; for many, each one alone and all at one order
     if ny <= 3:
@@ -1046,7 +1124,7 @@ def _configs(ny, ni, cap, floor=0):
 
 
 def _covers(a, b):
-    """Whether config a = (orders, degree) holds every monomial of config b."""
+    """Whether config a = (orders, degree) contains every monomial of config b."""
     return a[1] >= b[1] and all(x >= y for x, y in zip(a[0], b[0]))
 
 
@@ -1058,17 +1136,16 @@ def _compiled(rel, ms, degree):
     return (base, _parents(mons)), mons
 
 
-def _eval_monomials(compiled, pt, p):
-    """The monomials phi at the point modulo p; None where a denominator vanishes there."""
+def _eval_monomials(compiled, pts, p):
+    """(points kept, values): the points modulo p at which no denominator vanishes and the values of the monomials phi
+    at these points."""
     (base, parents), _ = compiled
-    ok, vals = base.values(np.array([pt], dtype=np.int64) % p, p)
-    if not ok[0]:
-        return None
-    return _mono_values([int(v) for v in vals[0]], parents, p)
+    ok, vals = base.values(np.array(pts, dtype=np.int64) % p, p)
+    return [q for q, k in zip(pts, ok) if k], [_mono_values([int(v) for v in row], parents, p) for row in vals]
 
 
 def _rebuild(inter, tsy):
-    """The interpolated entries as expressions in the symbols `tsy`, None where a denominator is zero."""
+    """The interpolated entries as expressions in the symbols `tsy`, None if a denominator is zero."""
     out = []
     for mons_, nn, dd in inter:
         N = sum(
@@ -1105,15 +1182,16 @@ def _ring_coeffs(rel, syms, lam):
 
 
 def _identity(rel, syms, lam, phis):
-    """Whether sum_j lam[j] phis[j] is zero, over the common denominator of the phis and of the coefficients."""
+    """Whether sum_j lam[j] phis[j] is zero, over the common denominator of the phis and of the coefficients; raises
+    ioproj.JetTooLargeError as ioproj.combine()."""
     J = ioproj.jets_of(rel)
     co = _ring_coeffs(rel, syms, lam)
     return ioproj.combine(J, list(co.values()), [phis[j] for j in co])[0].is_zero()
 
 
 def _phis(rel, ms, degree, extra=(), stop=None):
-    """The monomials phi in the base functions as ioproj.Quo, then each state of `extra` times those of one degree
-    less; ioproj.JetTooLargeError where the clock of the search passes `stop` while they are formed."""
+    """The monomials phi in the base functions as ioproj.Quo, then each state of `extra` times those of one degree less;
+    raises ioproj.JetTooLargeError if the clock of the search exceeds `stop` during the computation."""
     J = ioproj.jets_of(rel)
     base = _base(rel, ms)
     phis = ioproj.products(J, base, _monomials(len(base), degree), stop)
@@ -1122,26 +1200,28 @@ def _phis(rel, ms, degree, extra=(), stop=None):
 
 
 def _kernel_at(rel, jets, xp, p, pos, rng, rows_needed, extra=None):
+    # the points drawn in turn, as many as rows are missing and evaluated together, until every row is filled
     rows = []
     while len(rows) < rows_needed:
-        pt = [rng.randrange(1, p) for _ in rel.names]
-        for i_, v in zip(pos, xp):
-            pt[i_] = v
-        r = _eval_monomials(jets, pt, p)
-        if r is None:
-            continue
-        if extra is not None:
-            # the columns x_i psi_k: the state times the monomials of one degree less
-            r = r + [pt[extra[0]] * r[k] % p for k in range(extra[1])]
-        rows.append(r)
+        pts = []
+        for _ in range(rows_needed - len(rows)):
+            pt = [rng.randrange(1, p) for _ in rel.names]
+            for i_, v in zip(pos, xp):
+                pt[i_] = v
+            pts.append(pt)
+        for pt, r in zip(*_eval_monomials(jets, pts, p)):
+            if extra is not None:
+                # the columns x_i psi_k: the state times the monomials of one degree less
+                r = r + [pt[extra[0]] * r[k] % p for k in range(extra[1])]
+            rows.append(r)
     return _kernel_canonical(rows, p)
 
 
 def state_relation(series, syms, coord, rng, stop, cap=None):
     """For a coordinate that is the start of a state x_i: a relation sum_j lambda_j phi_j(y, u) + x_i sum_k mu_k
-    psi_k(y, u) = 0 along every trajectory, checked as an identity of rational functions, with mu_k psi_k nonzero,
-    so that x_i(0) = -sum_j lambda_j phi_j / sum_k mu_k psi_k at the start; {"reads": the coordinates the
-    coefficients read} or None."""
+    psi_k(y, u) = 0 along every trajectory, checked as an identity of rational functions, with mu_k psi_k nonzero, so
+    that x_i(0) = -sum_j lambda_j phi_j / sum_k mu_k psi_k at the start; {"reads", "orders", "degree", "state"} where
+    "reads" are the coordinates on which the coefficients depend, or None."""
     rel = _relations(series, syms)
     if not rel.ok:
         return None
@@ -1192,10 +1272,13 @@ def state_relation(series, syms, coord, rng, stop, cap=None):
             continue
         # the denominator sum_k mu_k psi_k of x_i is not zero, over the common denominators
         mu = _ring_coeffs(rel, syms, {j: v for j, v in lam.items() if j >= nmon})
-        den, T = ioproj.combine(
-            J, list(mu.values()), [ioproj.Quo(J.exquo(phis[j].numer, J.X[i]), phis[j].exps) for j in mu]
-        )
-        if den.is_zero() or not _identity(rel, syms, lam, phis):
+        try:
+            den, T = ioproj.combine(
+                J, list(mu.values()), [ioproj.Quo(J.exquo(phis[j].numer, J.X[i]), phis[j].exps) for j in mu]
+            )
+            if den.is_zero() or not _identity(rel, syms, lam, phis):
+                continue
+        except ioproj.JetTooLargeError:
             continue
         # and not zero at the start of the trajectory, with the factors of the denominator
         start = {
@@ -1215,14 +1298,14 @@ def state_relation(series, syms, coord, rng, stop, cap=None):
 
 
 def io_functions(series, syms, rng, stop, log, cap=_RELATION, floor=0, found=None):
-    """Functions of the coordinates proven to lie in the field of the output coefficients: the entries of the
-    canonical kernel basis of the relation matrix, each relation checked as an identity of rational functions in
-    the states and coordinates, the kernel dimension by the rank at one point modulo a prime. A generator: each
-    configuration of orders and degree with more than `floor` and at most `cap` monomials that gives relations yields
-    their new entries."""
+    """Functions of the coordinates proven to lie in the field of the output coefficients: the entries of the canonical
+    kernel basis of the relation matrix, each relation checked as an identity of rational functions in the states and
+    coordinates, the kernel dimension by the rank at one point modulo a prime. A generator: each configuration of orders
+    and degree with more than `floor` and at most `cap` monomials for which relations are found yields the new
+    entries."""
     rel = _relations(series, syms)
     if not rel.ok:
-        log.append("no relations for this model")
+        log.append(rel.why)
         return
     p0 = all_primes()[0]
     idx = [k for k, s_ in enumerate(syms) if s_ in set(series.params)]
@@ -1260,15 +1343,16 @@ def io_functions(series, syms, rng, stop, log, cap=_RELATION, floor=0, found=Non
         exprs = _rebuild(inter, [syms[k] for k in idx])
         if exprs is None:
             continue
-        try:
-            phis = _phis(rel, ms, degree, stop=stop)
-        except ioproj.JetTooLargeError:
-            log.append(f"relations at orders {ms}, degree {degree}: products past the cap")
-            continue
         # one relation per free column: 1 there, the interpolated entries on the pivots
         it = iter(exprs)
         lams = ({fc: spy.Integer(1), **{pc: next(it) for pc in piv}} for fc in free)
-        if not all(_identity(rel, syms, lam, phis) for lam in lams):
+        try:
+            phis = _phis(rel, ms, degree, stop=stop)
+            holds = all(_identity(rel, syms, lam, phis) for lam in lams)
+        except ioproj.JetTooLargeError:
+            log.append(f"relations at orders {ms}, degree {degree}: products past the cap")
+            continue
+        if not holds:
             log.append(f"relations at orders {ms}, degree {degree}: identity fails")
             continue
         done.append((ms, degree))
@@ -1278,7 +1362,7 @@ def io_functions(series, syms, rng, stop, log, cap=_RELATION, floor=0, found=Non
 
 
 def _new(exprs, found):
-    """The expressions that are no numbers and not in `found`, which takes them."""
+    """The expressions that are neither numbers nor contained in `found`; they are added to `found`."""
     out = []
     for e in exprs:
         key = str(e)
@@ -1298,11 +1382,11 @@ def _profiles(rel, rng):
 
 def projection_functions(series, syms, rng, stop, log, found=None):
     """Functions of the coordinates proven to lie in the field of the output coefficients: the coefficients of the
-    projections, per profile and observable the relation of the derivative of the observable on top of the profile
-    with the derivatives below (docs/method/global.rst, "The exact count"). Each relation is checked as an identity of
+    projections, per profile and observable the relation of the derivative of the observable on top of the profile with
+    the derivatives below (docs/method/global.rst, "The exact count"). Each relation is checked as an identity of
     polynomials, and the rank of the Taylor coefficients of the relation along the trajectory of the first condition,
-    one less than the number of terms at a point modulo a prime, puts the coefficients in the field of the outputs.
-    A generator: each projection proven yields the coefficients not found before."""
+    one less than the number of terms at a point modulo a prime, establishes that the coefficients lie in the field of
+    the outputs. A generator: each projection proven yields the coefficients not found before."""
     rel = _relations(series, syms)
     if not rel.ok:
         return
@@ -1351,7 +1435,12 @@ def projection_functions(series, syms, rng, stop, log, found=None):
             if not co.run():
                 log.append(f"{where}: {len(S)} terms, not interpolated ({co.why})")
                 continue
-            if not ioproj.identity(rel, pr, co, pos):
+            try:
+                holds = ioproj.identity(rel, pr, co, pos, stop)
+            except ioproj.JetTooLargeError:
+                log.append(f"{where}: {len(S)} terms, products past the cap")
+                continue
+            if not holds:
                 log.append(f"{where}: {len(S)} terms, identity fails")
                 continue
             new = _new(co.expressions(params), found)
@@ -1379,7 +1468,8 @@ def free_inputs(rel):
 def saturated(rel):
     """`rel` with auxiliary observables (elim.saturation()): the coefficients in the jets of the known inputs without
     assumed form of Lie derivatives of the observables. These lie in the field of the observables and the inputs for a
-    generic course of the inputs; taken only where every start of a state is a separate coordinate."""
+    generic course of the inputs; these observables are added only if every start of a state is a separate
+    coordinate."""
     from . import elim
 
     free = free_inputs(rel)
@@ -1422,11 +1512,13 @@ def _elim_child():
     """elim.eliminate_relations() on the pickled input of stdin, the relations pickled to stdout as dictionaries."""
     from . import elim
 
-    series, syms, seed, terms = pickle.loads(sys.stdin.buffer.read())
-    rel = saturated(_relations(series, syms))
+    work.die_with_parent()
+    series, syms, seed, terms, most = pickle.loads(sys.stdin.buffer.read())
     try:
-        got = elim.eliminate_relations(rel, random.Random(seed), terms)
-    except ValueError as exc:
+        with work.budget(most, f"elimination_products of {work._num(most)} term products"):
+            rel = saturated(_relations(series, syms))
+            got = elim.eliminate_relations(rel, random.Random(seed), terms)
+    except (ValueError, work.ExhaustedError) as exc:
         sys.stdout.buffer.write(pickle.dumps({"why": str(exc)}))
         return
     sys.stdout.buffer.write(
@@ -1446,12 +1538,13 @@ def _elim_child():
 
 def elimination_functions(series, syms, rng, stop, log, found=None):
     """Functions of the coordinates proven in the field of the output coefficients: per observable the coefficients of
-    the relation by elimination (elim.py), over one of fewest terms, those whose gradients raise the rank and as many
-    more (docs/method/global.rst, "The exact count"). The relation vanishes along every trajectory by construction, and
-    the rank of the Taylor coefficients of the monomials of the relation along the trajectory, one less than their
-    number at a point modulo a prime, makes it the only one on the support. The elimination runs in a separate process,
-    which starts where the search has not reached `stop` (work.ticks()) and ends at the cap elimination_terms of
-    work.CAPS; a generator as projection_functions()."""
+    the relation by elimination (elim.py), divided by one with the fewest terms, namely those whose gradients increase
+    the rank and as many further ones (docs/method/global.rst, "The exact count"). The relation vanishes along every
+    trajectory by construction, and the rank of the Taylor coefficients of the monomials of the relation along the
+    trajectory, one less than their number at a point modulo a prime, establishes that it is the only relation on the
+    support. The elimination runs in a separate process, which is started only if the search has not reached `stop`
+    (work.ticks()) and ends at the caps elimination_terms and elimination_products of work.CAPS; a generator as
+    projection_functions()."""
     rel = _relations(series, syms)
     if not rel.ok or getattr(rel, "_elim_tried", False):
         return
@@ -1463,7 +1556,9 @@ def elimination_functions(series, syms, rng, stop, log, found=None):
         return
     if work.ticks() > stop:
         return
-    payload = pickle.dumps((series, list(syms), rng.getrandbits(64), work.CAPS["elimination_terms"]))
+    payload = pickle.dumps(
+        (series, list(syms), rng.getrandbits(64), work.CAPS["elimination_terms"], work.CAPS["elimination_products"])
+    )
     try:
         r = work.run(
             [sys.executable, "-c", "from symident.detection.fieldproof import _elim_child; _elim_child()"],
@@ -1499,18 +1594,23 @@ def elimination_functions(series, syms, rng, stop, log, found=None):
         ref, order = elim.normalized(coefs)
         _, pins = elim.gradient_select(coefs, ref, order, len(gens), p0, rng)
         den = expr(coefs[ref])
-        exprs = [spy.cancel(expr(coefs[j]) / den) for j in pins]
+        # the shortest quotients within the cap on the terms of all together
+        size = itertools.accumulate(len(coefs[j]) + len(coefs[ref]) for j in pins)
+        short = [j for j, n in zip(pins, size) if n <= _PIN_TERMS]
+        if len(short) < len(pins):
+            log.append(f"{where}: {len(pins) - len(short)} coefficients past {_PIN_TERMS:,} terms in all left out")
+        exprs = [cancel(expr(coefs[j]) / den) for j in short]
         rel.__dict__.setdefault("_eliminated", set()).add(obs)
         log.append(
             f"{where}: relation of {len(support)} terms ({len(P)} with the coordinates), rank {rk} along "
-            f"the trajectory, {len(pins)} coefficients proven"
+            f"the trajectory, {len(short)} coefficients proven"
         )
         yield _new(exprs, found)
 
 
 def _elimination_states(rel, R, states):
-    """rel._elim_states: per state eliminated with A x + B = 0 along every trajectory, A nonzero at a point of one,
-    the coordinates that A and B read, the parameters and the starts of the states they read."""
+    """rel._elim_states: per state eliminated with A x + B = 0 along every trajectory, A nonzero at a point of one, the
+    coordinates on which A and B depend, namely the parameters and the starts of the states in A and B."""
     seg = rel.part["segs"][0]
     out = {}
     for j, ab in states.items():
@@ -1530,8 +1630,8 @@ def _elimination_states(rel, R, states):
 
 
 def elimination_state(series, syms, coord):
-    """For a coordinate that is the start of a state the elimination removed with A x + B = 0, A nonzero at a point
-    of a trajectory: {"reads", "state"}, the coordinates that A and B read; None otherwise."""
+    """For a coordinate that is the start of a state the elimination removed with A x + B = 0, A nonzero at a point of a
+    trajectory: {"reads", "state"}, the coordinates on which A and B depend; None otherwise."""
     rel = _relations(series, syms)
     if not rel.ok:
         return None
@@ -1570,7 +1670,10 @@ def state_projection(series, syms, coord, rng, stop):
             if S is None or len(S) > ioproj.TERMS or not any(m[pr.top] for m in S) or all(m[pr.top] for m in S):
                 continue
             co = ioproj.Coefficients(pr, len(idx), rng, stop)
-            if not co.run() or not ioproj.identity(rel, pr, co, pos):
+            try:
+                if not co.run() or not ioproj.identity(rel, pr, co, pos, stop):
+                    continue
+            except ioproj.JetTooLargeError:
                 continue
             if not _nonzero_at_start(rel, pr, co, seg, syms, idx, pos, rng):
                 continue
@@ -1580,13 +1683,12 @@ def state_projection(series, syms, coord, rng, stop):
 
 
 def _supports(rel):
-    """{(profile, observable): support} of the projections found, None where none was found."""
+    """{(profile, observable): support} of the projections found, None if none was found."""
     return rel.__dict__.setdefault("_supports", {})
 
 
 def _top_degree(rel, h, r, pos, rng, stop):
-    """The degree of the projection of observable r at profile h in the derivative on top, None where it is not
-    found."""
+    """The degree of the projection of observable r at profile h in the derivative on top, None if it is not found."""
     key = (tuple(h), r)
     pr = ioproj.Projection.output(rel, h, r, pos, rng)
     if pr is None:
@@ -1641,7 +1743,7 @@ def _nonzero_at_start(rel, pr, co, seg, syms, idx, pos, rng):
 
 def _normalized(w, P, syms):
     """(the proven function w over m, m) with m the largest monomial in the proven coordinates P that divides the
-    numerator of w, over the denominator of w where that reads P only; None where m is one."""
+    numerator of w, over the denominator of w if this denominator depends on P only; None if m is one."""
     key = frozenset(P)
     if getattr(w, "_norm", (None,))[0] == key:
         return w._norm[1]
@@ -1660,8 +1762,9 @@ def _normalized(w, P, syms):
 def exact_fiber(series, orders, grp, syms, inputs=(), known=(), pre=()):
     """{"exact", "why", "generators", "seconds"}: whether the field fixed by the group `grp` of exact maps lies in
     the field of the output coefficients, so that the fiber at a generic point is the orbit (docs/method/global.rst,
-    "The exact count"). The search runs in a separate process and ends at the caps of work.CAPS: search_entries,
-    the entries of the matrices over GF(p) it reduces, and elimination_terms."""
+    "The exact count"). The search runs in a separate process and ends at the caps of work.CAPS: search_entries, the
+    entries of the matrices over GF(p) it reduces, search_work, search_msolve_work, elimination_terms and
+    elimination_products."""
     return ExactSearch(series, orders, grp, syms, inputs, known, pre).result()
 
 
@@ -1694,7 +1797,6 @@ class ExactSearch:
                 list(orders),
                 grp,
                 list(syms),
-                list(inputs),
                 seed,
                 list(known),
                 list(pre),
@@ -1732,16 +1834,22 @@ class ExactSearch:
 
 def _child():
     """The search of exact_fiber() on the pickled input of stdin, the result pickled to stdout."""
-    series, orders, grp, syms, inputs, seed, known, pre, threads, memory, caps = pickle.loads(sys.stdin.buffer.read())
+    work.die_with_parent()
+    series, orders, grp, syms, seed, known, pre, threads, memory, caps = pickle.loads(sys.stdin.buffer.read())
     ioproj.THREADS[0] = threads
     work.MSOLVE_MEMORY = memory
     work.CAPS.update(caps)
-    res = _exact_fiber(series, orders, grp, syms, caps["search_entries"], inputs, random.Random(seed), known, pre)
+    res = _exact_fiber(series, orders, grp, syms, caps["search_entries"], random.Random(seed), known, pre)
     sys.stdout.buffer.write(pickle.dumps(res))
 
 
-def _exact_fiber(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
-    out = _search(series, orders, grp, syms, cap, inputs, rng, known, pre)
+def _exact_fiber(series, orders, grp, syms, cap, rng, known=(), pre=()):
+    most, f4 = work.cap("search_work"), work.cap("search_msolve_work")
+    with (
+        work.budget(most, f"search_work of {int(most):,} units of work"),
+        work.shared_work(most=f4, what=f"search_msolve_work of {int(f4):,} units of work of F4"),
+    ):
+        out = _search(series, orders, grp, syms, cap, rng, known, pre)
     out.setdefault("proven", [])
     # the supports of the projections past ioproj.TERMS, whose coefficients discrete.pinned_count() may count
     out["large"] = large_projections(series, syms)
@@ -1762,12 +1870,32 @@ def large_projections(series, syms):
     ]
 
 
-def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
+def _search(series, orders, grp, syms, cap, rng, known=(), pre=()):
+    # the search ends where the meter of work.budget() is used up, with the functions not found so far
+    at = {}
+    try:
+        return _search_steps(series, orders, grp, syms, cap, rng, known, pre, at)
+    except work.ExhaustedError as exc:
+        out = at["out"]
+        out["entries"] = work.ticks() - at["t0"]
+        what = at.get("th")
+        if what is not None:
+            out["why"] = f"{what} was not found as a rational function of the proven functions and {at['alpha']}"
+        else:
+            what = at["pending"][0] if at.get("pending") else "a function of the field"
+            out["why"] = f"{what} was not found as a rational function of the output coefficients"
+        out["why"] += f" before the end of the search: {exc}"
+        out["exact"] = False
+        return out
+
+
+def _search_steps(series, orders, grp, syms, cap, rng, known, pre, at):
     t0 = work.ticks()
     # the clock of the search: the entries of the matrices over GF(p) reduced, at most `cap`
     stop = t0 + cap
     ended = [f"the search reached the cap search_entries of {int(cap):,} entries of the matrices reduced"]
     out = {"exact": False, "why": None, "generators": [], "entries": 0}
+    at.update(out=out, t0=t0)
     gens = generators(grp, syms)
     if gens is None:
         out["why"] = "no linear form of the coordinates separates the orbit"
@@ -1788,6 +1916,7 @@ def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
     W += [_Var(f"p{n_}", expr=spy.sympify(e), syms=syms) for n_, e in enumerate(pre)]
     fs = [f for f in fs if f not in kappa]
     pending = sorted(fs, key=spy.count_ops)
+    at["pending"] = pending
     extra = (h for deg in (1, 2) for h in _reynolds(grp, syms, deg))
     log = []
     out["relations"], out["io_functions"] = log, []
@@ -1795,6 +1924,8 @@ def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
 
     rel = _relations(series, syms)
     early = rel.ok and saturated(rel) is not rel
+    if getattr(rel, "cut_aux", None):
+        log.append(f"auxiliary observables: {rel.cut_aux}")
 
     def relations(end):
         # the small dense configurations, the projections, the relations by elimination, the large dense
@@ -1999,10 +2130,13 @@ def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
             break
     if not pending:
         # the traces join F where they are found; they are not needed for the theorem
-        for t in sorted(traces, key=spy.count_ops):
-            got = prove(t, True, 300)
-            if got is not None:
-                add(t, got)
+        try:
+            for t in sorted(traces, key=spy.count_ops):
+                got = prove(t, True, 300)
+                if got is not None:
+                    add(t, got)
+        except work.ExhaustedError:
+            pass
     if pending:
         out["entries"] = work.ticks() - t0
         out["why"] = f"{pending[0]} was not found as a rational function of the output coefficients" + (
@@ -2037,6 +2171,7 @@ def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
 
         proven_syms = set()
         for th in sorted(others, key=lambda e: sum(spy.count_ops(g.get(e, e)) for g in grp)):
+            at.update(th=th, alpha=alpha)
             got = in_f_alpha(th)
             if got is None:
                 # the start of a state: x_i(0) from a relation whose coefficients read coordinates in F(alpha)
@@ -2067,7 +2202,7 @@ def _search(series, orders, grp, syms, cap, inputs, rng, known=(), pre=()):
             )
             Fa.append(_Var(f"a{len(Fa)}", expr=th, syms=syms))
             proven_syms.add(th)
-    out["alpha"] = str(alpha)
+    out["alpha"] = None if alpha is None else str(alpha)
     out["entries"] = work.ticks() - t0
     out["exact"] = True
     return out

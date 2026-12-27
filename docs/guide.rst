@@ -1,10 +1,11 @@
 Guide
 =====
 
-The guide shows how a model is formulated, analyzed locally and globally, and reduced with
-symident. Each chapter introduces the examples where they are used; the first chapters follow one running
-example, a precursor that is made on a stimulus and becomes an observed product.
-:doc:`method` gives the mathematics behind each step, and :doc:`api` the full signatures.
+The guide covers model definition, the detection of non-identifiable directions, and the
+reparametrization in identifiable parameters. Most of the first chapters are based on one running
+example, in which a precursor is produced after a stimulus and converted into a product, which is
+measured. The other chapters introduce separate examples where required. The mathematics of each
+step is given in :doc:`method`, and :doc:`api` documents every function with all arguments.
 
 .. toctree::
    :maxdepth: 2

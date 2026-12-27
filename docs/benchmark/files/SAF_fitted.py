@@ -1,0 +1,27 @@
+import symident as si
+
+m = si.Model(
+    {
+        'm1x': '-176/(1 + al1^2)*(((m1y)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z) - (m1z)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y)) + al1*((m1y)*(((m1x)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y) - (m1y)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x))) - (m1z)*(((m1z)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x) - (m1x)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z))))) - asp*((m1y)*(-176*((m2x)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y) - (m2y)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x))) - (m1z)*(-176*((m2z)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x) - (m2x)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z))))',
+        'm1y': '-176/(1 + al1^2)*(((m1z)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x) - (m1x)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z)) + al1*((m1z)*(((m1y)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z) - (m1z)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y))) - (m1x)*(((m1x)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y) - (m1y)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x))))) - asp*((m1z)*(-176*((m2y)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z) - (m2z)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y))) - (m1x)*(-176*((m2x)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y) - (m2y)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x))))',
+        'm1z': '-176/(1 + al1^2)*(((m1x)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y) - (m1y)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x)) + al1*((m1x)*(((m1z)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x) - (m1x)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z))) - (m1y)*(((m1y)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z) - (m1z)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y))))) - asp*((m1x)*(-176*((m2z)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x) - (m2x)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z))) - (m1y)*(-176*((m2y)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z) - (m2z)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y))))',
+        'm2x': '-176/(1 + al2^2)*(((m2y)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z) - (m2z)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y)) + al2*((m2y)*(((m2x)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y) - (m2y)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x))) - (m2z)*(((m2z)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x) - (m2x)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z))))) - asp*((m2y)*(-176*((m1x)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y) - (m1y)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x))) - (m2z)*(-176*((m1z)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x) - (m1x)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z))))',
+        'm2y': '-176/(1 + al2^2)*(((m2z)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x) - (m2x)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z)) + al2*((m2z)*(((m2y)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z) - (m2z)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y))) - (m2x)*(((m2x)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y) - (m2y)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x))))) - asp*((m2z)*(-176*((m1y)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z) - (m1z)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y))) - (m2x)*(-176*((m1x)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y) - (m1y)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x))))',
+        'm2z': '-176/(1 + al2^2)*(((m2x)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y) - (m2y)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x)) + al2*((m2x)*(((m2z)*(Bx - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1x) - (m2x)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z))) - (m2y)*(((m2y)*((BA2)*m2z + Bz - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1z) - (m2z)*(0 - ((BE2) + 2*(BQ2)*(m1x*m2x + m1y*m2y + m1z*m2z))*m1y))))) - asp*((m2x)*(-176*((m1z)*(Bx - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2x) - (m1x)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z))) - (m2y)*(-176*((m1y)*((BA1)*m1z + Bz - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2z) - (m1z)*(0 - ((BE1) + 2*(BQ1)*(m1x*m2x + m1y*m2y + m1z*m2z))*m2y))))',
+        'Bx': '0',
+    },
+    {'y1': 'R0 + dR*(1 - (m1x*m2x + m1y*m2y + m1z*m2z))/2', 'y2': 'c1*m1z + c2*m2z'},
+    trafo={'m1x': '0', 'm1y': '0', 'm1z': '1', 'm2x': '3/5', 'm2y': '0', 'm2z': '-4/5', 'Bx': '0'},
+    conditions={
+        'rows': ['a', 'b', 'c'],
+        'cols': {'Bstep': ['1/20', '1/5', '1/20'], 'Bz': ['1/50', '1/50', '3/10']},
+    },
+    events=[{'var': 'Bx', 'time': 0, 'value': 'Bstep', 'method': 'replace'}],
+    inputs=['Bx'],
+    fixed=['Bz'],
+    positive=['al1', 'al2', 'asp', 'R0', 'dR'],
+)
+res = si.detect(m, reconstruct=True)
+print(res)
+if not res.identifiable:
+    print(res.reduce())

@@ -8,7 +8,9 @@ import numpy as np
 import sympy as spy
 
 from .. import session, state
-from ..errors import SYMPY_FAILS, InapplicableError, sympy_fail
+from ..errors import SYMPY_FAILS, InapplicableError, LimitError, sympy_fail
+from .exact import Canceler, bounded_cancel, bounded_lcm, simplified
+from .factor import factor
 from .parse import _as_list, _clean, _make_local_parse
 
 _LIFT_CACHE: dict = {}
@@ -26,14 +28,14 @@ class _DistCheck:
         return spy.sympify(self.parse(str(text)))
 
     def value(self, e, syms, vals, p, skey=None):
-        """e at the point vals mod p, None on a pole or a non-rational value; `skey` names syms in the cache key."""
+        """Value of e at the point vals mod p, None at a pole or for a non-rational value; `skey` replaces syms in the
+        cache key."""
         key = (e, tuple(syms) if skey is None else skey)
         fn = self.fns.get(key)
         if fn is None:
-            # decimals as exact rationals, rationals as Fraction: no float enters
-            ex = e.xreplace({x: spy.Rational(str(x)) for x in e.atoms(spy.Float)})
+            # rationals as Fraction: the value stays exact
             frac = spy.Function("Fraction")
-            ex = ex.xreplace({x: frac(x.p, x.q) for x in ex.atoms(spy.Rational) if not x.is_Integer})
+            ex = e.xreplace({x: frac(x.p, x.q) for x in e.atoms(spy.Rational) if not x.is_Integer})
             fn = spy.lambdify(syms, ex, modules=[{"Fraction": Fraction}])
             self.fns[key] = fn
         try:
@@ -50,7 +52,7 @@ class _DistCheck:
 
 
 def _span_coeffs(B, v, p):
-    """Coefficients of v over the vectors B mod p, dependent ones at zero, or None if v is not in the span."""
+    """Coefficients of v over the vectors B mod p, zero for dependent ones, or None if v is not in the span."""
     n = len(B)
     rows = []
     for k, b in enumerate(B):
@@ -149,7 +151,7 @@ class _DualMod:
 
 
 def verify_distribution(regimes, gens, events, lifts, p, npts=2, seed=1, q=None):
-    """Certificate that every direction of `lifts` is in the kernel of all orders: {'ok', 'why'}, 'bound' with q."""
+    """Certificate that every direction of `lifts` is in the kernel at all orders: {'ok', 'why'}, 'bound' with q."""
     p, npts = int(p), int(npts)
     q = p if q is None else int(q)
     mod = p
@@ -290,14 +292,13 @@ def verify_distribution(regimes, gens, events, lifts, p, npts=2, seed=1, q=None)
             frac = spy.Function("Fraction")
             for e in exprs:
                 e = spy.sympify(e)
-                e = e.xreplace({x: spy.Rational(str(x)) for x in e.atoms(spy.Float)})
                 e = e.xreplace({x: frac(x.p, x.q) for x in e.atoms(spy.Rational) if not x.is_Integer})
                 ex.append(e)
             fn = lam_cache[key] = spy.lambdify(sym_list, ex, modules=[{"Fraction": Fraction}])
         return fn
 
     def along(key, exprs, vals, dirv):
-        """Values and derivatives of exprs at vals along dirv (residues), or None."""
+        """Values of exprs at vals and their derivatives along dirv (residues), or None."""
         args = [
             _DualMod(int(v.numerator) % mod * pow(int(v.denominator) % mod, mod - 2, mod), d, mod)
             for v, d in zip(vals, dirv)
@@ -331,7 +332,7 @@ def verify_distribution(regimes, gens, events, lifts, p, npts=2, seed=1, q=None)
         return rat_of[r]
 
     def bracket_at(r, j, vals):
-        """[X_j, F^(r)] at vals, or None on a pole: DF.X - DX.F over the coordinates."""
+        """[X_j, F^(r)] at vals, or None at a pole: DF.X - DX.F over the coordinates."""
         X = Xm[r][j]
         x = field_at(X, vals)
         if x is None:
@@ -366,7 +367,7 @@ def verify_distribution(regimes, gens, events, lifts, p, npts=2, seed=1, q=None)
         return out
 
     def close(r, S):
-        """Close the field set S of regime r under brackets with F^(r); check (A), (B)."""
+        """Closure of the field set S of regime r under brackets with F^(r), with the checks (A) and (B)."""
         S, todo = set(S), list(S)
         while todo:
             j = todo.pop()
@@ -492,7 +493,7 @@ _BOUND_OPS = 5000
 
 
 def distribution_bound(rows, visits, crossed, q, npts):
-    """{'degree', 'points', 'prime', 'probability'} of verify_distribution's checks, or {'applies': False}."""
+    """{'degree', 'points', 'prime', 'probability'} of the checks of verify_distribution, or {'applies': False}."""
     from ..detection.bound import _rational, _vector_degree
 
     zero = spy.Integer(0)
@@ -510,7 +511,7 @@ def distribution_bound(rows, visits, crossed, q, npts):
         return _vector_degree(exprs)
 
     def image(evs, x):
-        """D E applied to the field x and E itself, symbolically, as image() of the check."""
+        """D E applied to the field x, and E itself, as symbolic expressions, analogous to image() of the check."""
         img, xd = dict(sym), dict(x)
         for e in evs:
             ve = rows["expr"](e["value"])
@@ -552,6 +553,55 @@ def distribution_bound(rows, visits, crossed, q, npts):
         "prime": int(q),
         "probability": float(min(1.0, m * min(1.0, D / (q - 3)) ** npts)),
     }
+
+
+def _sparse_nullspace(rows, n):
+    """Kernel basis of the rows as columns, by Gauss-Jordan elimination with the smallest pivot first; raises a
+    LimitError past the caps of Canceler."""
+    reduced = Canceler()
+    rest = [r for r in ({j: e for j, e in enumerate(row) if e != 0} for row in rows) if r]
+    piv = {}
+    while rest:
+        i, j = min(((i, j) for i, r in enumerate(rest) for j in r), key=lambda ij: spy.count_ops(rest[ij[0]][ij[1]]))
+        r = rest.pop(i)
+        r = {k: reduced(v / r[j]) for k, v in r.items()}
+
+        def elim(s):
+            c = s.pop(j, None)
+            if c is None:
+                return s
+            for k, v in r.items():
+                w = reduced(s.get(k, 0) - c * v) if k != j else 0
+                if w != 0:
+                    s[k] = w
+                else:
+                    s.pop(k, None)
+            return s
+
+        rest = [s for s in map(elim, rest) if s]
+        piv = {c: elim(s) for c, s in piv.items()}
+        piv[j] = r
+    out = []
+    for f in (k for k in range(n) if k not in piv):
+        v = [spy.Integer(1) if k == f else -piv[k].get(f, 0) if k in piv else spy.Integer(0) for k in range(n)]
+        out.append(spy.Matrix(v))
+    return out
+
+
+def _state_free_kernel(rows, n, state_syms):
+    """Basis of the state-independent vectors that every row annihilates identically in the states."""
+    split, reduced = [], Canceler()
+    for r in rows:
+        den = functools.reduce(bounded_lcm, [spy.fraction(spy.together(e))[1] for e in r])
+        nums = [reduced(e * den) for e in r]
+        xs = sorted(set().union(*(e.free_symbols for e in nums)) & state_syms, key=str)
+        if not xs:
+            split.append(nums)
+            continue
+        polys = [spy.Poly(e, *xs) for e in nums]
+        for m in sorted({m for q in polys for m in q.monoms()}):
+            split.append([q.coeff_monomial(m) for q in polys])
+    return _sparse_nullspace(split, n)
 
 
 def static_fields_symbolic(conds, param_names, forcings=None):
@@ -670,7 +720,7 @@ def static_fields_symbolic(conds, param_names, forcings=None):
     # pass 2: fields that leave every static rest in place (delta rho = 0). Each resting
     # equation of a static state with an absorbed parameter, solved for that state, gives
     # a row d e / d theta_A; zero states (forced or sink clusters) are taken out first
-    rows = []
+    rows, reduced = [], Canceler()
     for inf in info.values():
         rest, static = inf["rest"], inf["static"]
         zero = {spy.Symbol(x): 0 for x in inf.get("zero", [])}
@@ -694,28 +744,41 @@ def static_fields_symbolic(conds, param_names, forcings=None):
                 own = []
             if len(own) != 1:
                 return {"fields": [], "why": "a static resting equation not solved for the state", "static": static_of}
-            rows.append([spy.cancel(spy.diff(e, a).xreplace({xs: own[0]})) for a in [parse(y) for y in absorbed]])
+            try:
+                rows.append([reduced(spy.diff(e, parse(y)).xreplace({xs: own[0]})) for y in absorbed])
+            except LimitError as exc:
+                return {"fields": [], "why": str(exc), "static": static_of}
     if state.env("STATICDIAG"):
         sys.stderr.write("[staticdiag] %d row(s) over %d absorbed parameter(s)\n" % (len(rows), len(absorbed)))
     asy = [parse(x) for x in absorbed]
+    state_syms = {spy.Symbol(x) for inf in info.values() for x in inf["rest"]}
     if rows:
-        basis = spy.Matrix(rows).nullspace(simplify=True)
+        # only kernel vectors free of the states are fields: the rows split by monomials in the states
+        try:
+            basis = _state_free_kernel(rows, len(asy), state_syms)
+        except spy.PolynomialError:
+            basis = spy.Matrix(rows).nullspace(simplify=True)
+        except LimitError as exc:
+            return {"fields": [], "why": str(exc), "static": static_of}
     else:
         basis = [spy.Matrix([1 if j == i else 0 for j in range(len(asy))]) for i in range(len(asy))]
-    state_syms = {spy.Symbol(x) for inf in info.values() for x in inf["rest"]}
     fields = []
     for v in basis:
-        v = spy.Matrix([spy.cancel(spy.together(x)) for x in v])
-        if any(x.free_symbols & state_syms for x in v):
+        v = [bounded_cancel(spy.together(x)) for x in v]
+        if None in v or any(x.free_symbols & state_syms for x in v):
             continue
-        den = spy.lcm([spy.fraction(x)[1] for x in v])
-        v = spy.Matrix([spy.factor(spy.cancel(x * den)) for x in v])
+        try:
+            den = functools.reduce(bounded_lcm, [spy.fraction(x)[1] for x in v])
+            v = [factor(reduced(x * den)) for x in v]
+        except LimitError:
+            continue
         fields.append({absorbed[i]: str(v[i]) for i in range(len(absorbed)) if v[i] != 0})
     return {"fields": fields, "absorbed": absorbed, "static": static_of}
 
 
 def extend_fields(fields, ic_lines, event_groups, states):
-    """Fields extended to the parameters set by initial values or events; a state-dependent one is dropped."""
+    """Fields extended to the parameters set by initial values or events; a field with a state-dependent extension is
+    discarded."""
     ic_lines = _as_list(ic_lines)
     groups = [_as_list(g) for g in _as_list(event_groups)]
     lines = list(ic_lines) + ["_ = %s" % e["value"] for g in groups for e in g]
@@ -754,8 +817,8 @@ def extend_fields(fields, ic_lines, event_groups, states):
                 ext[str(v)] = {"add": e_e - es, "replace": e_e, "multiply": (e_e - v * es) / xs}[ev["method"]]
         ok = True
         for k, val in ext.items():
-            val = spy.simplify(val)
-            if val.free_symbols & state_syms:
+            val = simplified(val)
+            if val is None or val.free_symbols & state_syms:
                 ok = False
                 break
             if val != 0:
@@ -766,7 +829,7 @@ def extend_fields(fields, ic_lines, event_groups, states):
 
 
 def lift_start(ic_lines, t0events, point, vector, p, joint=False):
-    """{'point', 'vector'}: start state of a chain and a direction lifted onto it, or None on a pole."""
+    """{'point', 'vector'}: initial state of a chain and a direction lifted to it, or None at a pole."""
     p = int(p)
     ic_lines = _as_list(ic_lines)
     evs = _as_list(t0events)

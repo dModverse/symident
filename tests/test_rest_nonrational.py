@@ -156,7 +156,7 @@ def test_logarithmic_state_at_rest():
     hand = det(f, {"y": "s*x"}, trafo={"x": "x0", "a": "b*x0*log(x0/K)", "u": "0"}, positive=["b", "K", "s", "x", "x0"])
     assert (eq.rank, eq.dim) == (hand.rank, hand.dim) == (3, 4)
     (d,) = eq.symmetries
-    assert d["type"] == "scaling" and set(d["generator"]) == {"a", "K", "s"}
+    assert d["weights"] is not None and set(d["generator"]) == {"a", "K", "s"}
     assert set(hand.symmetries[0]["generator"]) == {"x0", "K", "s"}
 
 
@@ -211,3 +211,18 @@ def test_resting_state_outside_the_domain():
     assert rest["checked"] and rest["points"] > 0 and rest["in_domain"] == 0
     ok = det({"x": "k - a*x + u", "u": "0"}, {"y": "x"}, equilibrate=True)
     assert ok.info["resting"]["in_domain"] == ok.info["resting"]["points"]
+
+
+def test_a_direction_through_a_resting_exponential_is_written_in_the_model_symbols():
+    # the resting value holds an exponential of a state; every direction keeps the resting output
+    m = si.Model({"x": "a*exp(-x/s) - b"}, {"y": "k*x"})
+    r = si.detect(m, reconstruct=True, equilibrate=True, cores=1)
+    a, b, k, s, x = (spy.Symbol(n, positive=True) for n in "abksx")
+    loc = {n.name: n for n in (a, b, k, s, x)}
+    rest = s * spy.log(a / b)
+    gens = [d["generator"] for d in r.to_dict()["symmetries"]]
+    assert len(gens) == 3
+    for g in gens:
+        assert set(g) <= {"a", "b", "k", "s"}
+        g = {loc[c]: spy.sympify(v.replace("^", "**"), locals=loc).subs(x, rest) for c, v in g.items()}
+        assert spy.simplify(sum(v * spy.diff(k * rest, c) for c, v in g.items())) == 0

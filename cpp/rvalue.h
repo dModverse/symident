@@ -1,6 +1,6 @@
-// Plain C++ value types with the subset of the Rcpp interface the kernel uses: vectors,
-// column-major matrices and named lists. They hold no Python object, so the kernel runs
-// without the GIL; bindings.cpp converts at the boundary.
+// Plain C++ value types with the subset of the Rcpp interface used by the kernel: vectors,
+// column-major matrices and named lists. They contain no Python object, so the kernel runs without
+// the GIL; bindings.cpp converts at the boundary.
 
 #pragma once
 

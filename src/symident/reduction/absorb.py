@@ -5,8 +5,11 @@ import copy
 
 import sympy as spy
 
-from ..errors import SYMPY_FAILS, sympy_fail
+from ..errors import SYMPY_FAILS, LimitError, sympy_fail
 from ..rexpr import sym_sort
+from ..sym.exact import vanishes
+from ..sym.factor import cancel, factor, size
+from ..sym.invariants import SIMPLIFY_NODES, rational_det
 from ..sym.parse import model_sympify
 from .sign import set_positive, sgn
 
@@ -47,13 +50,16 @@ def _model(model, settings):
 
 
 def _zero(e):
-    """Whether `e` is zero, by cancellation and, for non-rational terms, by sympy's simplification."""
+    """Whether `e` is zero, determined by cancellation and, for non-rational terms, by sympy's simplification; a
+    non-rational term too large for it is refuted by a value, or None."""
     try:
-        z = spy.cancel(spy.together(e))
+        z = cancel(spy.together(e))
         if z == 0:
             return True
         if z.is_rational_function():
             return False
+        if size(z, cap=SIMPLIFY_NODES) > SIMPLIFY_NODES:
+            return vanishes(z)
         return spy.simplify(spy.expand_power_base(spy.powsimp(z))) == 0
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
@@ -67,8 +73,8 @@ def _total(e, m):
 
 def inversion(m):
     """The inversion of the unknown inputs from the first derivatives of the observables, or None: as many
-    observables as inputs, none reading an input, and the matrix of the derivatives of their time derivatives in
-    the inputs of a determinant that is not zero."""
+    observables as inputs, none of which depends on an input, and a nonzero determinant of the matrix of the
+    derivatives of their time derivatives with respect to the inputs."""
     w, h = m["inputs"], list(m["h"].values())
     if (
         len(h) != len(w)
@@ -79,23 +85,25 @@ def inversion(m):
         return None
     try:
         M = spy.Matrix([[spy.diff(_total(e, m), wj) for wj in w] for e in h])
-        det = spy.factor(spy.cancel(M.det(method="berkowitz")))
+        det = factor(rational_det(M))
+    except LimitError:
+        return None
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
-    if _zero(det):
+    if _zero(det) is not False:
         return None
     return {"determinant": str(det).replace("**", "^"), "signed": sgn(det) != 0}
 
 
 def _ok_part(e, free):
-    """Whether `e` reads only the symbols in `free`."""
+    """Whether `e` contains only the symbols in `free`."""
     return {str(s) for s in e.free_symbols} <= free
 
 
 def lift(gen, m, coords):
-    """The pointwise lift of the direction `gen`: (params, states, inputs) with xi_theta on the parameters only,
-    xi_x on the parameters and states, xi_w solved from the identities, or None where no such lift holds."""
+    """The pointwise lift of the direction `gen`: (params, states, inputs) with xi_theta depending on the parameters
+    only, xi_x on the parameters and states, xi_w solved from the identities, or None where no such lift exists."""
     states = [str(x) for x in m["f"]]
     params = [c for c in coords if c not in set(states)]
     sym = m["sym"]
@@ -118,7 +126,7 @@ def lift(gen, m, coords):
     for piv in [None] + pc:
         c = spy.Integer(1) if piv is None else G[piv]
         try:
-            H = {k: spy.cancel(v / c) for k, v in G.items()}
+            H = {k: cancel(v / c) for k, v in G.items()}
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             continue
@@ -161,7 +169,7 @@ def lift(gen, m, coords):
             return None
 
     def txt(e):
-        return str(spy.cancel(e)).replace("**", "^")
+        return str(cancel(e)).replace("**", "^")
 
     return {
         "params": {str(p): txt(v) for p, v in xi_p.items() if v != 0},
@@ -171,7 +179,7 @@ def lift(gen, m, coords):
 
 
 def _reads(gen, names):
-    """Whether a component of the generator `gen` reads one of `names`."""
+    """Whether a component of the generator `gen` depends on one of `names`."""
     for v in gen.values():
         try:
             if {str(s) for s in model_sympify(str(v)).free_symbols} & names:
@@ -183,9 +191,9 @@ def _reads(gen, names):
 
 
 def prepare(raw, model):
-    """(raw, notes): the detection `raw` of a model with unknown inputs with each direction that the inputs absorb
-    proven by the inversion of the inputs or by a pointwise lift, the generator of a lift restricted to the
-    parameters; a direction without either proof is marked with the reason. `notes` maps the index of a
+    """(raw, notes): the detection `raw` of a model with unknown inputs in which each direction absorbed by the
+    inputs is proven by the inversion of the inputs or by a pointwise lift, with the generator of a lift restricted
+    to the parameters; a direction without either proof is marked with the reason. `notes` maps the index of a
     direction to the proof."""
     from ..detection.classify import orbit_kind
 
@@ -240,8 +248,7 @@ def prepare(raw, model):
                 if (
                     w
                     and all(
-                        spy.cancel(model_sympify(lf["params"][k]) - model_sympify(f"({v})*{k}")) == 0
-                        for k, v in w.items()
+                        cancel(model_sympify(lf["params"][k]) - model_sympify(f"({v})*{k}")) == 0 for k, v in w.items()
                     )
                     and set(w) == set(lf["params"])
                 ):
@@ -254,7 +261,7 @@ def prepare(raw, model):
 
 
 def condition(note, inputs, positive):
-    """The condition under which the section of a direction the inputs absorb gives the output of a point."""
+    """The condition under which the section of a direction absorbed by the inputs reproduces the output of a point."""
     if positive is True:
         dom = ", ".join(inputs) + " positive"
     else:
@@ -273,7 +280,7 @@ def condition(note, inputs, positive):
 
 
 def annotate(red, raw, notes):
-    """The proofs `notes` of the directions of `raw` on the blocks of the reduction `red`."""
+    """Add the proofs `notes` of the directions of `raw` to the blocks of the reduction `red`."""
     from ..detection.classify import direction_order
 
     if not isinstance(red, dict) or not notes:

@@ -1,5 +1,5 @@
 # `pre-commit install` runs these on every commit; CI runs them on all files.
-exclude: ^tests/data/
+exclude: ^(tests/data|docs/benchmark/files)/
 
 ci:
   autoupdate_commit_msg: "chore(pre-commit): update hooks"
@@ -37,6 +37,7 @@ repos:
     hooks:
       - id: codespell
         additional_dependencies: ["tomli; python_version<'3.11'"]
+        exclude: ^docs/benchmark/
 
   - repo: https://github.com/pre-commit/pygrep-hooks
     rev: v1.10.0

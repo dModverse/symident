@@ -1,11 +1,14 @@
 Models
 ======
 
-A model in symident is a set of ordinary differential equations with observables, together
-with the experimental conditions, events and inputs under which it is observed. As running
-example we consider a precursor ``x1`` that is made basally and on a stimulus ``u``, and that
-becomes the observed product ``x2`` or is degraded. From rest, ``u`` switches on at
-:math:`t = 0` with one of two doses:
+A model consists of ordinary differential equations and observables, together with the experimental
+conditions, events and inputs under which the system is observed. This page describes the definition
+of a model.
+
+The running example of the guide describes a precursor ``x1`` that is produced at a basal rate and
+at an additional rate in response to a stimulus ``u``. The precursor is either degraded or converted
+into the product ``x2``, which is observed. The system is initially at rest, and ``u`` is switched
+on at :math:`t = 0` with one of two doses:
 
 .. math::
 
@@ -14,17 +17,20 @@ becomes the observed product ``x2`` or is degraded. From rest, ``u`` switches on
 
 .. index:: free initial values
 
-The *coordinates* of a model are the quantities whose identifiability is decided: the
-estimated parameters, here ``kb``, ``kin``, ``k1``, ``kl``, ``k2`` and ``s``, and the initial
-values that neither the model nor ``trafo`` fixes, the *free initial values*. Symbols listed in
-``fixed`` are known; they take *generic values*, i.e., values outside a set of measure zero,
-random values in the computation.
+The analysis determines which combinations of the *coordinates* of the model are identifiable. The
+coordinates are
+
+- the estimated parameters, here ``kb``, ``kin``, ``k1``, ``kl``, ``k2`` and ``s``,
+- the *free initial values*, i.e., the initial values that neither the model nor ``trafo`` fixes.
+
+Symbols listed in ``fixed`` are known and are not coordinates. They are assigned *generic values*,
+i.e., values outside a set of measure zero, which are drawn at random in the computation.
 
 Reaction networks and ODEs
 --------------------------
 
-:class:`symident.Model` takes either a reaction network, i.e., species, a stoichiometry with
-one row per reaction, and rate expressions, or the ODEs directly. Both give the same model:
+:class:`symident.Model` accepts either a reaction network or the ODEs. A reaction network is
+specified by the species, a stoichiometry with one row per reaction, and the rate expressions:
 
 .. code-block:: python
 
@@ -39,7 +45,7 @@ one row per reaction, and rate expressions, or the ODEs directly. Both give the 
                 events=[{"var": "u", "time": 0, "value": "dose", "method": "replace"}],
                 conditions={"rows": ["low", "high"], "cols": {"dose": [1, 10]}})
 
-The input ``u`` is zero at rest until the event sets it. As ODEs the same model reads
+The input ``u`` is zero at rest until it is set by the event. The equivalent definition by ODEs is
 
 .. code-block:: python
 
@@ -52,53 +58,55 @@ The input ``u`` is zero at rest until the event sets it. As ODEs the same model 
 Arguments
 ---------
 
-The further arguments of :class:`~symident.Model` describe how the model is observed:
+The other arguments of :class:`~symident.Model` specify the experiments and the prior knowledge
+about the parameters:
 
 .. index:: condition grid
 
 ``inputs``
-   input states, i.e., inputs that events set, as ``u`` above; they are zero at the start and
-   at rest.
+   input states, i.e., inputs that are set by events, such as ``u`` above. They are zero at the
+   start and at rest.
 ``unknown_inputs``, ``known_inputs``
-   unknown functions of time, and recorded functions of time of no assumed form
+   inputs that are functions of time without an assumed form, either unknown or recorded
    (:doc:`inputs`).
 ``events``
-   dicts with ``var``, ``time``, ``value`` and ``method`` (``replace``, ``add`` or
-   ``multiply``). ``root`` in place of ``time`` fires where an expression changes sign, and
-   ``cond`` lists the conditions, by their index from zero, in which the event occurs; by
-   default it occurs in all.
+   a list of dicts with ``var``, ``time``, ``value`` and ``method`` (``replace``, ``add`` or
+   ``multiply``). If ``root`` is given in place of ``time``, the event occurs where an expression
+   changes sign. ``cond`` lists the conditions in which the event occurs, by the index starting at
+   zero. By default the event occurs in all conditions.
 ``conditions``
-   the *condition grid*, one row per condition, i.e., per experiment, as
-   ``{"rows": [...], "cols": {name: [values]}}`` or a data frame.
-   A number fixes a symbol, and a string replaces it by an expression or another name. A
-   column named like a state gives the initial value of that state. Free initial values are
-   shared between conditions unless the grid or ``trafo`` sets them.
+   the *condition grid* with one row per condition, i.e., per experiment, given as a data frame or
+   as ``{"rows": [...], "cols": {name: [values]}}``. A number fixes a symbol, and a string replaces
+   it by an expression or another name. A column named like a state specifies the initial value of
+   that state. Free initial values are shared between conditions unless they are set by the grid or
+   by ``trafo``.
 ``trafo``
-   a parameter transformation, i.e., a dict of expressions by symbol; an entry named like a
-   state sets the initial value of that state. A list gives one dict per condition and must have as
-   many entries as the grid has rows.
+   a parameter transformation, i.e., a dict with an expression per symbol. An entry named like a
+   state sets the initial value of that state. A list specifies one dict per condition, and the
+   length must equal the number of rows of the grid.
 ``fixed``
-   known symbols; they take generic values and are no coordinates.
+   known symbols, which are assigned generic values and are not coordinates.
 ``parameters``
-   further symbols treated as parameters; the coordinates stay the same.
+   further symbols treated as parameters. The coordinates are not affected.
 ``totals``
-   conserved totals, name to expression, which the right-hand sides must conserve; a
-   coefficient may hold parameters, such as the volumes in ``V1*A + V2*B``. When they are
-   omitted, they are computed from the linear conservation laws, from the stoichiometry of
-   ``reactions`` or from the right-hand sides of the ODEs, and named ``total1``, ``total2``,
-   .... These are nonnegative combinations where such combinations span the laws, the same
-   for every order of the states. ``reduce_cq`` eliminates one species per total
-   (:doc:`detection`).
+   conserved totals, name to expression. They must be conserved by the right-hand sides. The
+   coefficients may contain parameters, such as the volumes in ``V1*A + V2*B``.
+
+   The totals can usually be omitted. They are then computed from the linear conservation laws,
+   based on the stoichiometry of ``reactions`` or the right-hand sides of the ODEs, and named
+   ``total1``, ``total2``, .... The computed totals are nonnegative combinations of the species
+   where such combinations span the laws, and they do not depend on the order of the states.
+   ``reduce_cq`` eliminates one species per total (:doc:`detection`).
 ``equilibrate``, ``positive``, ``reduce_cq``
-   defaults for :func:`~symident.detect`, which a call can override; not given, they are
-   ``False``, ``True`` and ``False``.
+   defaults for the options of :func:`~symident.detect`, which can be overridden in a call. If they
+   are not specified, they are ``False``, ``True`` and ``False``.
 
 .. _expressions:
 
 Expression language
 -------------------
 
-Expressions use ``+``, ``-``, ``*``, ``/``, powers (``^`` or ``**``) and the following
+Expressions are composed of ``+``, ``-``, ``*``, ``/``, powers (``^`` or ``**``) and the following
 functions:
 
 ==============================  ===========================================================
@@ -106,8 +114,9 @@ Exponential and logarithm       ``exp``, ``exp2``, ``exp10``, ``b^x`` with a pos
                                 rational ``b``, ``log``, ``ln``, ``log2``, ``log10``,
                                 ``log(x, b)``
 Roots and powers                ``sqrt``, ``cbrt``, ``root(x, n)``, ``pow(x, y)``, rational
-                                powers such as ``x^(1/2)``, free exponents ``x^n`` with a
-                                parameter ``n``
+                                powers such as ``x^(1/2)``, free exponents ``x^n`` with
+                                ``n`` a polynomial in the parameters with rational
+                                coefficients
 Trigonometric                   ``sin``, ``cos``, ``tan``, ``cot``, ``sec``, ``csc``,
                                 ``asin``, ``acos``, ``atan``, ``acot``, ``asec``, ``acsc``,
                                 ``atan2``
@@ -119,17 +128,19 @@ Switches                        ``piecewise``, ``ifelse``, ``Heaviside``, ``sign
                                 operators (:doc:`switches`)
 ==============================  ===========================================================
 
-The language is that of cppDE (``?cppDE::expressions``), with the following conventions:
+The language is identical to that of cppDE (``?cppDE::expressions``). The following conventions
+apply:
 
-- ``acot(x)`` is ``atan(1/x)``, and likewise for the other inverse reciprocal functions.
-- ``pi`` is π and cannot name a symbol; ``E`` is a name, ``exp(1)`` is Euler's number, and
-  ``time`` is the clock.
-- Logarithms, roots, fractional powers and bases of free exponents are real for a positive
-  argument. The detection takes generic values and needs no sign; an argument that the
-  ``positive`` coordinates do not make positive is named in ``info["limits"]``.
+- ``pi`` denotes π and cannot be used as a name of a symbol. ``E`` is an ordinary name, and Euler's
+  number is written as ``exp(1)``. ``time`` denotes the time of the model.
 - A rational power is written as a fraction, ``x^(1/2)``, not as ``x^0.5``.
-- ``floor``, ``ceiling`` and ``round`` are refused; their steps are written with
-  ``piecewise()``.
-- Other functions, such as ``erf`` and ``erfc``, need ``engine="symbolic"``, which accepts
-  every SymPy function but suits small models only. Requests for further functions are
-  welcome at https://github.com/dModverse/symident/issues.
+- Logarithms, roots, fractional powers and bases of free exponents are real for a positive argument.
+  The detection uses generic values and does not require the sign. If positivity of an argument does
+  not follow from the ``positive`` coordinates, the argument is listed in ``info["limits"]``.
+- ``acot(x)`` is defined as ``atan(1/x)``, and the other inverse reciprocal functions are defined
+  analogously.
+- ``floor``, ``ceiling`` and ``round`` are rejected. The steps of these functions can be
+  expressed by ``piecewise()``.
+- Other functions, such as ``erf`` and ``erfc``, require ``engine="symbolic"``. This engine accepts
+  every SymPy function but is suited for small models only. Requests for further functions can be
+  submitted at https://github.com/dModverse/symident/issues.

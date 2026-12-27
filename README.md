@@ -7,29 +7,26 @@
 
 <!-- description-start -->
 
-Structural identifiability of ODE models by Lie symmetries over finite fields, local and global.
+symident analyzes the structural identifiability of ODE models by Lie symmetries, in exact
+arithmetic.
 
-The **local analysis** computes the rank of the observability-identifiability matrix over
-F<sub>p</sub> in a C++ kernel, with the Lie order certified sufficient, and returns the
-non-identifiable directions as exact generators. A rank and a closed form are proven over ℚ or
-verified at random points with an error bound. The model is then reduced to identifiable
-parameters, with sections certified on the declared domain.
+- **Local:** the locally identifiable parameters and initial values, the non-identifiable directions
+  in closed form, and a reparametrization in locally identifiable parameters.
+- **Global:** how many values of these parameters give the same output, and the maps between them
+  where these are rational, such as an exchange of two rates.
 
-The **global analysis** counts the parameter values in the domain with the output of a generic
-one and returns the maps between them, the discrete symmetries, as rational maps. The count is
-certified exact, by the field of the output coefficients, or verified over ℚ with an error bound.
-
-Models have observables, conditions, events, known and unknown inputs, switches and resting
-states; PEtab problems are read directly, readouts at rest included. Large models are analyzed
-by kernels per chain of states over the columns each chain reads, with the jets reused across
-orders.
-
-symident continues the Lie-symmetry analysis of dMod (Merkt, Timmer and Kaschek,
-[Phys. Rev. E 92, 012920, 2015](https://doi.org/10.1103/PhysRevE.92.012920)); the
-[method chapters](https://dmodverse.github.io/symident/method.html) state the mathematics and
-the work it builds on.
+Every result is reported with a level of certainty: proven over ℚ, verified with an error bound,
+checked at random points, or open. Models may have several conditions, events, switches, known and
+unknown inputs and steady-state constraints, and PEtab problems are read directly. From R, use
+`symmetryDetection()` and `symmetryReduction()` in [dMod2](https://dmodverse.github.io/dMod2/).
 
 <!-- description-end -->
+
+The [documentation](https://dmodverse.github.io/symident/) starts with a
+[quickstart](https://dmodverse.github.io/symident/quickstart.html) and has the guide, the method
+with the work it builds on, the API reference, and a
+[benchmark](https://dmodverse.github.io/symident/benchmark.html) on the PEtab collection, the
+cases of a tool comparison, ion channels and spintronics.
 
 ## Installation
 
@@ -41,52 +38,7 @@ Wheels exist for Linux, macOS on Apple silicon and Windows and Python 3.10 to 3.
 on NumPy, SciPy, SymPy and python-flint. The global analysis and steady states with coupled
 balances need [msolve](https://msolve.lip6.fr), which `symident.install_msolve()` builds. The
 [installation page](https://dmodverse.github.io/symident/install.html) covers the build from
-source, the PEtab extra, msolve, and the use from R through
-[dMod2](https://dmodverse.github.io/dMod2/).
-
-## Example
-
-The two-compartment model with an input into the first compartment, observed in the second, is
-locally identifiable, but exchanging the elimination rate `k01` and the return rate `k12` keeps
-the output:
-
-```python
-import symident as si
-
-m = si.Model({"x1": "-(k21 + k01)*x1 + k12*x2 + u", "x2": "k21*x1 - k12*x2"}, {"y": "x2"}, known_inputs=["u"])
-res = si.detect(m, mode="global")
-print(res)
-# > Result:  structurally locally identifiable (rank 5 / 5)
-# >
-# > Global: values with the output of a generic one, counted at random points
-# >   2 over the algebraic closure, 1 or 2 in the domain (order 5, stable)
-# >   exactly 2 values at a generic point, proven
-# >   sigma1 (exact): k01 -> k12, x1 -> (k01*x2 - k12*x2 + k21*x1)/k21, k12 ->
-# >   k01; in the domain where (k01*x2 - k12*x2 + k21*x1)/k21 > 0
-# >   fundamental domain: k01 < k12
-```
-
-A model with non-identifiable directions prints them as generators, and `res.reduce()` returns
-the reparametrization to identifiable parameters; the
-[quickstart](https://dmodverse.github.io/symident/quickstart.html) shows both.
-
-## Interface
-
-|  |  |
-| -- | -- |
-| `Model(odes, observables, ...)` | ODEs or a reaction network with observables, conditions, events, inputs and switches |
-| `detect(model, ...)` | rank, identifiability and the non-identifiable directions (`Symmetries` of `Symmetry`) |
-| `detect(model, mode="global", global_options=...)` | also the count of the values with the same output and the discrete symmetries |
-| `reduce(result, ...)`, `result.reduce()` | reparametrization that removes the directions (`Reduction`) |
-| `result.discrete(...)` | the global analysis on a result of `detect()` |
-| `read_petab(path)`, `Model.from_petab(path)` | a `Model` from a PEtab problem, format version 1 or 2 (`pip install "symident[petab]"`) |
-| `reconst_control(...)` | settings of the saturation and the reconstruction |
-| `switches(...)` | diagnostic and route switches for a `with` block |
-| `install_msolve()` | builds msolve, needed for the global analysis and coupled steady states |
-| `PEtabError` | raised for a PEtab problem the reader does not support |
-
-Both results print a report; `summary()` adds the computation details and
-`to_dict()` returns the raw result.
+source, the PEtab extra, msolve and the use from R.
 
 ## Contact
 

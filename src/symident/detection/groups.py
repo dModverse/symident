@@ -4,6 +4,7 @@ import numpy as np
 
 from ..errors import SYMPY_FAILS, sympy_fail
 from ..gfp import invmod
+from ..sym.factor import factor
 from .sparse import _ints
 
 # leaves sent to the kernel together when the groups are formed
@@ -124,7 +125,7 @@ def shift_groups(vec, groups, leaf_names, point0):
                 else:
                     to = spy.Symbol(U[k]) - sum(b)
                 shift.append((spy.Symbol(leaf_names[g["rep"]]), to))
-            e = spy.factor(spy.cancel(e.subs(shift)))
+            e = factor(spy.cancel(e.subs(shift)))
             back = []
             for k, g in enumerate(groups):
                 zs = [spy.Symbol(leaf_names[x]) for x in [g["rep"]] + g["members"]]

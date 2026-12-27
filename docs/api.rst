@@ -47,7 +47,7 @@ Settings and programs
 Switches
 --------
 
-Each switch is an environment variable ``SYMIDENT_<NAME>`` or a keyword of
+Each switch is set by the environment variable ``SYMIDENT_<NAME>`` or by a keyword of
 :func:`switches`.
 
 Debugging:

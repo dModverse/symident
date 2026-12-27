@@ -23,38 +23,25 @@ def _has_msolve():
 
 
 def _captured(model, monkeypatch):
-    """The arguments of the first exact count of discrete() on the model."""
+    """The arguments of the first exact count of discrete() on the model, the search itself ended at once."""
     got = []
+    search = fieldproof.exact_fiber
 
     def record(*args, **kw):
         got.append((args, kw))
-        return {"exact": False, "why": "off", "generators": [], "seconds": 0.0}
+        return search(*args, **kw)
 
-    with monkeypatch.context() as m:
+    with monkeypatch.context() as m, work.caps(search_work=1):
         m.setattr(fieldproof, "exact_fiber", record)
         si.detect(model, mode="global", cores=1)
     assert got
     return got[0]
 
 
-def _search_by_projections(model, monkeypatch, cap=10**10):
-    """The exact count in this process with the dense relations off: only projections give relations."""
-    args, kw = _captured(model, monkeypatch)
-    series, orders, grp, syms, inputs = args[:5]
-    monkeypatch.setattr(fieldproof, "io_functions", lambda *a, **k: iter(()))
-    monkeypatch.setattr(fieldproof, "state_relation", lambda *a, **k: None)
-    fieldproof._REL.clear()
-    return fieldproof._exact_fiber(
-        series,
-        list(orders),
-        grp,
-        list(syms),
-        cap,
-        list(inputs),
-        random.Random(1),
-        list(kw.get("known", args[5] if len(args) > 5 else ())),
-        [],
-    )
+def _exact(model):
+    """The exact count of a global detection of the model."""
+    r = si.detect(model, mode="global", cores=1)
+    return r.info["discrete"]["certificate"]["exact"]
 
 
 def test_rational_reconstruction_of_one_variable_finds_unbalanced_degrees():
@@ -67,13 +54,14 @@ def test_rational_reconstruction_of_one_variable_finds_unbalanced_degrees():
         return sum(x * pow(t, k, p) for k, x in enumerate(c)) % p
 
     ts = list(range(1, 15))
-    got = ioproj.ratrec1(ts, [ev(N, t) * pow(ev(D, t), -1, p) % p for t in ts], p)
-    assert got is not None and got[1] == D and len(got[0]) == len(N)
+    V = np.array([[ev(N, t) * pow(ev(D, t), -1, p) % p] for t in ts], dtype=np.int64)
+    got = ioproj.ratrec_columns(ts, V, p)[0]
+    assert got is not None and list(got[1]) == D and len(got[0]) == len(N)
     # two points short of the degrees: no answer rather than a wrong one
-    assert ioproj.ratrec1(ts[:12], [ev(N, t) * pow(ev(D, t), -1, p) % p for t in ts[:12]], p) is None
+    assert ioproj.ratrec_columns(ts[:12], V[:12], p)[0] is None
 
 
-def test_rational_reconstruction_per_column_is_that_of_one_variable():
+def test_rational_reconstruction_per_column_has_the_values_of_the_column():
     p = all_primes()[0]
     rng = random.Random(3)
     ts = list(range(1, 21))
@@ -89,8 +77,9 @@ def test_rational_reconstruction_per_column_is_that_of_one_variable():
     cols.append([0] * len(ts))
     V = np.array(cols, dtype=np.int64).T
     got = [None if g is None else (list(g[0]), list(g[1])) for g in ioproj.ratrec_columns(ts, V, p)]
-    assert got == [ioproj.ratrec1(ts, [int(x) for x in V[:, e]], p) for e in range(V.shape[1])]
-    assert got[2] is None and got[5] == ([], [1])
+    for e, g in enumerate(got):
+        assert g is None or [ev(g[0], t) * pow(ev(g[1], t), -1, p) % p for t in ts] == list(V[:, e])
+    assert [e for e, g in enumerate(got) if g is None] == [2] and got[5] == ([], [1])
 
 
 def test_sparse_numerators_find_the_terms_of_a_polynomial():
@@ -132,19 +121,19 @@ def test_a_projection_is_proven_and_a_wrong_coefficient_fails(monkeypatch):
 
 
 @pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
-def test_the_exact_count_holds_with_projections_alone(monkeypatch):
-    m = si.Model({"x": "-a*x^2 + b*z", "z": "-c*z"}, {"y": "x"}, trafo={"x": "x0", "z": "1"})
-    out = _search_by_projections(m, monkeypatch)
-    assert out["exact"] is True
-    assert any(r.startswith("projection of observable 0") and r.endswith("proven") for r in out["relations"])
+def test_the_exact_count_holds_with_projections_alone():
+    # a relation of the observable past the degrees of the first dense configurations
+    out = _exact(si.Model({"x": "-a*x^9/(k + x) + z", "z": "-c*z"}, {"y": "x"}, trafo={"x": "x0", "z": "1"}))
+    assert out["exact"] is True and out["relations"]
+    assert all(r.startswith("projection of observable 0") and r.endswith("proven") for r in out["relations"])
 
 
 @pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
-def test_a_rational_model_is_proven_through_its_projection(monkeypatch):
-    m = si.Model({"x": "-a*x/(k + x) + z", "z": "-c*z"}, {"y": "x"}, trafo={"x": "x0", "z": "1"})
-    out = _search_by_projections(m, monkeypatch)
-    assert out["exact"] is True
-    assert any(r.endswith("proven") for r in out["relations"])
+def test_the_search_ends_where_the_meter_of_the_work_is_used_up():
+    m = si.Model({"x": "-a*x^9/(k + x) + z", "z": "-c*z"}, {"y": "x"}, trafo={"x": "x0", "z": "1"})
+    with work.caps(search_work=1):
+        out = _exact(m)
+    assert out["exact"] is False and out["why"].endswith("the cap search_work of 1 units of work was reached")
 
 
 @pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
@@ -182,8 +171,8 @@ def test_the_exact_output_coefficients_are_the_taylor_coefficients_of_a_rational
     t = {spy.Symbol(f"t{i}"): s for i, s in enumerate(series.cs)}
 
     def expr(q):
-        den = spy.prod([F.fac[k].as_expr() ** e for k, e in q[1].items()])
-        return (q[0].as_expr() / den).xreplace(t)
+        den = spy.prod([spy.sympify(str(F.fac[k])) ** e for k, e in q[1].items()])
+        return (spy.sympify(str(q[0])) / den).xreplace(t)
 
     a, k, c, x, z, x0 = (spy.Symbol(n) for n in ("a", "k", "c", "x", "z", "x0"))
     f = {x: -a * x / (k + x) + z, z: -c * z}
@@ -293,27 +282,9 @@ def test_coefficients_above_the_height_of_the_engine_primes_are_rebuilt(monkeypa
     assert any(abs(c.numerator) >= K for d in co.nums for c in d.values())
 
 
-def _search_by_elimination(model, monkeypatch, cap=10**10):
-    """The exact count in this process with the dense relations, the projections and the relations of the starts off:
-    only the elimination gives relations and starts."""
-    args, kw = _captured(model, monkeypatch)
-    series, orders, grp, syms, inputs = args[:5]
-    monkeypatch.setattr(fieldproof, "io_functions", lambda *a, **k: iter(()))
-    monkeypatch.setattr(fieldproof, "projection_functions", lambda *a, **k: iter(()))
-    monkeypatch.setattr(fieldproof, "state_relation", lambda *a, **k: None)
-    monkeypatch.setattr(fieldproof, "state_projection", lambda *a, **k: None)
-    fieldproof._REL.clear()
-    return fieldproof._exact_fiber(
-        series,
-        list(orders),
-        grp,
-        list(syms),
-        cap,
-        list(inputs),
-        random.Random(1),
-        list(kw.get("known", args[5] if len(args) > 5 else ())),
-        [],
-    )
+def _input_elimination():
+    # a known input: the elimination comes before the projections
+    return si.Model({"x1": "-a*x1^3 + x2*u", "x2": "-c*x2"}, {"y": "x1"}, known_inputs=["u"])
 
 
 def _saturable():
@@ -356,8 +327,8 @@ def test_the_elimination_drops_a_factor_nonzero_along_a_trajectory(monkeypatch):
 
 
 @pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
-def test_the_exact_count_holds_with_a_relation_by_elimination(monkeypatch):
-    out = _search_by_elimination(_saturable(), monkeypatch)
+def test_the_exact_count_holds_with_a_relation_by_elimination():
+    out = _exact(_input_elimination())
     assert out["exact"] is True
     assert any(
         r.startswith("elimination of observable 0") and r.endswith("coefficients proven") for r in out["relations"]
@@ -379,7 +350,7 @@ def test_the_first_subresultant_gives_the_common_root():
     assert (A * a + B).is_zero() and not A.is_zero()
 
 
-def test_the_elimination_stops_at_its_cap_on_terms(monkeypatch):
+def test_the_elimination_stops_at_the_cap_on_terms(monkeypatch):
     from symident.detection import elim
 
     args, _ = _captured(_saturable(), monkeypatch)
@@ -391,10 +362,9 @@ def test_the_elimination_stops_at_its_cap_on_terms(monkeypatch):
 
 
 @pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
-def test_the_relation_by_elimination_names_its_cap_in_the_log(monkeypatch):
+def test_the_relation_by_elimination_names_the_cap_in_the_log():
     with work.caps(elimination_terms=2):
-        out = _search_by_elimination(_saturable(), monkeypatch)
-    assert out["exact"] is False
+        out = _exact(_input_elimination())
     assert any(
         r.startswith("elimination: a polynomial of") and r.endswith("past the cap elimination_terms of 2")
         for r in out["relations"]
@@ -402,8 +372,9 @@ def test_the_relation_by_elimination_names_its_cap_in_the_log(monkeypatch):
 
 
 @pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
-def test_the_exact_search_ends_at_its_cap_on_entries_with_the_cap_named(monkeypatch):
-    out = _search_by_elimination(_saturable(), monkeypatch, cap=0)
+def test_the_exact_search_ends_at_the_cap_on_entries_with_the_cap_named():
+    with work.caps(search_entries=0):
+        out = _exact(_input_elimination())
     assert out["exact"] is False
     assert out["why"].endswith(
         "before the end of the search: the search reached the cap search_entries of 0 entries of the matrices reduced"
@@ -477,3 +448,46 @@ def test_the_saturation_leaves_a_start_that_enters_the_equations_alone(monkeypat
     fieldproof._REL.clear()
     rel = fieldproof._relations(args[0], args[3])
     assert fieldproof.saturated(rel) is rel
+
+
+def test_the_monomials_of_a_box_are_those_of_the_total_degree_inside_it():
+    for per, total in (([2, 0, 1, 3], 4), ([1, 1], 5), ([0, 0], 0), ([3], 2)):
+        want = [m for m in fieldproof._monomials(len(per), total) if all(e <= b for e, b in zip(m, per))]
+        assert ioproj.box_monomials(per, total) == want and ioproj.box_size(per, total) == len(want)
+        assert sorted(ioproj._box(len(per), total, per)) == sorted(want)
+
+
+def test_the_quotient_over_the_integers_exists_exactly_where_the_division_leaves_no_rest():
+    import flint
+
+    from symident.detection.elim import _quotient
+
+    R = flint.fmpz_mpoly_ctx.get(("x", "y"), "degrevlex")
+    x, y = R.gens()
+    a, b = 3 * x * y - 2 * y + 1, x**2 - y
+    assert _quotient(a * b, b) == a and _quotient(6 * a, R.constant(3)) == 2 * a
+    assert _quotient(a * b + 1, b) is None and _quotient(a, R.constant(2)) is None and _quotient(b, a) is None
+
+
+def test_the_saturation_past_the_products_of_a_derivative_adds_nothing_and_names_the_limit(monkeypatch):
+    from symident.detection import elim
+
+    args, _ = _captured(_input_model(), monkeypatch)
+    fieldproof._REL.clear()
+    rel = fieldproof._relations(args[0], args[3])
+    monkeypatch.setattr(elim, "_AUX_PRODUCTS", 1)
+    assert fieldproof.saturated(rel) is rel and "more than 1 term products" in rel.cut_aux
+
+
+def test_an_identity_past_its_products_is_no_answer(monkeypatch):
+    import flint
+
+    J = ioproj.Jets.__new__(ioproj.Jets)
+    J.R = flint.fmpq_mpoly_ctx.get(("x", "y"), "degrevlex")
+    x, y = J.R.gens()
+    J.zero, J.fac = J.R.from_dict({}), [x + y]
+    quos = [ioproj.Quo(x, []), ioproj.Quo(x * y, [(0, 2)])]
+    assert ioproj.combine(J, [y, -J.R.constant(1)], quos) == (x * y * (x + y) ** 2 - x * y, {0: 2})
+    monkeypatch.setattr(ioproj, "_IDENTITY_PRODUCTS", 3)
+    with pytest.raises(ioproj.JetTooLargeError):
+        ioproj.combine(J, [y, -J.R.constant(1)], quos)

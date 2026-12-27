@@ -224,6 +224,35 @@ def test_equilibrate():
     same_span(r, [{"kb": "kb", "b": "b", "c": "c", "s": "-s"}])
 
 
+def test_an_implicit_resting_state_keeps_the_scaling_of_the_regimes():
+    # a resting state without a closed form is solved at the sample points; a scaling that maps the
+    # balances to multiples of themselves stays a symmetry
+    f = {"x": "b - piecewise(k1*x^5 + x, x > c, k2*x)"}
+    r = det(f, {"y": "s*x"}, equilibrate=True, reconstruct=True)
+    assert (r.rank, r.dim) == (4, 5) and r.info["rank_status"]["status"] == "proven"
+    assert [s.weights for s in r.symmetries] == [{"b": "1", "c": "1", "k1": "-4", "s": "-1"}]
+
+
+def test_an_implicit_resting_state_holds_the_rank():
+    r = det({"x": "b - piecewise(k1*x^5 + x, x > c, k2*x)"}, {"y": "x"}, equilibrate=True)
+    assert r.identifiable and r.dim == 4
+
+
+def test_an_implicit_resting_state_holds_a_state_at_zero():
+    # a state whose balance vanishes with it rests at zero, held there in the solve of the other states
+    f = {"x": "b - piecewise(k1*x^5 + x, x > c, k2*x) - k3*z", "z": "-k4*z"}
+    r = det(f, {"y": "s*x"}, equilibrate=True, reconstruct=True)
+    assert (r.rank, r.dim) == (4, 7) and r.info["rank_status"]["status"] == "proven"
+    same_span(r, [{"b": "b", "c": "c", "k1": "-4*k1", "s": "-s"}, {"k3": "1"}, {"k4": "1"}])
+
+
+def test_an_implicit_resting_state_with_a_conservation_law():
+    # a law the right-hand sides obey and no total names leaves a line of resting states, parametrized by a state
+    f = {"x": "b - piecewise(k1*x^5 + x, x > c, k2*x)", "u": "-k3*u + k4*v", "v": "k3*u - k4*v"}
+    r = det(f, {"y": "s*x", "y2": "u"}, equilibrate=True, reconstruct=True)
+    assert (r.rank, r.dim) == (6, 8) and r.info["rank_status"]["status"] == "lower bound"
+
+
 def test_infeasible_regime_is_excluded():
     # (viii) a sign pattern the declared signs contradict is no regime, so a parameter
     # that acts only there is no coordinate; a surface between regimes with the same
@@ -274,7 +303,7 @@ def test_named_regimes():
 def test_unsupported():
     f = {"x": "piecewise(-k1*x, x > c, -k2*x)"}
     with pytest.raises(ValueError, match="gauge"):
-        det(f, {"y": "x"}, gauge=None)
+        det(f, {"y": "x"}, gauge="auto")
     with pytest.raises(ValueError, match="reduce_cq"):
         det(f, {"y": "x"}, reduce_cq=True)
 
@@ -308,7 +337,7 @@ _ROOT2 = [{"var": "x", "root": "(x - c)*(x - d)", "value": "0", "method": "repla
             {},
             "8192 sign patterns, more than 4096",
         ),
-        ({"x": "b - piecewise(k1*x^5 + x, x > c, k2*x)"}, {"equilibrate": True}, "has no closed form"),
+        ({"x": "piecewise((x^5 + x - b)^2, x > c, k2*(b - x))"}, {"equilibrate": True}, "which is not isolated"),
     ],
 )
 def test_documented_errors(f, kw, match):
@@ -373,6 +402,39 @@ def test_time_switch():
     assert r.info["switching"]["surfaces"] == ["tau - time = 0"]
 
 
+def test_a_time_switch_between_exponentials_of_decimal_exponents():
+    # decimal coefficients and logarithms of parameters in the exponents of a time switch
+    e1 = "log(a)*(1 + 0.123456789012345*time) + 0.234567890123456*log(b)*time"
+    e2 = "0.876543210987654*log(a) + log(b)*(0.345678901234567 + 0.0123456789012345*time^2)"
+    r = det({"x": f"-k*x*exp(piecewise({e1}, time < 5, {e2}))"}, {"y": "x"}, trafo={"x": "x0"})
+    assert r.identifiable and r.dim == 4
+
+
+def test_a_time_switch_rests_with_a_conserved_total():
+    v = "k1*(1 + piecewise(c1, time < 5, c2)*u)*x1 - k2*x2"
+    f = {"x1": f"-({v})", "x2": v, "u": "0"}
+    ev = [{"var": "u", "time": 0, "value": 1, "method": "replace"}]
+    m = si.Model(f, {"y": "x2"}, inputs=["u"], events=ev, totals={"T": "x1 + x2"})
+    r = si.detect(m, equilibrate=True, reduce_cq=True, cores=1)
+    assert r.identifiable and r.dim == 5
+
+
+def test_split_scalings_join_to_map_a_radical_start_into_the_span():
+    # each scaling alone moves the start off the span; the combination of both maps it into the span
+    f = {"x": "-k*x^2*piecewise(1, time < 2, c)"}
+    r = det(f, {"y": "s*x"}, trafo={"x": "2*a/(1 + sqrt(1 + 4*k*a))"}, reconstruct=True)
+    assert r.rank == 3 and r.info["switching"]["uncertified"] is None
+    assert [s.level for s in r.symmetries] == ["exact"]
+
+
+def test_a_state_without_a_resting_balance_is_a_coordinate_at_rest():
+    f = {"x": "b + a*u - piecewise(k1, x > c, k2)*x", "z": "u*(x - kz*z)", "u": "0"}
+    ev = [{"var": "u", "time": 0, "value": 1, "method": "replace"}]
+    m = si.Model(f, {"y1": "x", "y2": "s*z"}, inputs=["u"], events=ev)
+    r = si.detect(m, equilibrate=True, cores=1)
+    assert r.identifiable and r.dim == 8
+
+
 def test_root_event():
     # a reset at a root surface: a symmetry commutes with the reset and keeps the surface
     f = {"x": "a - k*x"}
@@ -432,8 +494,8 @@ def test_a_switched_input_model_at_rest_keeps_its_directions():
 
 def test_a_field_with_integer_weights_is_a_scaling():
     r = si.detect(si.Model({"x": "-k*x", "z": "piecewise(-a*z, z > c, -b*z)"}, {"y": "x"}), reconstruct=True)
-    kinds = {tuple(s.support): s.type for s in r.symmetries}
-    assert kinds[("a",)] == kinds[("b",)] == "scaling" and kinds[("c",)] == "general"
+    kinds = {tuple(s.support): s.kind for s in r.symmetries}
+    assert kinds[("a",)] == kinds[("b",)] == "scaling" and kinds[("c",)] == "translation"
     assert {tuple(s.support): s.weights for s in r.symmetries}[("a",)] == {"a": "1"}
 
 
@@ -447,7 +509,7 @@ def test_a_direction_the_rule_does_not_prove_is_a_candidate_not_a_symmetry():
     assert {s.level for s in r.symmetries} == {"exact"}
     cands = r.info["switching"]["candidates"]
     assert len(r.symmetries) + len(cands) == r.dim - r.rank
-    assert all(c["support"] and c["type"] in ("scaling", "general") for c in cands)
+    assert all(c["support"] and c["kind"] in ("scaling", "translation", "curved", None) for c in cands)
     assert r.info["rank_status"]["status"] == "lower bound" and r.info["switching"]["uncertified"]
     assert "up to" in repr(r) and "Candidates, not proven" in repr(r)
 
@@ -500,7 +562,7 @@ def test_regimes_name_a_surface_in_any_form():
 
 
 def _brief(r):
-    return r.rank, r.dim, r.info["coordinates"], sorted((s.type, s.level) for s in r.symmetries)
+    return r.rank, r.dim, r.info["coordinates"], sorted((str(s.kind), s.level) for s in r.symmetries)
 
 
 @pytest.mark.parametrize(
@@ -585,24 +647,6 @@ def test_a_parameter_of_an_excluded_regime_is_reported():
     assert (r.rank, r.dim) == (3, 3)
 
 
-def test_every_regime_enters_a_start_and_a_switched_copy():
-    from types import SimpleNamespace
-
-    from symident.detection.hybrid import _uncovered
-
-    cd = SimpleNamespace(name="c1", regimes=[[1], [-1]])
-    full = [
-        {"cd": cd, "sides": [1]},
-        {"cd": cd, "sides": [1], "switch": (1, [-1])},
-        {"cd": cd, "sides": [-1]},
-        {"cd": cd, "sides": [-1], "switch": (1, [1])},
-    ]
-    st = SimpleNamespace(conds=[cd], unknown=[])
-    assert _uncovered(st, full) == []
-    assert _uncovered(st, full[:2]) == [("c1", [1], "switched"), ("c1", [-1], "start")]
-    assert _uncovered(st, [full[0], full[2]]) == [("c1", [1], "switched"), ("c1", [-1], "switched")]
-
-
 def test_a_fresh_coordinate_that_reaches_no_observable_keeps_the_rank_proven():
     f = {"x": "piecewise(-a*x, x > c, -b*x)", "z": "-d*z"}
     r = det(f, {"y": "x"}, reconstruct=True)
@@ -615,7 +659,7 @@ def test_fresh_coordinates_that_drop_rank_together_are_checked_at_a_random_point
     r = det(f, {"y1": "w", "y2": "x*z"}, trafo={"w": "1"}, reconstruct=True)
     pj, st = r.info["projection"], r.info["rank_status"]
     assert (r.rank, r.dim) == (5, 7) and pj["status"] == "verified"
-    assert st["status"] == "verified" and 0 < st["probability"] < 1e-4
+    assert st["status"] == "verified" and 0 < st["error_bound"] < 1e-4
 
 
 def test_rows_of_full_rank_without_fresh_coordinates_prove_the_rank():

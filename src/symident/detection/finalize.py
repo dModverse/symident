@@ -6,9 +6,11 @@ import warnings
 import sympy as spy
 
 from .. import state
-from ..errors import SYMPY_FAILS, sympy_fail
+from ..errors import SYMPY_FAILS, LimitError, sympy_fail
 from ..rexpr import get_symbols, replace_symbols, sym_sort
 from ..sym.charts import log_arg_back_vec, scaling_weights
+from ..sym.exact import bounded_cancel, bounded_lcm
+from ..sym.factor import factor
 from ..sym.parse import model_sympify
 from .conditions import scaling_component
 
@@ -65,17 +67,17 @@ def _lift(d, gen):
 
 
 def level_of(d, gen):
-    """ "exact" when proven over Q, "verified" when checked modulo a prime on every entry, "checked" when on part
-    of them, "open" without a closed form."""
+    """ "exact" if proven over Q, "verified" if checked modulo a prime on every entry at uniform points, "checked" if
+    checked on part of the entries or at points with redrawn parameters, "open" without a closed form."""
     if gen is None:
         return "open"
     if d.get("exact"):
         return "exact"
-    return "checked" if d.get("partial_check") else "verified"
+    return "checked" if d.get("partial_check") or d.get("conditioned_check") else "verified"
 
 
 def display_form(syms):
-    """Factored display form of the components where it is shorter."""
+    """Factored display form of the components if it is shorter."""
     out = []
     for d in syms:
         if d["generator"] is None or d["type"] == "scaling":
@@ -88,7 +90,7 @@ def display_form(syms):
                 disp[k] = x.replace("**", "^")
                 continue
             try:
-                y = str(spy.factor(model_sympify(x)))
+                y = str(factor(model_sympify(x)))
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 y = x
@@ -107,8 +109,13 @@ def denominator(xi):
         loc = red_locals(comp)
         acc = spy.Integer(1)
         for x in comp:
-            acc = spy.lcm(acc, spy.fraction(spy.cancel(spy.together(spy.sympify(x, locals=loc))))[1])
+            e = bounded_cancel(spy.together(spy.sympify(x, locals=loc)))
+            if e is None:
+                return None
+            acc = bounded_lcm(acc, spy.fraction(e)[1])
         return str(acc).replace("**", "^")
+    except LimitError:
+        return None
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
@@ -120,7 +127,7 @@ def tidy(x):
     wide = n_sym > 10 or len(x) > 600
     try:
         e = spy.sympify(x.replace("^", "**"), locals=red_locals(x))
-        y = str(spy.together(e) if wide else spy.factor(spy.cancel(e))).replace("**", "^")
+        y = str(spy.together(e) if wide else factor(spy.cancel(e))).replace("**", "^")
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         y = x
@@ -212,10 +219,10 @@ def finalize(raw, method, settings, elapsed=None, coordinates=None):
         "segments": raw.get("segments"),
         "coordinates": list(raw["coordinates"]) if raw.get("coordinates") is not None else coordinates,
         "settings": settings,
-        "elapsed": elapsed,
+        "seconds": elapsed,
         "timing": raw.get("timing"),
         "verification": raw.get("verification"),
-        "bound": raw.get("bound"),
+        "closed_form_bound": raw.get("bound"),
         "attempts": [
             {"support": d.get("support"), "attempts": [list(a) for a in d["attempts"]]}
             for d in raw_syms

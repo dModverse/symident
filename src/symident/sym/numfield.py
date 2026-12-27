@@ -14,8 +14,8 @@ class NumberField:
     1, s, ..., s^(d-1)."""
 
     def __init__(self, w):
-        """`w`: the integer coefficients of an irreducible polynomial in t, lowest degree first; s = lc(w) t makes it
-        monic over Z."""
+        """`w`: the integer coefficients of an irreducible polynomial in t, lowest degree first; the substitution
+        s = lc(w) t yields a monic polynomial over Z."""
         w = [int(c) for c in w]
         while len(w) > 1 and w[-1] == 0:
             w.pop()
@@ -97,7 +97,7 @@ class NumberField:
         return not any(a)
 
     def residue(self, a, p, tau):
-        """The image of `a` modulo the prime (p, s - tau); None where p divides a denominator."""
+        """The image of `a` modulo the prime (p, s - tau); None if p divides a denominator."""
         acc = 0
         for c in reversed(a):
             if c.denominator % p == 0:
@@ -106,8 +106,8 @@ class NumberField:
         return acc
 
     def primes_of_degree_one(self, p):
-        """The roots tau of W modulo p, one prime (p, s - tau) of degree one each, where W is square-free modulo p
-        (so p is unramified in the field); [] otherwise."""
+        """The roots tau of W modulo p, each corresponding to a prime (p, s - tau) of degree one, if W is square-free
+        modulo p (so that p is unramified in the field); [] otherwise."""
         if self.d <= 1:
             return [0]
         Wp = [c % p for c in reversed(self.W)]
@@ -124,26 +124,9 @@ def _roots_mod(W, p):
     return [0] + out if W[0] % p == 0 else out
 
 
-def charpoly(K, A):
-    """The coefficients of det(z I - A) over the number field K, highest degree first, by Faddeev and LeVerrier: only
-    products in K and divisions by integers."""
-    n = len(A)
-    c = [K.one]
-    M = [[K.zero] * n for _ in range(n)]
-    for k in range(1, n + 1):
-        # M_k = A M_{k-1} + c_{k-1} I, c_k = -tr(A M_k) / k
-        AM = [[_dot(K, A[i], [M[r][j] for r in range(n)]) for j in range(n)] for i in range(n)]
-        M = [[K.add(AM[i][j], c[-1]) if i == j else AM[i][j] for j in range(n)] for i in range(n)]
-        tr = K.zero
-        for i in range(n):
-            tr = K.add(tr, _dot(K, A[i], [M[r][i] for r in range(n)]))
-        c.append(K.scale(tr, Fraction(-1, k)))
-    return c
-
-
 def charpoly_mod(A, p):
-    """The coefficients of det(z I - A) over GF(p), highest degree first, for an integer matrix A and p above the
-    size of A (Faddeev and LeVerrier)."""
+    """The coefficients of det(z I - A) over GF(p), highest degree first, for an integer matrix A and p larger
+    than the size of A (Faddeev-LeVerrier algorithm)."""
     n = len(A)
     c = [1]
     M = [[0] * n for _ in range(n)]
@@ -155,17 +138,9 @@ def charpoly_mod(A, p):
     return c
 
 
-def _dot(K, row, col):
-    acc = K.zero
-    for a, b in zip(row, col):
-        if any(a) and any(b):
-            acc = K.add(acc, K.mul(a, b))
-    return acc
-
-
 def cycle_type(coeffs, p):
     """The degrees of the irreducible factors over GF(p) of a monic polynomial (coefficients mod p, highest degree
-    first), in decreasing order; None where it is not square-free modulo p."""
+    first), in decreasing order; None if it is not square-free modulo p."""
     f = gf_monic([int(c) % p for c in coeffs], p, ZZ)[1]
     if len(f) <= 2:
         return [1] * (len(f) - 1)

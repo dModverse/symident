@@ -1,14 +1,17 @@
 """Closed forms of narrow directions from jets of the observables."""
 
+import functools
+
 import sympy as spy
 
 from .. import session
 from ..rexpr import replace_symbols
+from .factor import factor
 from .parse import _as_list, _make_local_parse
 
 
 def _chars(e, cap):
-    """len(str(e)), or a number above `cap` where the tree of `e` alone shows the string to be longer."""
+    """len(str(e)), or a number above `cap` if the expression tree of `e` already implies a longer string."""
     n, stack = 0, [e]
     while stack:
         n += 1
@@ -17,6 +20,54 @@ def _chars(e, cap):
             return n // 2
         stack.extend(stack.pop().args)
     return len(str(e))
+
+
+class _Jets:
+    """The Lie derivatives of the observables of one condition and the gradients of the derivatives at the initial
+    values, with their lengths; every support of a direction reads the same ones."""
+
+    def __init__(self, states, rhs, ic, g):
+        self.states, self.rhs, self.ic = states, rhs, ic
+        self.orders = [[(h, 0) for h in g]]
+        self.start, self.entries = {}, {}
+
+    def entry(self, order, i, z, cap):
+        """(dh/dz, length) for the i-th derivative h of the order at the initial values, the length as _chars()."""
+        key = (order, i, z, cap)
+        if key not in self.entries:
+            h = self.start.get((order, i))
+            if h is None:
+                h = self.orders[order][i][0]
+                h = self.start[(order, i)] = h.xreplace(self.ic) if self.ic else h
+            d = spy.diff(h, z)
+            self.entries[key] = (d, _chars(d, cap))
+        return self.entries[key]
+
+    def extend(self, order, cap):
+        """The derivatives (h, length) of the order, one by one, from those of the order before; none after the first
+        longer than `cap`."""
+        if len(self.orders) == order:
+            self.orders.append([])
+        now, before = self.orders[order], self.orders[order - 1]
+        for i in range(len(before)):
+            if i == len(now):
+                h = before[i][0]
+                d = sum((spy.diff(h, x) * r for x, r in zip(self.states, self.rhs)), spy.Integer(0))
+                now.append((d, _chars(d, cap)))
+            yield now[i]
+
+
+@functools.lru_cache(maxsize=32)
+def _jets_of(f, ic, g):
+    """_Jets of the lines "X = e" of `f` and `ic` and the observables `g`."""
+    local, parse = _make_local_parse([*f, *ic, *g])
+
+    def pairs(lines):
+        split = [l.split(" = ", 1) for l in lines]
+        return [(local.get(a.strip(), spy.Symbol(a.strip())), spy.sympify(parse(b))) for a, b in split]
+
+    fl = pairs(f)
+    return _Jets([x for x, _ in fl], [e for _, e in fl], dict(pairs(ic)), [spy.sympify(parse(x)) for x in g])
 
 
 def jet_generator(conds, support, anchor, max_order=8, max_chars=20000, work_limit=None):
@@ -37,12 +88,7 @@ def _jet_core(conds, support, anchor, max_order, max_chars, work):
     m = len(support)
     if m < 2 or anchor not in support:
         return {"ok": False, "reason": "support"}
-    lines = []
-    for c in conds:
-        lines += list(_as_list(c["f"])) + list(_as_list(c["ic"])) + [str(x) for x in _as_list(c["g"])]
-    lines += support
-    local, parse = _make_local_parse(lines)
-    zs = [local.get(s, spy.Symbol(s)) for s in support]
+    zs = [spy.Symbol(s) for s in support]
     rng = session.current().rng("jets.point")
     point = {}
 
@@ -52,30 +98,19 @@ def _jet_core(conds, support, anchor, max_order, max_chars, work):
                 point[sym] = spy.Integer(rng.randint(2, 997))
         return e.xreplace(point)
 
-    parsed = []
-    for c in conds:
-        fl = [l.split(" = ", 1) for l in _as_list(c["f"])]
-        states = [local.get(a.strip(), spy.Symbol(a.strip())) for a, _ in fl]
-        rhs = [spy.sympify(parse(b)) for _, b in fl]
-        icd = {}
-        for l in _as_list(c["ic"]):
-            a, b = l.split(" = ", 1)
-            icd[local.get(a.strip(), spy.Symbol(a.strip()))] = spy.sympify(parse(b))
-        gs = [spy.sympify(parse(str(x))) for x in _as_list(c["g"])]
-        parsed.append((states, rhs, icd, gs))
+    jets = [_jets_of(*(tuple(str(x) for x in _as_list(c[k])) for k in ("f", "ic", "g"))) for c in conds]
     rows, numrows = [], []
     rank = 0
-    jets = [list(p[3]) for p in parsed]
     for order in range(max_order + 1):
-        for ci, (_states, _rhs, icd, _gs) in enumerate(parsed):
-            for h in jets[ci]:
+        for js in jets:
+            for i in range(len(js.orders[order])):
                 if work[0] > work[1]:
                     return {"ok": False, "reason": "work limit"}
-                he = h.xreplace(icd) if icd else h
-                row = [spy.diff(he, z) for z in zs]
+                got = [js.entry(order, i, z, max_chars // 20) for z in zs]
+                row = [r for r, _ in got]
                 if all(r == 0 for r in row):
                     continue
-                size = sum(_chars(r, max_chars // 20) for r in row)
+                size = sum(n for _, n in got)
                 work[0] += size
                 # a minor of rows this large does not simplify in bounded time
                 if size > max_chars // 20:
@@ -93,16 +128,11 @@ def _jet_core(conds, support, anchor, max_order, max_chars, work):
             break
         if order == max_order:
             break
-        for ci, (states, rhs, _icd, _gs) in enumerate(parsed):
-            new = []
-            for h in jets[ci]:
-                d = sum((spy.diff(h, states[i]) * rhs[i] for i in range(len(states))), spy.Integer(0))
-                size = _chars(d, max_chars)
+        for js in jets:
+            for _, size in js.extend(order + 1, max_chars):
                 work[0] += size
                 if size > max_chars:
                     return {"ok": False, "reason": "jet too large"}
-                new.append(d)
-            jets[ci] = new
     if rank < m - 1:
         return {"ok": False, "reason": "rank %d of %d within order %d" % (rank, m - 1, max_order)}
     M = spy.Matrix(rows)
@@ -120,7 +150,7 @@ def _jet_core(conds, support, anchor, max_order, max_chars, work):
         # cancel() and factor() only while they stay cheap; the caller verifies the
         # entry modulo a fresh prime either way
         if len(str(e)) <= max_chars // 40:
-            e = spy.factor(spy.cancel(e))
+            e = factor(spy.cancel(e))
         if len(str(e)) > max_chars:
             return {"ok": False, "reason": "closed form too large"}
         if e != 0:
@@ -129,7 +159,7 @@ def _jet_core(conds, support, anchor, max_order, max_chars, work):
 
 
 def _jet_expand_chains(conds):
-    """Chains of segments as jet conditions at gap order 0: the first and the later segments as two lists."""
+    """Chains of segments as jet conditions at gap order 0, in two lists: the first and the later segments."""
     out, extra = [], []
     for c in _as_list(conds):
         c = dict(c)

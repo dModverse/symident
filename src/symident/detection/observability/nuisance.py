@@ -1,4 +1,4 @@
-"""Nuisance coordinates: kernel results taken modulo the directions that lie within them alone."""
+"""Nuisance coordinates: kernel results modulo the directions that lie entirely within them."""
 
 import numpy as np
 
@@ -48,7 +48,7 @@ def _series_rank(S, nz, N, p, cols=()):
 
 
 def _series_quotient(o, cols, free, p):
-    """The series rows and rank of `o` with the directions within `cols` pinned by unit rows off a column basis."""
+    """The series rows and rank of `o` with the directions within `cols` fixed by unit rows outside a column basis."""
     nz, N = int(o["dim"]), int(o["N"])
     S = np.asarray(o["S"], dtype=np.int64).reshape(-1, nz * N)
     want = int(o["rank_s"]) + len(cols) - (_series_rank(S, nz, N, p, cols) if S.shape[0] else 0)

@@ -1,4 +1,4 @@
-"""Closed forms for the residual kernel directions, each verified at a fresh prime before it is adopted."""
+"""Closed forms for the residual kernel directions, each verified at a fresh prime before adoption."""
 
 import re
 import time
@@ -6,7 +6,7 @@ import time
 import numpy as np
 
 from ... import _core, state
-from ...errors import SYMPY_FAILS, RouteError, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, RouteError, swallow, sympy_fail
 from ...gfp import (
     PRIMES,
     canon_gauge,
@@ -21,7 +21,8 @@ from ...gfp import (
 from ...rexpr import sym_sort
 from ...sym.restforward import excluding_rates
 from ..closedform import recast_backsub, simplify
-from ..fields import field_directions, field_setup
+from ..cofactors import cofactor_direction
+from ..fields import field_directions, field_setup, regime_work
 from ..forward import fwd_adopt, perprime_forward_multi, perprime_forward_shared
 from ..interp import entry_degrees, exp_backsub, interpolate_direction
 from ..perprime import interpolate_perprime
@@ -33,6 +34,9 @@ from .narrow import _CSUFFIX, Narrow, back_substituted
 
 # minimal supports the narrow route tries beyond one per residual direction
 _CIRCUIT_CAP = 16
+
+# bytes of kernel results one call of the relevance probe returns at most, past one per core
+_PROBE_BYTES = 1 << 30
 
 _STATE_COL = re.compile(r"\|c([0-9]+)$")
 
@@ -54,8 +58,15 @@ def _actionable(reason):
 _LOG_FIRST = 2000
 
 
+def _probe_chunk(ref, cores):
+    """Points per kernel call of the relevance probe, kernels with the rows of `ref` within _PROBE_BYTES."""
+    size = max(1, np.asarray(ref.get("R", 0)).nbytes)
+    cores = max(1, int(cores))
+    return max(cores, (_PROBE_BYTES // size) // cores * cores)
+
+
 class Reconstruction:
-    """The residual directions of one analysis, closed in turn by each route."""
+    """The residual directions of one analysis, closed by the routes in sequence."""
 
     def __init__(self, an, residual):
         self.an = an
@@ -63,6 +74,7 @@ class Reconstruction:
         self.residual = list(residual)
         self.ctrl = an.ctrl
         self.dir_call = an.dir_call()
+        self._shared_kernels = {}
         # the kernels that propose closed forms: on a cover of the conditions where the path has one
         self.kb = an.kbatch_cover if an.can_batch else an.kbatch
         # the closed forms of the narrow route are checked together after the route, where the path allows it and
@@ -71,7 +83,12 @@ class Reconstruction:
         self.t0 = time.monotonic()
         self.probe_next = self.sc["pool_next"]
         self.pool_next = self.probe_next + an.n_aug * (self.ctrl["probe_retries"] + 16)
-        self.zvals0 = np.asarray(self.sc["point0"])[an.z_slots] if len(an.z_slots) else None
+        # the entry of the logarithm of a recast base is the entry of the kernel itself, not scaled by the value
+        self.z_plain = set()
+        if an.joint:
+            l_cols = [an.sys.z_index_local[x] for x in an.sys.l_names if x in an.sys.z_index_local]
+            self.z_plain = {an.znames[c] for wc in an.sys.wide_cols for c in wc[l_cols]}
+        self.zvals0 = an.unit_z(np.asarray(self.sc["point0"])[an.z_slots]) if len(an.z_slots) else None
         self._rest_kind = None
         self._gauge = None
         self.phys_cols = [i for i, z in enumerate(an.znames) if z not in an.zsn] if an.joint else None
@@ -80,13 +97,27 @@ class Reconstruction:
         # kernel vectors of the directions closed so far, beyond the scalings
         self.closed = np.zeros((an.nz, 0), dtype=np.int64)
 
+    def unit_fns(self, g):
+        """The gauge `g` with `zvals` passed to each residue function through unit_z()."""
+        if not self.an.z_unit.any():
+            return g
+
+        def wrap(fn):
+            def out(rp, p, zvals=None):
+                return fn(rp, p, self.an.unit_z(zvals))
+
+            out.__dict__.update(fn.__dict__)
+            return out
+
+        return dict(g, residue_fns=[None if fn is None else wrap(fn) for fn in g.get("residue_fns") or []])
+
     def tlog(self, msg):
         """Print `msg` with the elapsed time when timing is on."""
         if self.an.run.timing:
             print(f"[sym {time.monotonic() - self.t0:6.1f}s] {msg}", flush=True)
 
     def attempt(self, route, entry=None, reason=None, support=None):
-        """Record why `route` left a direction open: from an open `entry` or a `reason`."""
+        """Record the reason why `route` did not close a direction: from an open `entry` or a `reason`."""
         if entry is not None:
             if entry.get("closed_form"):
                 return
@@ -95,7 +126,8 @@ class Reconstruction:
         self.tlog(f"{route}: {reason}")
 
     def with_attempts(self, entries):
-        """Open entries with the attempts on their support; a reason naming no cap yields to the last one that does."""
+        """The open entries with the attempts on their support; a reason that names no cap is replaced by the last
+        one that names a cap."""
         out = []
         for e in entries:
             if e.get("closed_form") or not self.attempts:
@@ -116,7 +148,7 @@ class Reconstruction:
         return null_residues(self.sc["ref"], fc, PRIMES[0])
 
     def drop_spanned(self, span):
-        """Keep the residual directions outside `span`, growing it with each kept one."""
+        """Retain the residual directions outside `span`, which is extended by each retained direction."""
         nz, P = self.an.nz, PRIMES[0]
         keep = []
         for fc in self.residual:
@@ -131,7 +163,7 @@ class Reconstruction:
     # ---- relevance probes -------------------------------------------------------------
 
     def probe(self, kb, piv0, first, base=None, leaves=None):
-        """The kernel with one leaf perturbed at a time, retried until the pivots match."""
+        """The kernel with one leaf perturbed at a time, repeated until the pivots match."""
         an, sc, ctrl = self.an, self.sc, self.ctrl
         if base is None:
             base = sc["point0"]
@@ -161,10 +193,10 @@ class Reconstruction:
 
     def probe_groups(self, kb, piv0, first, res_fn, ref, base=None, stop_above=None, vecs=None, lanes=None):
         """Relevance probe by bisection over leaf groups; a group that leaves the residues unchanged is irrelevant.
-        With `stop_above`, the groups halve down to single leaves, and None is returned as soon as more leaves off
-        the auxiliary ones are relevant. With `vecs` (the kernel vectors of the residues at `base`, nz x D), a
-        group leaves the residues unchanged where the vectors annihilate the rows at the point of the group
-        (Analysis.lanes), and the kernel is formed only where a single leaf moves them; `lanes` replaces
+        With `stop_above`, the groups are bisected down to single leaves, and None is returned as soon as more leaves
+        outside the auxiliary ones are relevant. With `vecs` (the kernel vectors of the residues at `base`, nz x D),
+        a group leaves the residues unchanged where the vectors annihilate the rows at the point of the group
+        (Analysis.lanes), and the kernel is computed only where a single leaf changes them; `lanes` replaces
         Analysis.lanes."""
         an, sc, ctrl, P = self.an, self.sc, self.ctrl, PRIMES[0]
         if vecs is None:
@@ -188,6 +220,7 @@ class Reconstruction:
             groups = [list(range(i, min(an.n_aug, i + per))) for i in range(0, an.n_aug, per)]
             aux, found = set(an.aux_leaves), 0
         single = []
+        chunk = _probe_chunk(ref, an.run.cores)
         while groups:
             perts = []
             for g in groups:
@@ -197,18 +230,23 @@ class Reconstruction:
                 perts.append(pt)
             zero = lanes(perts, [P] * len(perts), sc["nt_used"], vecs) if lanes is not None else None
             if zero is None:
-                cands = kb(perts, [P] * len(perts), sc["nt_used"])
+                need = list(range(len(groups)))
             else:
                 moved = [gi for gi, g in enumerate(groups) if zero[gi] is None or not zero[gi].all()]
                 need = [gi for gi in moved if len(groups[gi]) == 1]
-                cands = [None] * len(groups)
-                for gi, cd in zip(need, kb([perts[gi] for gi in need], [P] * len(need), sc["nt_used"]) if need else []):
-                    cands[gi] = cd
+            # per group: pivots as at the base, the residues, the kernel where a single leaf moves them; the
+            # kernels in chunks, so that a round holds only the kernels it keeps
+            seen = [(False, None, None)] * len(groups)
+            for s in range(0, len(need), chunk):
+                part = need[s : s + chunk]
+                for gi, cd in zip(part, kb([perts[gi] for gi in part], [P] * len(part), sc["nt_used"])):
+                    piv_ok = ok(cd) and ints(cd["pivots"]) == piv0
+                    v = res_fn(cd, P) if piv_ok else None
+                    moves = zero is not None or v is None or not np.array_equal(np.asarray(v), np.asarray(bv))
+                    seen[gi] = (piv_ok, v, cd if piv_ok and moves and len(groups[gi]) == 1 else None)
             nxt = []
             for gi, g in enumerate(groups):
-                cd = cands[gi]
-                piv_ok = ok(cd) and ints(cd["pivots"]) == piv0
-                v = res_fn(cd, P) if piv_ok else None
+                piv_ok, v, cd = seen[gi]
                 stays = (
                     v is not None and np.array_equal(np.asarray(v), np.asarray(bv))
                     if zero is None
@@ -261,7 +299,7 @@ class Reconstruction:
         an, nz, P = self.an, self.an.nz, PRIMES[0]
         try:
             ms0 = self.gauge()
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "minimal-support gauge")
             ms0 = {}
         cands = []
@@ -287,7 +325,7 @@ class Reconstruction:
             tried.add(key)
             try:
                 e = Narrow(self, v, anchor).run()
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "narrow route")
                 if state.env("ROUTEDIAG"):
                     import traceback
@@ -312,7 +350,7 @@ class Reconstruction:
 
     def _confirm(self, out, span):
         """The closed forms of the narrow route checked together on every condition (verify_batch); one that fails
-        is left open and leaves the span of the closed directions."""
+        remains open and is removed from the span of the closed directions."""
         an = self.an
         n0 = span.shape[1] - len(out)
         pend = [i for i, e in enumerate(out) if "pending_check" in e]
@@ -360,7 +398,7 @@ class Reconstruction:
         return kept, span[:, cols]
 
     def statics(self):
-        """Static subsystem fields that lie in the kernel, the residual reduced by them."""
+        """The static subsystem fields in the kernel; the residual is reduced by them."""
         an, nz, P = self.an, self.an.nz, PRIMES[0]
         N, pp = an.N, an.phys_params0
         stf = an.static_fields()
@@ -385,11 +423,42 @@ class Reconstruction:
                 if an.static_rows is None
                 else np.vstack([an.static_rows, f["lval"]])
             )
-            out.append({k: v for k, v in f.items() if k not in ("val", "lval")})
+            e = {k: v for k, v in f.items() if k not in ("val", "lval")}
+            e["random_checked"] = self._random_check(e)
+            out.append(e)
         if out:
             self.drop_spanned(span)
         self.tlog(f"static subsystems: {len(out)} field(s) closed, {len(self.residual)} residual direction(s) left")
         return out
+
+    def _random_check(self, e):
+        """Whether the closed form of `e` passes the kernel check at points uniform modulo the verification prime."""
+        an = self.an
+        vec = e.get("checked") or e.get("vector")
+        col = next((an.znames.index(k) for k in (vec or {}) if k in an.znames), None)
+        if not e.get("closed_form") or col is None or not an.joint:
+            return False
+        try:
+            trial = dict(e, vector=vec)
+            # the form states the columns off the resting states
+            phys = [i for i, z in enumerate(an.znames) if not _CSUFFIX.search(z)]
+            held = verify_in_nullspace(
+                trial,
+                col,
+                an.znames,
+                an.leaf_names_aug,
+                self.sc["point0"],
+                self.sc["nt_used"],
+                an.kcall,
+                self.pool_next,
+                an.nz,
+                cols=phys,
+                rest=an.sys,
+            )
+        except ROUTE_FAILS as exc:
+            swallow(exc, "closed form at random points")
+            return False
+        return held is True and not trial.get("partial_check") and not trial.get("conditioned_check")
 
     def _forward_entries(self, closed):
         """The closed forms of the forward route, each checked at points uniform modulo the verification prime."""
@@ -401,29 +470,8 @@ class Reconstruction:
                 e.setdefault("checked", dict(e["vector"]))
                 e["vector"] = recast_backsub(e["vector"], an.recast)
             e["route"] = "forward fit per prime"
-            vec = e.get("checked") or e.get("vector")
-            col = next((an.znames.index(k) for k in (vec or {}) if k in an.znames), None)
-            if e.get("closed_form") and col is not None and an.joint:
-                try:
-                    trial = dict(e, vector=vec)
-                    # the form states the columns off the resting states
-                    phys = [i for i, z in enumerate(an.znames) if not _CSUFFIX.search(z)]
-                    held = verify_in_nullspace(
-                        trial,
-                        col,
-                        an.znames,
-                        an.leaf_names_aug,
-                        self.sc["point0"],
-                        self.sc["nt_used"],
-                        an.kcall,
-                        self.pool_next,
-                        an.nz,
-                        cols=phys,
-                        env_fn=an.sys.rest_env,
-                    )
-                    e["random_checked"] = held is True and not trial.get("partial_check")
-                except Exception as exc:
-                    swallow(exc, "forward form at random points")
+            if e.get("closed_form") and an.joint:
+                e["random_checked"] = self._random_check(e)
             eb = an.multi.get("exp_back") or {}
             if e.get("closed_form") and eb.get("names") and e.get("vector"):
                 # the leaves of non-rational terms at rest back in the model symbols
@@ -433,7 +481,8 @@ class Reconstruction:
         return out
 
     def _forward_checked(self, entries):
-        """Forward forms completed by their solved rates; one zero or in the span of the directions found stays open."""
+        """The forward forms completed by their solved rates; a form that is zero or in the span of the directions
+        already determined remains open."""
         an, P = self.an, PRIMES[0]
         env = an._kernel_point()
         phys = [i for i, z in enumerate(an.znames) if not _CSUFFIX.search(z)]
@@ -478,7 +527,8 @@ class Reconstruction:
         return out
 
     def _forward_adopt(self, fwd):
-        """The closed forms of `fwd` for the residual directions: those outside the span of the directions found."""
+        """The closed forms of `fwd` for the residual directions: those outside the span of the directions already
+        determined."""
         n = len(self.residual)
         closed = [e for e in fwd or [] if e.get("closed_form")]
         if n == 0 or len(closed) <= n:
@@ -497,7 +547,7 @@ class Reconstruction:
         return kept if len(kept) == n else fwd_adopt(fwd or [], n)
 
     def _forward_retrying(self, run):
-        """`run()` again without the rates solved in a form that the kernel refutes, until the forms hold."""
+        """Repeat `run()` without the rates solved in a form that the kernel refutes, until the forms are confirmed."""
         tried, fwd = [], None
         for _ in range(FORWARD_RETRIES + 1):
             with excluding_rates(tried):
@@ -538,7 +588,7 @@ class Reconstruction:
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "forward route")
             return None
 
@@ -554,7 +604,8 @@ class Reconstruction:
             run.cores_call, sys.warm_off = saved
 
     def rest_kind(self):
-        """How the resting state depends on the parameters (sym.steady.resting_kind), from the first resting system."""
+        """The type of dependence of the resting state on the parameters (sym.steady.resting_kind), from the first
+        resting system."""
         if self._rest_kind is None:
             an, sys = self.an, self.an.sys
             pv = sys.joint_pv(random_point(an.run.n_leaves, 104729), PRIMES[0])
@@ -605,7 +656,7 @@ class Reconstruction:
                 if state.env("ROUTEDIAG"):
                     print(f"[fwds] error: {err}")
                 fwd = None
-            except Exception as err:
+            except ROUTE_FAILS as err:
                 swallow(err, "forward route")
                 if state.env("ROUTEDIAG"):
                     print(f"[fwds] error: {err}")
@@ -628,7 +679,7 @@ class Reconstruction:
         return self._forward_entries(closed)
 
     def _moving_times(self):
-        """Whether an event time of some segment holds a coordinate."""
+        """Whether an event time of some segment contains a coordinate."""
         names = set(self.an.znames) | set(self.an.run.leaf_names)
         for t in self.an.multi["tapes"]:
             tm = str(t.get("ver_time") or "")
@@ -659,7 +710,7 @@ class Reconstruction:
             return interp
         try:
             hr = Homotopy(self, self.sc["point0"], self.sc["nt_used"]).run([self.residual[i] for i in open_])
-        except Exception as e:
+        except ROUTE_FAILS as e:
             swallow(e, "homotopy")
             self.tlog(f"homotopy: {e}")
             hr = None
@@ -677,13 +728,31 @@ class Reconstruction:
         self.tlog(f"homotopy: {len(found)} of {len(open_)} open direction(s) closed")
         return out
 
+    def shared_kcall(self, point, p, Nt):
+        """an.kcall() memoized by point, prime and order, for the checks at shared points."""
+        run = self.an.run
+        k = (np.asarray(point, dtype=np.int64).tobytes(), int(p), int(Nt), run.mtot, tuple(run.nt_cap or ()))
+        if k not in self._shared_kernels:
+            self._shared_kernels[k] = self.an.kcall(point, p, Nt)
+        return self._shared_kernels[k]
+
+    def _field_work_ok(self):
+        """Whether the regime detections of the field route remain within reconst_control(exact_work_cap)."""
+        an = self.an
+        work = regime_work(an.multi["tapes"], len(an.znames) - len(an.field_fixed(an.N)))
+        cap = an.ctrl.get("exact_work_cap", float("inf"))
+        if work <= cap:
+            return True
+        self.attempt("invariant fields", reason=f"regime detections of work {work} above exact_work_cap={cap:g}")
+        return False
+
     def fields(self, partial=False):
         """Directions from invariant fields of the unspecialized system."""
         an = self.an
         out = None
         try:
             fs = field_setup(an.multi, an.field_chains, an.run.cores, fixed=an.field_fixed(an.N))
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "field setup")
             fs = None
         an.field_setup_done = fs
@@ -705,10 +774,13 @@ class Reconstruction:
             except RouteError as err:
                 self.attempt("invariant fields", reason=str(err))
                 out = None
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "field directions")
                 out = None
         is_partial = isinstance(out, dict) and out.get("partial")
+        if fs is not None and (out is None or is_partial):
+            for why in fs["open"][fs["regime_of"][an.field_chains[0][0]] - 1]:
+                self.attempt("regime symmetries", reason=why)
         self.tlog(
             "global symmetries: "
             + (
@@ -724,19 +796,7 @@ class Reconstruction:
 
     def one(self, fc, rfn, log_coords=False, bank=None, fast_only=False, per_prime=False, degrees=None):
         """One direction interpolated, verified at a fresh prime and back-substituted."""
-        an, sc, P = self.an, self.sc, PRIMES[0]
-
-        def open_entry(reason):
-            v = rfn(sc["ref"], P, self.zvals0) if rfn is not None else self.residues(fc)
-            if v is None:
-                v = self.residues(fc)
-            return {
-                "support": sym_sort([an.znames[i] for i in np.nonzero(v)[0]]),
-                "type": "general",
-                "closed_form": False,
-                "reason": reason,
-            }
-
+        an, sc = self.an, self.sc
         args = (
             an.znames,
             an.z_slots,
@@ -778,8 +838,27 @@ class Reconstruction:
         self.pool_next = d["pool_next"]
         e = dict(d["entry"])
         e.pop("relevant_leaves", None)
+        return self.adopt(e, fc, rfn, log_coords=log_coords, per_prime=per_prime, fast_only=fast_only)
+
+    def adopt(self, e, fc, rfn, log_coords=False, per_prime=False, fast_only=False):
+        """The entry `e` of the direction of `fc` verified at a fresh prime and back-substituted; open otherwise."""
+        an, sc, P = self.an, self.sc, PRIMES[0]
+
+        def open_entry(reason):
+            v = rfn(sc["ref"], P, self.zvals0) if rfn is not None else self.residues(fc)
+            if v is None:
+                v = self.residues(fc)
+            return {
+                "support": sym_sort([an.znames[i] for i in np.nonzero(v)[0]]),
+                "type": "general",
+                "closed_form": False,
+                "reason": reason,
+            }
+
         if log_coords and e.get("closed_form"):
-            e["vector"] = {nm: simplify(f"({x})*{_coord(nm)}") for nm, x in e["vector"].items()}
+            e["vector"] = {
+                nm: x if nm in self.z_plain else simplify(f"({x})*{_coord(nm)}") for nm, x in e["vector"].items()
+            }
         verified = False
         if e.get("closed_form"):
             vargs = (e, fc, an.znames, an.leaf_names_aug, sc["point0"], sc["nt_used"], an.kcall)
@@ -791,7 +870,7 @@ class Reconstruction:
                     an.nz,
                     self.dir_call,
                     cols=cols,
-                    env_fn=an.sys.rest_env if an.joint else None,
+                    rest=an.sys if an.joint else None,
                 )
 
             if per_prime:
@@ -825,14 +904,16 @@ class Reconstruction:
         if self._gauge is None or self._gauge[0] != key:
             self._gauge = (
                 key,
-                minsupport_gauge(
-                    self.residual,
-                    an.scal_rows,
-                    PRIMES[0],
-                    an.nz,
-                    self.sc,
-                    an.free_cols,
-                    cand_cap=self.ctrl["minsupport_cand_cap"],
+                self.unit_fns(
+                    minsupport_gauge(
+                        self.residual,
+                        an.scal_rows,
+                        PRIMES[0],
+                        an.nz,
+                        self.sc,
+                        an.free_cols,
+                        cand_cap=self.ctrl["minsupport_cand_cap"],
+                    )
                 ),
             )
         return self._gauge[1]
@@ -851,7 +932,7 @@ class Reconstruction:
         return self.probe(self.kb, self.sc["pivots"], self.probe_next)
 
     def peeled(self):
-        """Minimal-support directions read off in log coordinates."""
+        """Minimal-support directions determined directly in log coordinates."""
         nz = self.an.nz
         ms = self.gauge()
         out = []
@@ -871,8 +952,52 @@ class Reconstruction:
             self.drop_spanned(vec)
         return out
 
+    def cofactored(self):
+        """Minimal-support directions whose log-coordinate entries are cofactors of affine relations."""
+        an, sc, nz = self.an, self.sc, self.an.nz
+        ms = self.gauge()
+        out = []
+        if not (ms.get("anchors") and ms.get("vectors") is not None) or len(ms["anchors"]) != len(self.residual):
+            return out
+        vec = np.zeros((nz, 0), dtype=np.int64)
+        for gi, anchor in enumerate(ms["anchors"]):
+            fn = ms["residue_fns"][gi]
+            if fn is None:
+                continue
+            rel = direction_relevance(
+                anchor, sc["ref"], sc["pivots"], an.z_slots, an.n_aug, sc["point0"], self.rel_probe, fn
+            )
+            e, why = cofactor_direction(
+                fn,
+                anchor,
+                rel["relevant"],
+                rel["support_cols"],
+                sc["point0"],
+                self.kb,
+                sc["pivots"],
+                sc["nt_used"],
+                lambda pt: np.asarray(pt)[an.z_slots] if len(an.z_slots) else None,
+                an.leaf_names_aug,
+                an.znames,
+                (anchor, gi),
+            )
+            if e is None:
+                self.attempt("cofactor read-off", reason=why, support=[an.znames[c] for c in rel["support_cols"]])
+                continue
+            e = self.adopt(e, anchor, fn, log_coords=True)
+            self.attempt("cofactor read-off", e)
+            if e.get("closed_form"):
+                e["route"] = e["route"].replace("fit in log coordinates", "read-off by cofactors in log coordinates")
+                out.append(e)
+                vec = np.concatenate([vec, ms["vectors"][:, gi].reshape(nz, 1)], axis=1)
+        if out:
+            self.closed = np.concatenate([self.closed, vec], axis=1)
+            self.drop_spanned(vec)
+        self.tlog(f"cofactor read-off: {len(out)} closed, {len(self.residual)} remaining")
+        return out
+
     def ms_try(self, ms, fast_only):
-        """All directions in the minimal-support gauge, or None unless all close."""
+        """All directions in the minimal-support gauge, or None unless all have a closed form."""
         if not fast_only:
             self.tlog(
                 f"ms gauge: {len(ms['anchors'])} anchor(s) for {len(self.residual)} residual "
@@ -931,7 +1056,7 @@ class Reconstruction:
         # where the log-coordinate gauge closes a direction of large need, the gauge fit is the cheaper one
         early = [None] * len(self.residual)
         if any(nd > _LOG_FIRST for nd in needs):
-            lg = logcoord_gauge(self.residual, an.scal_rows, PRIMES[0], an.nz, sc, self.zvals0)
+            lg = self.unit_fns(logcoord_gauge(self.residual, an.scal_rows, PRIMES[0], an.nz, sc, self.zvals0))
             for ii in range(len(self.residual) if len(lg["anchors"]) == len(self.residual) else 0):
                 if needs[ii] > _LOG_FIRST and lg["residue_fns"][ii] is not None:
                     rec = self.one(lg["anchors"][ii], lg["residue_fns"][ii], log_coords=True)
@@ -952,7 +1077,6 @@ class Reconstruction:
                 sc["pivots"],
                 sc["nt_used"],
                 len(PRIMES),
-                self.ctrl,
             )
             self.pool_next = bk["pool_next"]
             if bk.get("ok"):
@@ -999,7 +1123,7 @@ class Reconstruction:
         if not all(e.get("closed_form") for e in interp):
             rescue(canon_gauge(self.residual, scal_rows, P, nz, sc))
         if not all(e.get("closed_form") for e in interp):
-            rescue(logcoord_gauge(self.residual, scal_rows, P, nz, sc, self.zvals0), True)
+            rescue(self.unit_fns(logcoord_gauge(self.residual, scal_rows, P, nz, sc, self.zvals0)), True)
         if not all(e.get("closed_form") for e in interp):
             self.tlog("rescues exhausted, trying ms sampling")
             msrec = self.ms_try(ms, False)
@@ -1010,7 +1134,7 @@ class Reconstruction:
     # ---- the sequence -----------------------------------------------------------------
 
     def run(self):
-        """All directions, scalings first; None when the stacked first step must rerun condition by condition."""
+        """All directions, scalings first; None when the stacked first step must be repeated condition by condition."""
         an, run = self.an, self.an.run
         # the caller reads no closed form of a direction with one in an `open_coords` column (the fresh
         # coordinates of a switch surface): such a direction stays open with the kernel support
@@ -1041,6 +1165,7 @@ class Reconstruction:
         # the invariant fields come from the regimes alone, which costs less than narrowing
         # each direction over every condition
         field_ok = run.ss_constraint and not an.recast and not state.get("inner") and not state.env("NOFIELDS")
+        field_ok = field_ok and bool(self.residual) and self._field_work_ok()
         interp, field_part, n_field_tried = None, [], 0
         if field_ok and self.residual:
             n_field_tried = len(self.residual)
@@ -1089,6 +1214,13 @@ class Reconstruction:
             fwd_late = self.forward_first(stacked_ss, late=True)
             if fwd_late:
                 fwd_first, interp = fwd_first + fwd_late, []
+        # after the read-offs, whose forms are shorter where they close; not through a recast, whose
+        # coordinates are not the leaves of the relations
+        plain = not an.recast and not (an.multi.get("exp_back") or {}).get("names") and not an.multi.get("log_params")
+        cofactored = self.cofactored() if interp is None and self.residual and plain else []
+        if cofactored:
+            ms = self.gauge()
+            interp = [] if not self.residual else None
         self.tlog("ms fast_only: no close, going dense" if interp is None else "ms fast_only: all closed")
         if interp is None and run.ss_constraint:
             interp = self.ms_try(ms, False)
@@ -1109,6 +1241,7 @@ class Reconstruction:
         return (
             an.scaling
             + narrowed
+            + cofactored
             + peeled
             + static_part
             + list(field_part)

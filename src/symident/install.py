@@ -17,7 +17,7 @@ _EXE = "msolve.exe" if sys.platform == "win32" else "msolve"
 
 
 def cache_dir():
-    """The per-user cache of symident.
+    """Return the per-user cache directory of symident.
 
     Returns
     -------
@@ -73,12 +73,12 @@ def _cache_bins():
 
 
 def find_msolve():
-    """The msolve to use and where it was found, (path, source), or (None, None).
+    """Locate the msolve executable and return (path, source), or (None, None).
 
-    Searched in order: `SYMIDENT_MSOLVE`, the builds in the cache, each
+    The search order is `SYMIDENT_MSOLVE`, the builds in the cache, each
     ``deps-msolve-<version>/bin/msolve`` (``msolve.exe`` on Windows) with an empty file
     ``deps-msolve-<version>/.msolve-complete``, then `msolve` on the `PATH` if it is a tested
-    version. Each candidate must solve a test system.
+    version. Each candidate must solve a test system correctly.
 
     Returns
     -------
@@ -103,12 +103,13 @@ def find_msolve():
 def install_msolve(dir=None, version=None, jobs=None, quiet=False, ask=None):
     """Build msolve from source into a per-user cache.
 
-    msolve solves the coupled resting-state systems of ``detect(..., equilibrate=True)`` and the
-    systems of :meth:`~symident.Symmetries.solution_count`.
-    It is built with static GMP, MPFR and FLINT; the build needs a C compiler, ``make``,
-    ``m4`` and ``curl`` or ``wget``, network access and a few minutes. Not available on
-    Windows. With the default ``dir`` symident finds the build without further settings; for
-    another ``dir`` set ``SYMIDENT_CACHE`` to it.
+    msolve is used to solve the coupled resting-state systems of ``detect(..., equilibrate=True)``
+    and the systems of the global analysis (``mode="global"``,
+    :meth:`~symident.Symmetries.discrete`, :meth:`~symident.Symmetries.solution_count`). It is built with static GMP,
+    MPFR and FLINT; the build requires a C compiler, ``make``, ``m4`` and ``curl`` or ``wget``,
+    network access and a few minutes. The function is not available on Windows. A build in the
+    default ``dir`` is found without further settings; for another ``dir``, ``SYMIDENT_CACHE`` must
+    be set to that directory.
 
     Parameters
     ----------
@@ -122,7 +123,7 @@ def install_msolve(dir=None, version=None, jobs=None, quiet=False, ask=None):
     quiet : bool
         Suppress the build output.
     ask : bool, optional
-        Ask before downloading; defaults to whether the session is interactive.
+        Request confirmation before the download; defaults to whether the session is interactive.
 
     Returns
     -------

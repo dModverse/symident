@@ -181,3 +181,80 @@ def test_a_unit_past_the_terms_is_not_built_at_higher_orders(monkeypatch):
         out = tower.run(_units(parts, coords), coords, True, limits)
     assert built == [1] and out["bound"] is None
     assert any("more terms than a count takes" in x for x in limits)
+
+
+def _swap_model():
+    coords = ["a", "k1", "k2", "b"]
+    parts = [
+        _part({"x1": "-k1*x1", "x2": "-k2*x2"}, {"y": "x1 + x2"}, {"x1": "a", "x2": "a"}),
+        _part({"x1": "-k1*x1 + b", "x2": "-k2*x2 + b"}, {"y": "x1 + x2"}, {"x1": "1", "x2": "1"}),
+    ]
+    syms = [spy.Symbol(c) for c in coords]
+    k1, k2 = syms[1], syms[2]
+    grp = [{s: s for s in syms}, {**{s: s for s in syms}, k1: k2, k2: k1}]
+    return coords, parts, syms, grp
+
+
+def test_the_invariants_of_a_group_are_pinned_where_the_moved_coordinates_are_not():
+    from symident.detection.fieldproof import invariant_generators
+
+    coords, parts, syms, grp = _swap_model()
+    gens, moved = invariant_generators(grp, syms)
+    assert [str(s) for s in moved] == ["k1", "k2"]
+    targets = {k: tower.target_polys(g, syms) for k, g in enumerate(gens)}
+    out = tower.run(_units(parts, coords), coords, True, [], targets=targets, moved=[1, 2])
+    assert out["pinned"] == [0, 3] and out["accepted"] == [0, 3]
+    assert out["accepted_targets"] == sorted(targets)
+    assert out["bound"] is not None and out["bound"] < 1e-6
+
+
+def test_a_group_too_small_leaves_the_tower_open():
+    coords, parts, _, _ = _swap_model()
+    out = tower.run(_units(parts, coords), coords, True, [])
+    assert 1 not in out["pinned"] and 2 not in out["pinned"]
+    assert out["bound"] is None
+
+
+def test_the_invariants_of_a_sign_change_hold_the_product():
+    from symident.detection.fieldproof import invariant_generators
+
+    p, q = spy.symbols("p q")
+    gens, moved = invariant_generators([{p: p, q: q}, {p: -p, q: -q}], [p, q])
+    assert set(moved) == {p, q}
+    field = [spy.cancel(g) for g in gens]
+    assert any(spy.cancel(g / (p * q)).is_number for g in field)
+
+
+def test_a_claim_on_equations_that_read_product_jets_takes_their_equations():
+    coords = ["a", "k", "c"]
+    part = _part({"x": "-k*x*y*z", "y": "-c*y", "z": "-y"}, {"o1": "x", "o2": "y + z"}, {"x": "a", "y": "1", "z": "2"})
+    unit = tower._Unit(discrete.Series([part], coords, True), 3, True)
+    raw = unit.raw({spy.Symbol(c): spy.Integer(v) for c, v in zip(coords, (5, 7, 11))}, 0)
+    names = unit.fib.allnames
+    E = [
+        j
+        for j, (P, t) in enumerate(raw)
+        if t[0] == "static"
+        and any(names[v].startswith("si_q") for v in tower._vars(P))
+        and not tower._product_defs(unit, raw, [j])
+    ]
+    assert E
+    assert tower.claim_bound(unit, raw, E, [], {})[0] is None
+    closed = tower._with_products(unit, raw, E)
+    assert set(E) < closed
+    assert tower.claim_bound(unit, raw, sorted(closed), [], {})[0] is not None
+
+
+def test_a_jet_whose_substitution_passes_the_products_stays_with_the_equation_that_defines_it(monkeypatch):
+    from symident.detection import tower
+
+    p = 101
+    # the jet 5 = x0 x1 + x0 in x2 v5^2 - 1
+    eqs = [{((5, 1),): 1, ((0, 1), (1, 1)): 100, ((0, 1),): 100}, {((2, 1), (5, 2)): 1, (): 100}]
+    S = tower._System(eqs, [], p, 3)
+    S.triangular()
+    assert len(S.eqs) == 1 and 5 in S.solved
+    monkeypatch.setattr(tower, "_SUB_PRODUCTS", 2)
+    S = tower._System(eqs, [], p, 3)
+    S.triangular()
+    assert [P for P, _ in S.eqs] == eqs and not S.solved

@@ -4,6 +4,8 @@ import re
 import shutil
 import textwrap
 
+from .publish import report_view
+
 
 def _width(width):
     return width or shutil.get_terminal_size((80, 24)).columns
@@ -113,7 +115,7 @@ def generators_lines(res, verbose=False, width=None):
     levels = {d.get("level") for d in syms}
     if "exact" in levels:
         out += [_wrap("exact = proven over Q.", "", width)]
-    b = (res.get("info") or {}).get("bound")
+    b = (res.get("info") or {}).get("closed_form_bound")
     if "verified" in levels:
         out += [
             _wrap(
@@ -144,12 +146,12 @@ def _wrap(text, indent, width):
 
 
 def reduction_hint_lines(res, width=None):
-    """Report lines on how to remove the scalings and the general directions."""
+    """Report lines on the removal of the scalings and the general directions."""
     width = _width(width)
     syms, labels = _labels(res["symmetries"])
     if not syms:
         return []
-    is_scal = [d["type"] == "scaling" for d in syms]
+    is_scal = [d.get("weights") is not None for d in syms]
     out = ["Reduction:"]
     sl = [l for l, s in zip(labels, is_scal) if s]
     gl = [l for l, s in zip(labels, is_scal) if not s]
@@ -183,7 +185,7 @@ def reduction_hint_lines(res, width=None):
 
 
 def _status_lines(res, width):
-    """The line on a rank that is verified or a lower bound, naming what it rests on."""
+    """The line on a rank that is verified or a lower bound, with the basis of that status."""
     info = res.get("info") or {}
     rs = info.get("rank_status")
     if not isinstance(rs, dict) or rs.get("status") not in ("verified", "lower bound"):
@@ -195,7 +197,9 @@ def _status_lines(res, width):
             else "the full rank may hold at this point only"
         )
         return [_wrap(f"The rank is a lower bound ({rs['why']}): {tail}.", "         ", width)]
-    prob = rs.get("probability")
+    prob = rs.get("error_bound")
+    if rs.get("branch"):
+        return [_wrap(f"The rank is verified, not proven: {rs['why']} ({rs['branch']}).", "         ", width)]
     if info.get("rank_fields") is not None:
         return [
             _wrap(
@@ -286,7 +290,7 @@ def global_lines(res, width=None):
         cb = cert.get("count_bound")
         text = (
             f"exactly {k} values at a generic point, proven"
-            if cert.get("complete") == "exact"
+            if cert.get("level") == "exact"
             else f"at most {k} values at a generic point, error bound {cb:.3g}"
             if cb is not None
             else f"{k} values modulo a prime at a random point, without an error bound"
@@ -339,7 +343,7 @@ def global_lines(res, width=None):
 
 
 def candidate_lines(cands, width=None):
-    """The directions of the stacked rows that the rule of the switches does not prove."""
+    """The directions of the stacked rows that are not proven by the rule of the switches."""
     if not cands:
         return []
     width = _width(width)
@@ -420,7 +424,7 @@ def summary_lines(res, verbose=False, width=None):
                 if max(gs["plain_sizes"] or [0]) > max(gs["sizes"] or [0])
                 else ""
             )
-            + "; gauge=None takes it"
+            + "; gauge='auto' takes it"
         )
     if info.get("conditions") and info["conditions"] > 1:
         comp.append(
@@ -462,7 +466,7 @@ def summary_lines(res, verbose=False, width=None):
         )
     for b in info.get("branches") or []:
         comp.append(f"branch: {b}")
-    keys = ["reduce_cq", "equilibrate", "reconstruct"] + (["verify", "sym_engine", "degree_cap"] if verbose else [])
+    keys = ["reduce_cq", "equilibrate", "reconstruct"] + (["verify", "engine", "degree_cap"] if verbose else [])
     keys = [k for k in keys if s.get(k) is not None] if is_obs else []
     if keys:
         comp.append("settings: " + ", ".join(f"{k}={s[k]}" for k in keys))
@@ -474,7 +478,7 @@ def summary_lines(res, verbose=False, width=None):
             comp.append(f"saturation guard: FAILED ({v.get('reason')}; directions may be over-reported)")
         else:
             comp.append(f"saturation guard: inconclusive ({v.get('reason') or 'unavailable'})")
-    el = info.get("elapsed")
+    el = info.get("seconds")
     if el is not None and el >= 0.05:
         ph = _phases(info.get("timing"))
         comp.append(f"elapsed: {el:.1f}s" + (f" ({', '.join(ph)})" if ph else ""))
@@ -518,12 +522,12 @@ def partial_labels(x):
 
 
 def _domain(x):
-    """The domain the reduction declared, as the reports name it."""
+    """The declared domain of the reduction, as named in the reports."""
     return "positive orthant" if (x.get("settings") or {}).get("positive", True) is True else "declared domain"
 
 
 def red_verdict(x):
-    """One line on how many directions the reduction removed, and where the section is partial."""
+    """One line on the number of directions removed by the reduction and the directions with a partial section."""
     domain = _domain(x)
     n_dir = len(x["removed"]) + len(x["remaining"])
     part = partial_labels(x)
@@ -552,16 +556,25 @@ def red_chart_lines(x, width):
         out += ["", "Trafo (non-identity entries)"] + _pairs(list(nonid), list(nonid.values()), width)
     fresh, dom = {}, {}
     for b in x["blocks"]:
-        if b["type"] != "scaling" and b.get("new_parameters"):
+        if not b["weighted"] and b.get("new_parameters"):
             fresh.update(b["new_parameters"])
         dom.update(b.get("solved_domain") or {})
     if fresh:
         real = [dom.get(k) == "real" for k in fresh]
         out += ["", "Invariants:"] + _pairs(
-            list(fresh), [v + ("        [real-valued]" if r else "") for v, r in zip(fresh.values(), real)], width
+            # a resting state that keeps the name of the coordinate
+            [f"{k} (new)" if k in tr else k for k in fresh],
+            [v + ("        [real-valued]" if r else "") for v, r in zip(fresh.values(), real)],
+            width,
         )
         if any(real):
             out.append(f"  [real-valued] takes both signs on the {domain}; fit it linearly, not on a log scale")
+    for b in x["blocks"]:
+        given = b.get("implicit_parameters") or {}
+        if given:
+            one = len(given) == 1
+            out += ["", f"{', '.join(given)} > 0 {'is' if one else 'are'} fixed by the value{'' if one else 's'} of"]
+            out += [textwrap.fill(v, width, initial_indent="  ", subsequent_indent="    ") for v in given.values()]
     return out
 
 
@@ -587,7 +600,7 @@ def _section_rows(x):
 def _section_reason(b, what, domain):
     labs = ", ".join(b["labels"])
     moved = ", ".join(b.get("support") or [])
-    if b["type"] == "scaling":
+    if b["weighted"]:
         t = ", ".join(b.get("transversal") or [])
         return [
             f"{labs} rescales {moved}: along an orbit each is multiplied by a power of one "
@@ -596,9 +609,26 @@ def _section_reason(b, what, domain):
     out = [f"{labs} moves {moved}. Constant along each orbit:"]
     inv = b.get("new_parameters") or {}
     out += [("  ", k, v) for k, v in inv.items()]
+    if b.get("stage") == "resting fluxes":
+        out.append(
+            f"The output is that of a resting state, and the balances are linear in the coordinates that {labs} "
+            f"moves. Those with one resting state form a convex set, which is one orbit. The section takes the one "
+            f"point where each flux is a fixed combination of the held ones, so every "
+            f"entry is positive on the {domain}."
+        )
+        return out
+    if b.get("stage") == "weighted sums":
+        t = ", ".join(b.get("transversal") or [])
+        out += [("  ", "", v) for v in (b.get("implicit_parameters") or {}).values()]
+        out.append(
+            f"With the ratios fixed the sums are linear in {t}, so an orbit is the convex set of the positive values "
+            f"with the given sums. It holds exactly one point where each of {t} is a product of powers of "
+            f"{', '.join(b.get('implicit_parameters') or {})}, with the coefficients of the sums as exponents."
+        )
+        return out
     if b.get("stage") == "linear flow":
-        logs = [k for k, v in (b.get("solved_domain") or {}).items() if v == "positive"]
-        logs += [k for k, v in (b.get("pins") or {}).items() if v == "1"]
+        pins, dom = b.get("pins") or {}, b.get("solved_domain") or {}
+        logs = [c for c in b.get("support") or [] if pins.get(c) == "1" or dom.get(pins.get(c, c)) == "positive"]
         t = ", ".join(b.get("transversal") or [])
         coords = f", taking the logarithm of {', '.join(logs)}," if logs else ""
         out.append(
@@ -692,7 +722,7 @@ def _section_reason(b, what, domain):
 
 
 def red_section_lines(x, width, detailed=False, detail_call=DETAIL_CALL):
-    """Report lines of the section of each reduced block; with `detailed`, why it was chosen."""
+    """Report lines of the section of each reduced block; with `detailed`, the reason for the choice of the section."""
     domain = _domain(x)
     rows = _section_rows(x)
     if not rows:
@@ -731,8 +761,8 @@ def red_section_lines(x, width, detailed=False, detail_call=DETAIL_CALL):
     return out
 
 
-def red_zero_lines(x, width):
-    """Report lines of the coordinates that can be zero, and where, and of the undecided ones."""
+def red_zero_lines(x):
+    """Report lines of the coordinates that can be zero, with the conditions, and of the undecided ones."""
     v = x.get("zero_compatibility") or []
     if not v:
         return []
@@ -759,7 +789,7 @@ def red_zero_lines(x, width):
 
 
 def _level_lines(x, width):
-    """Lines on the removed directions that rest on a verified closed form and on failed checks."""
+    """Lines on the removed directions based on a verified closed form and on failed checks."""
     out = []
     for lev, what in (
         ("verified", "a verified closed form, checked modulo a prime with an error bound, not proven"),
@@ -800,7 +830,7 @@ def _level_lines(x, width):
 
 def reduction_lines(x, width=None, detail_call=DETAIL_CALL):
     """Report lines of the reduction result."""
-    width = _width(width)
+    x, width = report_view(x), _width(width)
     if not x["removed"] and not x["remaining"]:
         return ["Nothing to reduce."] + branch_lines(x, width)
     out = (
@@ -809,7 +839,7 @@ def reduction_lines(x, width=None, detail_call=DETAIL_CALL):
         + red_chart_lines(x, width)
         + red_section_lines(x, width, detail_call=detail_call)
         + red_input_lines(x, width)
-        + red_zero_lines(x, width)
+        + red_zero_lines(x)
         + branch_lines(x, width)
     )
     for b in x["blocks"]:
@@ -833,7 +863,7 @@ def reduction_lines(x, width=None, detail_call=DETAIL_CALL):
 
 
 def red_input_lines(x, width=None):
-    """Per reduced block that unknown inputs absorb: the inputs, the proof and the condition of the section."""
+    """For each reduced block absorbed by unknown inputs: the inputs, the proof and the condition of the section."""
     groups = {}
     for b in x.get("blocks") or []:
         ui = b.get("inputs")
@@ -851,7 +881,7 @@ def red_input_lines(x, width=None):
 
 
 def branch_lines(x, width=None):
-    """The branches of a discrete symmetry: per side of the fixed set the coordinate it solves, the chosen one
+    """The branches of a discrete symmetry: per side of the fixed set the coordinate solved for, with the chosen side
     marked; the boundary once."""
     d = x.get("discrete") or {}
     bs = d.get("branches") or []
@@ -897,7 +927,7 @@ def _verbose_family_lines(fam, ind, width):
 
 def reduction_summary_lines(x, verbose=False, width=None, detailed=False, detail_call=DETAIL_CALL):
     """The reduction report: header, verdict, trafo, sections and one entry per block."""
-    width = _width(width)
+    x, width = report_view(x), _width(width)
     bar = "-" * 60
     n_dir = len(x["removed"]) + len(x["remaining"])
     out = [bar, f"reduce  |  directions: {n_dir}", bar]
@@ -908,15 +938,13 @@ def reduction_summary_lines(x, verbose=False, width=None, detailed=False, detail
         + red_chart_lines(x, width)
         + red_section_lines(x, width, detailed=detailed, detail_call=detail_call)
         + red_input_lines(x, width)
-        + red_zero_lines(x, width)
+        + red_zero_lines(x)
     )
     out += ["", "Blocks"]
     rows = []
     for b in x["blocks"]:
-        fam = next((f for f in x.get("family") or [] if f["labels"] == b["labels"]), {})
-        kind = b.get("kind") or b["type"]
-        if kind == "curved":
-            kind = "general"
+        fam = b if b["status"] == "reduced" else {}
+        kind = b.get("kind") or "general"
         gauge = []
         if b.get("removed_by_fixed"):
             k = b["removed_by_fixed"]

@@ -1,7 +1,8 @@
-"""A few coefficients of a projection past ioproj.TERMS, verified (docs/method/global.rst, "The exact count"): the
-relation is shown to exist by kernels at random points modulo random primes, the coefficients over a coefficient that is
-a monomial in the parameters are Laurent polynomials, interpolated by Ben-Or and Tiwari and checked at the same random
-points, each step with the error bound of the Schwartz-Zippel lemma."""
+"""Verified computation of a few coefficients of a projection past ioproj.TERMS (docs/method/global.rst, "The exact
+count"). The existence of the relation is established by kernels at random points modulo random primes. The quotients of
+the coefficients by one that is a monomial in the parameters are Laurent polynomials, interpolated by the algorithm of
+Ben-Or and Tiwari and checked at the same random points. The error of each step is bounded by the Schwartz-Zippel
+lemma."""
 
 import itertools
 import math
@@ -26,7 +27,7 @@ _BOX = 200000
 
 
 def _is_prime(n):
-    """Miller-Rabin with the first twelve prime bases, deterministic below 3.3e24."""
+    """Miller-Rabin test with the first twelve prime bases, deterministic below 3.18e23."""
     if n < 2:
         return False
     small = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
@@ -51,7 +52,7 @@ def _is_prime(n):
 
 
 def random_prime(rng, hi):
-    """A prime uniform among those from _LOW to `hi`: uniform integers until one is prime."""
+    """A prime drawn uniformly from those between _LOW and `hi`, by rejection sampling of uniform integers."""
     while True:
         n = rng.randrange(_LOW, hi + 1)
         if _is_prime(n):
@@ -66,7 +67,7 @@ def primes_at_least(lo, hi):
 
 class _Oracle:
     """The kernel vector of the projection at a parameter point modulo p, normalized at the last monomial of the
-    support, cached per point; None where the kernel is not one vector with that entry free."""
+    support, cached per point; None if the kernel is not one-dimensional with that entry free."""
 
     def __init__(self, pr):
         self.pr, self.cache, self.calls = pr, {}, 0
@@ -86,8 +87,8 @@ def _pure(poly):
 
 
 def _axis(orc, beta, p, npts, end):
-    """Per parameter v the points t and the kernel vectors on the line beta with theta_v = t; None past the work
-    count `end` (work.ticks()) or where the kernel is missing too often."""
+    """Per parameter v the points t and the kernel vectors on the line through beta with theta_v = t; None past the work
+    count `end` (work.ticks()) or if the kernel vector is undefined at too many points."""
     lines = []
     for v in range(len(beta)):
         ts, vals, t = [], [], 0
@@ -106,9 +107,9 @@ def _axis(orc, beta, p, npts, end):
 
 
 def _ranges(lines, p, r0, entries, beta=None):
-    """{entry: per parameter (lowest, highest) exponent} of the entries over entry r0 that are Laurent polynomials on
-    every axis line; with the number of entries found on every line that are not, and with `beta`, the point of the
-    lines, {entry: gradient there}."""
+    """{entry: per parameter (lowest, highest) exponent} of the entries whose quotient by entry r0 is a Laurent
+    polynomial on every axis line, and the number of entries for which a line excludes this; with `beta`, the point of
+    the lines, also {entry: gradient there}."""
     entries = list(entries)
     alive = set(entries)
     rg, gr, other = {e: [] for e in entries}, {e: [] for e in entries}, 0
@@ -143,9 +144,9 @@ def _ranges(lines, p, r0, entries, beta=None):
 
 
 def _monomial_ref(lines, p, r):
-    """The first entry, least degree first, whose coefficient is a monomial in the parameters: on every axis line the
-    quotient by the normalizing entry has a numerator with one term, and every other entry over it is a Laurent
-    polynomial there; [] where none of the eight of least degree is."""
+    """The first entry, in the order of the degree, whose coefficient is a monomial in the parameters: on every axis
+    line the quotient by the normalizing entry has a numerator with one term, and the quotient of every other entry by
+    it is a Laurent polynomial; [] if none of the eight entries of least degree satisfies this."""
     tot = dict.fromkeys(range(r), 0)
     for ts, vals in lines:
         for e, got in zip(range(r), ioproj.ratrec_columns(ts, vals, p)):
@@ -162,8 +163,8 @@ def _monomial_ref(lines, p, r):
 
 
 class _BT:
-    """The kernel vectors at the points c b^k modulo q of Ben-Or and Tiwari, b the first primes, kept for every
-    entry."""
+    """The kernel vectors at the points c b^k modulo q of the algorithm of Ben-Or and Tiwari, b the first primes, stored
+    for all entries."""
 
     def __init__(self, orc, n, q, rng):
         self.orc, self.q, self.rng, self.n = orc, q, rng, n
@@ -175,7 +176,8 @@ class _BT:
         self.pts, self.vecs = [], []
 
     def extend(self, m, end):
-        """At least m points; False past the work count `end` or where the kernel is missing three times."""
+        """Extend the sequence to at least m points; False past the work count `end` or at the third point without a
+        kernel vector."""
         restarts = 0
         while len(self.vecs) < m:
             if work.ticks() > end:
@@ -194,7 +196,7 @@ class _BT:
         return True
 
     def sequence(self, e, r0, low):
-        """The values of entry e over entry r0 at the points, times theta^-low; None where entry r0 is zero."""
+        """The quotients of entry e by entry r0 at the points, times theta^-low; None if entry r0 is zero."""
         q = self.q
         out = []
         for x, v in zip(self.pts, self.vecs):
@@ -208,8 +210,8 @@ class _BT:
         return out
 
     def solve(self, e, r0, rg):
-        """{exponents: residue} of the Laurent polynomial of entry e over entry r0 with the exponent ranges rg; None
-        where the terms are not found."""
+        """{exponents: residue} of the Laurent polynomial of entry e over entry r0 with the exponent ranges rg; None if
+        the terms are not determined."""
         q = self.q
         low = [L for L, _ in rg]
         seq = self.sequence(e, r0, low)
@@ -230,8 +232,8 @@ class _BT:
 
 
 def _lift(per_prime, primes):
-    """{exponents: Fraction} from the residues per prime, None where the supports differ or a coefficient has no
-    bounded rational."""
+    """{exponents: Fraction} from the residues per prime, None if the supports differ or a coefficient has no bounded
+    rational reconstruction."""
     keys = sorted(per_prime[0])
     if any(sorted(d) != keys for d in per_prime[1:]):
         return None
@@ -240,7 +242,8 @@ def _lift(per_prime, primes):
 
 
 def _value(co, theta, q):
-    """The Laurent polynomial {exponents: Fraction} at theta modulo q; None where a denominator is zero there."""
+    """The value of the Laurent polynomial {exponents: Fraction} at theta modulo q; None if a denominator is zero
+    there."""
     s = 0
     for m, c in co.items():
         if not c.denominator % q:
@@ -254,7 +257,8 @@ def _value(co, theta, q):
 
 
 def _gradient(co, theta, q):
-    """The gradient of the Laurent polynomial {exponents: Fraction} at theta modulo q; None entries as _value()."""
+    """The gradient of the Laurent polynomial {exponents: Fraction} at theta modulo q, with None entries as in
+    _value()."""
     out = []
     for v in range(len(theta)):
         d = {}
@@ -268,7 +272,8 @@ def _gradient(co, theta, q):
 
 
 def _rank_select(found, order, n, q, rng):
-    """The entries of `order` whose gradients raise the rank at a random point modulo q, then as many more."""
+    """The entries of `order` whose gradients increase the rank at a random point modulo q, and these entries followed
+    by as many more."""
     theta = [rng.randrange(1, q) for _ in range(n)]
     basis, piv, first = [], [], []
     for e in order:
@@ -323,8 +328,8 @@ class _Bounds:
         self.rows_degree = sum(dF.values())
 
     def trial(self, extra_degree=0, extra_height=0.0, hi=None):
-        """The probability that one trial passes where the claim is false: a maximal minor, or a minor times the
-        candidate less another, is zero at the random point modulo a random prime from _LOW to hi."""
+        """The probability that one trial passes although the claim is false: a maximal minor, or a minor times the
+        candidate minus another, is zero at the random point modulo a random prime from _LOW to hi."""
         hi = hi or max(PRIMES)
         q = _LOW
         accept = 1 - (self.r + 6) * self.rows_degree / (q - 1)
@@ -333,11 +338,12 @@ class _Bounds:
 
 
 def verified_functions(series, syms, large, cap, rng, log):
-    """{"functions", "exist", "checks", "why", ...}: for the first projection of `large` ({"profile", "observable",
-    "support"} from fieldproof), the coefficients over one that is a monomial in the parameters, interpolated as Laurent
-    polynomials and verified, as many as raise the rank of their gradients and as many more, within `cap` entries of
-    the matrices reduced. `exist` bounds the probability that no relation exists on the support, `checks` per
-    function that it differs from the coefficient of the relation; both are those of _TRIALS independent trials."""
+    """{"functions", "exist", "checks", "why", ...}: for the projection of `large` with the smallest support
+    ({"profile", "observable", "support"} from fieldproof), the quotients of the coefficients by one that is a monomial
+    in the parameters, interpolated as Laurent polynomials and verified. The result contains those that increase the
+    rank of the gradients and as many more, within `cap` entries of the reduced matrices. `exist` bounds the probability
+    that no relation exists on the support, `checks` per function the probability that it differs from the coefficient
+    of the relation; both refer to _TRIALS independent trials."""
     from . import fieldproof
 
     end = work.ticks() + cap

@@ -1,12 +1,16 @@
-"""Parsing of model lines into sympy expressions with a clean symbol table."""
+"""Parsing of model lines into sympy expressions with a symbol table free of predefined sympy names."""
 
 import functools
 import io
+import math
 import tokenize
 
 import sympy as spy
-from sympy.parsing.sympy_parser import parse_expr
+from sympy.parsing.sympy_parser import parse_expr, rationalize, standard_transformations
 from sympy.printing.str import StrPrinter
+
+from .. import session
+from ..errors import BalanceSizeError
 
 # primes below 1518500213, msolve's bound for FGLM
 _PRIMES = [1518500183, 1518500173, 1518500171, 1518500143, 1518500141, 1518500131, 1518500101, 1518500077]
@@ -47,7 +51,7 @@ def _build_symbol_table(all_lines):
 
 
 def _function_aliases():
-    """Functions of the model language that sympy lacks by name or defines otherwise, as sympy expressions."""
+    """Functions of the model language that sympy lacks by name or defines differently, as sympy expressions."""
     # built once: every parse of a line reads them
     if not _ALIASES:
         _ALIASES.update(_build_function_aliases())
@@ -122,10 +126,15 @@ class _RPrinter(StrPrinter):
 
 
 def to_r(e):
-    """A sympy expression as a model string, `^` for powers and Euler's number as exp(1); a string gets only `^`."""
+    """A sympy expression as a model string, `^` for powers and Euler's number as exp(1); in a string only the powers
+    are replaced by `^`."""
     if isinstance(e, str):
         return e.replace("**", "^")
     return _RPrinter().doprint(spy.sympify(e)).replace("**", "^")
+
+
+# a decimal literal is the rational number it writes, so that 1.4/(7/5) is exactly 1
+_TRANSFORMS = standard_transformations + (rationalize,)
 
 
 def _make_parse(local_dict):
@@ -136,7 +145,7 @@ def _make_parse(local_dict):
         key = str(rhs)
         e = memo.get(key)
         if e is None:
-            e = parse_expr(_clean(rhs), local_dict=local_dict, evaluate=True)
+            e = parse_expr(_clean(rhs), local_dict=local_dict, transformations=_TRANSFORMS, evaluate=True)
             memo[key] = e
         return e
 
@@ -144,7 +153,7 @@ def _make_parse(local_dict):
 
 
 def _make_local_parse(all_lines):
-    """Symbol table with model names as symbols and the function aliases, plus a parser bound to it."""
+    """Symbol table with the model names as symbols and the function aliases, and a parser bound to this table."""
     local = _build_symbol_table(all_lines)
     local.update(_function_aliases())
     return local, _make_parse(local)
@@ -184,7 +193,7 @@ class _NotRationalError(Exception):
 
 
 def _is_rational_expr(e):
-    """True if e is a rational function of the symbols it reads: no transcendental function, no non-integer power."""
+    """Whether e is a rational function of the symbols it contains: no transcendental function, no non-integer power."""
     e = spy.sympify(e)
     for a in spy.preorder_traversal(e):
         if a.is_Function:
@@ -192,3 +201,54 @@ def _is_rational_expr(e):
         if a.is_Pow and not a.exp.is_Integer:
             return False
     return True
+
+
+# terms up to which a right-hand side is multiplied out
+EXPAND_TERMS = 500
+# terms of a numerator up to which the balances of a model are cleared to polynomials
+CLEAR_TERMS = 20000
+
+
+def nodes(e, cap):
+    """The number of nodes of the tree `e`, counted up to `cap`: unlike count_ops() it evaluates no assumptions and
+    ends on a tree whose shared parts are exponentially many."""
+    n, stack = 0, [e]
+    while stack:
+        n += 1
+        if n > cap:
+            break
+        stack.extend(stack.pop().args)
+    return n
+
+
+def term_count(e):
+    """The number of terms of `e` after expansion, before like terms are collected."""
+    if e.is_Add:
+        return sum(term_count(x) for x in e.args)
+    if e.is_Mul:
+        return math.prod(term_count(x) for x in e.args)
+    if e.is_Pow and e.exp.is_Integer:
+        return term_count(e.base) ** min(abs(int(e.exp)), 64)
+    return 1
+
+
+@functools.lru_cache(maxsize=65536)
+def numer_denom(e):
+    """The numerator and the denominator of `e` over a common denominator, not expanded."""
+    return spy.fraction(spy.together(e))
+
+
+def cleared(e, what):
+    """The expanded numerator of `e`, named `what`; raises a BalanceSizeError past CLEAR_TERMS terms."""
+    num = spy.fraction(spy.together(spy.sympify(e)))[0]
+    if term_count(num) > CLEAR_TERMS:
+        why = f"{what} exceeds {CLEAR_TERMS:,} terms over a common denominator"
+        session.note("limits", why)
+        raise BalanceSizeError(why)
+    return spy.expand(num)
+
+
+def expand_small(e, most=EXPAND_TERMS):
+    """`e` expanded if the expansion has at most `most` terms, else unchanged."""
+    e = spy.sympify(e)
+    return spy.expand(e) if term_count(e) <= most else e

@@ -1,8 +1,10 @@
 """Switches on the clock alone as events: piecewise(A, time < c, B) is A + (B - A) s with an indicator state s, s' = 0,
-that an event at time c sets from 0 to 1 (docs/method/global.rst, "Conditions, events, resting states and switches")."""
+which an event at time c sets from 0 to 1 (docs/method/global.rst, "Conditions, events, resting states and
+switches")."""
 
 import sympy as spy
 
+from ..errors import RouteError
 from ..sym.parse import model_sympify
 from ..sym.switching import _SWITCHY as _SWITCH
 from .rationalize import _str
@@ -11,8 +13,8 @@ TIME = spy.Symbol("time")
 
 
 def _threshold(cond, states):
-    """(c, after) for a comparison of a + b time with 0, b a nonzero number and a free of the clock and the states,
-    c = -a/b: `after` whether the comparison holds after the time c. None otherwise."""
+    """(c, after) for a comparison of a + b time with 0, b a nonzero number and a free of the clock and the states, c =
+    -a/b: `after` states whether the comparison is true after the time c. None otherwise."""
     if not isinstance(cond, (spy.StrictLessThan, spy.LessThan, spy.StrictGreaterThan, spy.GreaterThan)):
         return None
     d = spy.expand(cond.lhs - cond.rhs)
@@ -25,8 +27,8 @@ def _threshold(cond, states):
 
 
 def clock_events(f, gs, starts, positive, start=0):
-    """(f, gs, {indicator: start}, events) with every piecewise() on the clock alone in the right-hand sides `f` and
-    the observables `gs` (a list of dicts) replaced by indicators; None where no expression holds such a switch or
+    """(f, gs, {indicator: start}, events) with every piecewise() on the clock alone in the right-hand sides `f` and the
+    observables `gs` (a list of dicts) replaced by indicators; None if no expression contains such a switch or if
     another switch remains. A threshold c is a number or a coordinate declared positive, and the conditions start at
     `start` = 0; `starts` are the names in use."""
     states = {spy.Symbol(x) for x in f}
@@ -35,7 +37,8 @@ def clock_events(f, gs, starts, positive, start=0):
     taken = set(starts) | set(f)
 
     def indicator(c):
-        """1 from the time c on: an indicator state, or 1 for a number c at or before the start."""
+        """The indicator equal to 1 from the time c on: an indicator state, or 1 for a number c at or before the
+        start."""
         key = spy.srepr(c)
         if key not in ind:
             if c.is_number:
@@ -120,5 +123,5 @@ def _pieces(e):
     return [a for a in spy.preorder_traversal(e) if isinstance(a, spy.Function) and a.func.__name__ == "piecewise"]
 
 
-class _SkipError(Exception):
-    """A switch outside the clock or a threshold the indicators do not cover."""
+class _SkipError(RouteError):
+    """Raised for a switch that depends on more than the clock or a threshold not covered by the indicators."""

@@ -221,6 +221,7 @@ F_POW = {"x": "p - m*x"}
         ("x^a", 3, 3, []),
         ("q*x^a + x", 4, 4, []),
         ("x^a/(g^a + x^a)", 3, 4, [("g", "p")]),
+        ("x^(a*b)", 3, 4, [("a", "b")]),
     ],
 )
 def test_power_of_state_at_zero(obs, rank, dim, sup):
@@ -263,10 +264,21 @@ def test_power_scaling_refused():
     assert res.rank == res.dim
 
 
-def test_power_order_not_proven():
+def test_power_order_proven_by_the_rank():
     res = det(F_POW, {"y": "x^a/(g^a + x^a)"}, trafo={"x": "0"})
-    assert not res.info["lie_certified"]
-    assert any("starts at 0" in s for s in res.info["limits"])
+    # the stopping rule does not apply under a free power at 0; the proven rank certifies the order instead
+    assert res.info["lie_certified"] and res.info["rank_proven"] is not None
+    assert not any("starts at 0" in s for s in res.info["limits"])
+
+
+def test_power_with_a_monomial_exponent_from_a_free_start():
+    # a power with a monomial exponent is recast one symbol at a time, and the directions stay exact
+    f = {"x": "p - m*x", "z": "x^(a*b)/(g + x^(a*b)) - k*z"}
+    res = det(f, {"y": "z"}, trafo={"x": "x0", "z": "0"}, reconstruct=True)
+    assert (res.rank, res.dim) == (5, 7)
+    assert res.info["rank_status"]["status"] == "proven"
+    assert all(d["level"] == "exact" for d in res.symmetries)
+    assert supports(res) == [("a", "b"), ("g", "p", "x0")]
 
 
 def test_power_refusals():

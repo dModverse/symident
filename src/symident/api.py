@@ -3,19 +3,22 @@
 import contextlib
 import copy
 import warnings
+from fractions import Fraction
 
-import numpy as np
-
-from . import _core, report, state
+from . import _core, outcome, report, state
 from .detection import pivot_choice, symmetry_detection
+from .detection.inputs import exact_inputs
+from .detection.observability.reconstruct import _actionable
 from .errors import InputError
 from .options import reconst_control
+from .publish import published, unpacked
 from .reduction import symmetry_reduction
 from .reduction.core import check_levels, detection_positive, finish_reduction
+from .rexpr import exact_number, exact_text, fraction_text
 from .sym.domain import declared
 
 # the types _data_copy() returns as they are
-_ATOMS = frozenset((str, int, float, bool, type(None)))
+_ATOMS = frozenset((str, int, float, Fraction, bool, type(None)))
 # the settings global_options of detect() takes
 _GLOBAL_OPTIONS = (
     "order",
@@ -30,72 +33,86 @@ _GLOBAL_OPTIONS = (
 
 
 def _rhs_from_reactions(species, smatrix, rates):
-    """The right-hand sides of a reaction network, state name to expression."""
-    S = np.asarray(smatrix, dtype=float)
+    """The right-hand sides of a reaction network with exact coefficients, state name to expression."""
     out = {}
     for j, s in enumerate(species):
         terms = []
         for r, rate in enumerate(rates):
-            c = S[r, j]
-            if c == 0:
-                continue
-            c = int(c) if c == int(c) else c
-            terms.append(f"{'+' if c > 0 else '-'}{abs(c)}*({rate})")
+            c = Fraction(smatrix[r][j])
+            if c != 0:
+                terms.append(f"{'+' if c > 0 else '-'}{fraction_text(abs(c))}*({rate})")
         out[s] = " ".join(terms) if terms else "0"
     return out
+
+
+def _stoichiometry(Sm, n_rates, n_species):
+    """The stoichiometry as rows of exact numbers; raises an InputError for an invalid shape or a non-numeric entry."""
+    S = [[exact_number(c) for c in row] for row in Sm]
+    shape = (len(S), len(S[0]) if S else 0)
+    if shape != (n_rates, n_species) or any(len(row) != n_species for row in S):
+        raise InputError(
+            f"`stoichiometry` has shape {shape}, but {n_rates} rate(s) and {n_species} "
+            "species need one row per reaction and one column per species"
+        )
+    bad = [c for row in S for c in row if not isinstance(c, (int, Fraction))]
+    if bad:
+        raise InputError(f"`stoichiometry` holds {bad[0]!r}, not a finite number")
+    return S
 
 
 class Model:
     """An ODE model with observables, conditions and events.
 
+    A decimal literal in an expression denotes the corresponding exact fraction: ``1.4`` is ``7/5``.
+
     Parameters
     ----------
     odes : dict, optional
-        Right-hand sides, state name to expression (``^`` or ``**`` for powers), with
-        switches such as ``piecewise()`` and comparisons allowed (see the guide).
-        Derived from ``reactions`` when omitted.
+        Right-hand sides, state name to expression (``^`` or ``**`` for powers), where switches such
+        as ``piecewise()`` and comparisons are allowed (see the guide). Derived from ``reactions``
+        when omitted.
     observables : dict or list of dict
-        Observables, name to expression; a list gives one dict per condition.
+        Observables, name to expression; a list contains one dict per condition.
     reactions : dict, optional
-        Reaction network with keys ``species``, ``stoichiometry`` (reactions by
-        species) and ``rates``; it gives the ``totals`` and the zero-state analysis under
-        ``equilibrate``.
+        Reaction network with keys ``species``, ``stoichiometry`` (reactions by species) and
+        ``rates``; it determines the ``totals`` and the zero-state analysis under ``equilibrate``.
     totals : dict, optional
-        Conserved totals, name to expression, each conserved by the right-hand sides; computed
-        from ``reactions``, else from the linear conservation laws of ``odes``, when omitted, as
-        nonnegative combinations where these span the laws. ``reduce_cq`` eliminates one species
-        per total.
+        Conserved totals, name to expression, each conserved by the right-hand sides. When omitted,
+        they are computed from ``reactions``, else from the linear conservation laws of ``odes``, as
+        nonnegative combinations where these span the laws. ``reduce_cq`` eliminates one species per
+        total.
     trafo : dict or list of dict, optional
         Parameter transformation; an entry named like a state sets the initial value of that state.
-        A list holds one transformation per condition.
+        A list contains one transformation per condition.
     conditions : pandas.DataFrame or dict, optional
         One row per condition; a numeric cell fixes a symbol, a string replaces it by an
         expression or another name, and a column named like a state sets the initial value of that state.
         As a dict: ``{"rows": [...], "cols": {name: [values]}}``.
     events : list of dict, optional
-        Events with keys ``var``, ``time``, ``value`` and ``method`` (``replace``,
-        ``add`` or ``multiply``); ``root`` in place of ``time`` resets ``var`` each time
-        the root expression changes sign, and ``cond`` lists the conditions (from 0) an
-        event belongs to, all by default. Each condition starts at :math:`t = 0`, or at the
-        earliest event of the condition when that comes before; an event at the start applies to the initial
-        values.
+        Events with keys ``var``, ``time``, ``value`` and ``method`` (``replace``, ``add`` or
+        ``multiply``); ``root`` in place of ``time`` resets ``var`` at each sign change of the root
+        expression, and ``cond`` lists the conditions (numbered from 0) to which the event applies,
+        all by default. Each condition starts at :math:`t = 0`, or at the earliest event of the
+        condition if this event precedes :math:`t = 0`; an event at the start is applied to the
+        initial values.
     inputs : sequence of str
-        Input states, zero at the start and at rest; an event sets them.
+        Input states, zero at the start and at rest, whose values are set by events.
     unknown_inputs : sequence of str
-        Unknown functions of time of no assumed form, symbols in the right-hand sides and
-        observables without an equation. A direction may change them along with the parameters (see the guide).
+        Unknown functions of time without an assumed form: symbols in the right-hand sides and
+        observables that have no equation. A direction may change them together with the parameters
+        (see the guide).
     known_inputs : sequence of str
-        Known functions of time of no assumed form, symbols in the right-hand sides and
-        observables without an equation; their values and time derivatives are known.
+        Known functions of time without an assumed form: symbols in the right-hand sides and
+        observables that have no equation. Their values and time derivatives are known.
     fixed : sequence of str
         Known symbols.
     parameters : sequence of str
         Additional symbols treated as parameters.
     regimes : list or dict, optional
-        The regimes an experiment visits, for a model with switches: each entry is a
-        comparison or a list of comparisons that selects the regimes on those sides, the
-        first entry the regime at the start; a dict gives one list per condition name.
-        Without it every regime counts. See the guide.
+        The regimes visited by an experiment, for a model with switches. Each entry is a comparison
+        or a list of comparisons that selects the regimes on the corresponding sides, and the first
+        entry specifies the regime at the start; a dict contains one list per condition name. By
+        default all regimes are taken into account. See the guide.
     equilibrate : bool, optional
         The default of :func:`detect`'s ``equilibrate`` for this model.
     positive : bool or sequence of str, optional
@@ -129,19 +146,14 @@ class Model:
             sp = list(reactions["species"])
             Sm = reactions.get("stoichiometry", reactions.get("smatrix"))
             rates = [str(r) for r in reactions["rates"]]
-            shape = np.asarray(Sm, dtype=float).shape
-            if shape != (len(rates), len(sp)):
-                raise InputError(
-                    f"`stoichiometry` has shape {shape}, but {len(rates)} rate(s) and {len(sp)} "
-                    "species need one row per reaction and one column per species"
-                )
-            self.reactions = {"species": sp, "smatrix": np.asarray(Sm, dtype=float).tolist(), "rates": rates}
+            S = _stoichiometry(Sm, len(rates), len(sp))
+            self.reactions = {"species": sp, "smatrix": S, "rates": rates}
             if odes is None:
-                odes = _rhs_from_reactions(sp, Sm, self.reactions["rates"])
+                odes = _rhs_from_reactions(sp, S, rates)
             if totals is None:
                 from .detection.cq import conserved_totals
 
-                derived = conserved_totals(Sm, sp)
+                derived = conserved_totals(S, sp)
         else:
             self.reactions = None
         if odes is None:
@@ -153,8 +165,9 @@ class Model:
         if totals is None:
             from .detection.cq import conserved_totals_of_odes, exact_totals
 
+            exact = {k: exact_text(v) for k, v in self.odes.items()}
             totals = (
-                exact_totals(derived, self.odes) if reactions is not None else conserved_totals_of_odes(self.odes)
+                exact_totals(derived, exact) if reactions is not None else conserved_totals_of_odes(exact)
             ) or None
         self.observables = observables
         self.totals = totals
@@ -224,64 +237,62 @@ def _data_copy(x):
     return copy.deepcopy(x)
 
 
-def _model_copy(model):
-    """A deep copy of the model whose attributes are copied by _data_copy."""
+def _exact_copy(model):
+    """A deep copy of the model by _data_copy, with every number converted to exact form (exact_inputs)."""
     out = copy.copy(model)
-    out.__dict__ = {k: _data_copy(v) for k, v in vars(model).items()}
+    out.__dict__ = exact_inputs({k: _data_copy(v) for k, v in vars(model).items()})
     return out
 
 
 class Symmetry(dict):
-    """One non-identifiable direction, a dict whose entries are also attributes.
+    """A non-identifiable direction, represented as a dict whose entries are also attributes.
 
     Attributes
     ----------
-    type : str
-        ``"scaling"`` or ``"general"``: found as an integer scaling, or otherwise.
     kind : str or None
         The orbit geometry: ``"scaling"`` (:math:`\\xi_i = w_i \\theta_i`, orbits are lines in
         logarithmic coordinates, monomial invariants), ``"translation"`` (constant :math:`\\xi`,
         orbits are lines in linear coordinates, linear invariants, a section on a face of the
-        positive orthant) or ``"curved"`` (all others), each up to a common factor of the
-        components; ``None`` without a closed form. Translations and curved directions are of
-        type ``"general"``.
+        positive orthant) or ``"curved"`` (all other cases), each up to a common factor of the
+        components; ``None`` without a closed form.
     support : list of str
-        Coordinates the direction moves.
+        Coordinates changed by the direction.
     explicit : bool
-        Whether the generator is known in closed form.
+        Whether the generator is available in closed form.
     generator : dict or None
         Component :math:`\\xi_i` per coordinate as a string; ``None`` when not
         reconstructed.
     weights : dict or None
-        Integer weights :math:`w_i` of a scaling as strings, :math:`\\xi_i = w_i \\theta_i`.
+        Integer weights :math:`w_i` as strings where :math:`\\xi_i = w_i \\theta_i`; ``None`` for
+        every other direction, also for a scaling up to a common factor of the components.
     degree : int or None
-        Total degree of the components.
+        Total degree of the components; -1 where they have no polynomial form.
     level : str
-        How far the direction is established:
+        The level at which the direction is established:
 
         * ``"exact"``: proven over Q.
         * ``"verified"``: in the kernel at random points modulo a verification prime
-          :math:`q`, with the error probability in ``info["bound"]``; at a start at rest
-          (``equilibrate``) on the resting variety of the parameters drawn.
-        * ``"checked"``: the same test without an error bound, or on part of the entries
-          only; ``info["bound"]`` says why a bound does not apply.
-        * ``"open"``: no closed form; ``reason`` says why.
+          :math:`q`, with the error probability in ``info["closed_form_bound"]``; at a start
+          at rest (``equilibrate``) on the resting variety of the parameters drawn.
+        * ``"checked"``: the same test without an error bound, or restricted to part of the entries;
+          ``info["closed_form_bound"]`` states why a bound does not apply.
+        * ``"open"``: no closed form; ``reason`` states the cause.
     state_components : dict or None
-        For an exact direction, the components :math:`\\xi_x` on the states of the field that
-        proves it, :math:`X = \\sum \\xi_\\theta \\partial_\\theta + \\sum \\xi_x \\partial_x`, in the
-        first condition; ``None`` where none is needed or known.
+        For an exact direction, the components :math:`\\xi_x` on the states of the vector field that
+        proves it, :math:`X = \\sum \\xi_\\theta \\partial_\\theta + \\sum \\xi_x \\partial_x`, in
+        the first condition; ``None`` where they are not required or not known.
     input_change : dict or None
         For an exact direction of a model with ``unknown_inputs``, the component
         :math:`\\xi_w` of the proving field on each unknown input; ``None`` otherwise.
     route : str or None
-        How a closed form was obtained, e.g. ``"static subsystem"``.
+        The method by which the closed form was obtained, e.g. ``"static subsystem"``.
     reason : str or None
-        Why a direction has no closed form.
+        The reason why a direction has no closed form.
     complete_generator, factor : dict or None, str or None
-        The generator times ``factor``, a positive function that makes the flow exist
-        for all times; ``None`` for very long components.
+        The generator times ``factor``, a positive function for which the flow exists for all times;
+        ``None`` for very long components.
     display : dict
-        Factored components of a general direction, where shorter.
+        Factored components of a general direction, where the factored form is shorter.
     """
 
     def __getattr__(self, k):
@@ -291,7 +302,7 @@ class Symmetry(dict):
             raise AttributeError(k) from e
 
     def sympy(self):
-        """The generator components as sympy expressions.
+        """Return the generator components as sympy expressions.
 
         Returns
         -------
@@ -306,10 +317,10 @@ class Symmetry(dict):
 
 
 def _level_rank(out):
-    """The order of the level of a result of discrete(): exact above verified above checked above the rest, and at
-    one level a result without premises above one with."""
+    """The rank of a result of discrete() by level: exact above verified above checked above all others, and at equal
+    level a result without premises above one with premises."""
     cert = (out.get("info") or {}).get("certificate") or {}
-    return 2 * {"exact": 3, "verified": 2, "checked": 1}.get(cert.get("complete"), 0) - bool(cert.get("premises"))
+    return 2 * {"exact": 3, "verified": 2, "checked": 1}.get(cert.get("level"), 0) - bool(cert.get("premises"))
 
 
 class Symmetries:
@@ -318,69 +329,91 @@ class Symmetries:
     Attributes
     ----------
     identifiable : bool or None
-        Whether the model is structurally locally identifiable; ``None`` with
-        ``scalings_only``. ``True`` is proven. ``False`` holds as far as
-        ``info["rank_status"]`` says: with a lower bound the model may still be
-        identifiable.
+        Whether the model is structurally locally identifiable; ``None`` with ``scalings_only``.
+        Both values are subject to ``info["rank_status"]``: if the rank is only a lower bound, the
+        model may still be identifiable.
     rank, dim : int or None
         Rank of the OIM and number of coordinates; ``None`` with ``scalings_only``.
+    status : int
+        Whether the analysis is complete: 0 if every statement is exact or verified, a positive number
+        if a part is checked only (1), not decided (2), stopped by a work limit (3) or not supported (4), and
+        -1 after an error. The guide (:ref:`status`) describes the values. :func:`detect` issues a
+        warning with the message for every value but 0.
+    message : str
+        The reason for the status; at 3 the message names the limits reached.
     symmetries : list of Symmetry
         The non-identifiable directions; a direction is the generator
         :math:`X = \\sum_i \\xi_i \\, \\partial_{\\theta_i}`.
+    discrete_symmetries : list of dict or None
+        The maps determined by :meth:`discrete` or ``mode="global"``, with the count in
+        ``info["discrete"]``.
     info : dict
-        The computation:
+        Details of the computation:
 
-        * ``rank_status``: ``status`` (``"proven"``, ``"verified"`` or ``"lower bound"``),
-          ``why`` and ``probability``; with a lower bound the number of directions is an
-          upper bound. ``rank_proven`` and ``rank_proof``: the number of directions that
-          prove the rank, and how; ``rank_fields`` and ``rank_fields_bound``: the directions
-          held by invariant fields at every order, and the error bound of their check.
+        * ``rank_status``: ``status`` (``"proven"``, ``"verified"`` or ``"lower bound"``), ``why``
+          and ``error_bound``, with ``branch`` where the rank holds on one of several resting
+          states; for a lower bound of the rank, the number of directions is an upper
+          bound. ``rank_proven`` and ``rank_proof``: the number of directions that prove the rank,
+          and the method of the proof; ``rank_fields`` and ``rank_fields_bound``: the directions
+          established by invariant fields at every order, and the error bound of the corresponding
+          check.
         * ``coordinates``: the coordinates of the analysis, parameters and free initial
           values.
-        * ``lie_order_used``, ``lie_block_orders``, ``lie_order_driver``, ``lie_plateau``:
-          the Lie order taken, per condition or chain, the condition that needs the highest,
-          and the flat orders that ended the saturation. ``lie_certified``,
-          ``lie_uncertified``: whether the order is proven sufficient, and the conditions
-          where it is not; ``lie_certificate``: why the symbolic engine has no certificate.
-        * ``gap_order_used``, ``gap_certified``, ``gap_certificate``, ``gap_bound``: the same
-          for the gap order of events after the start; ``series_certified``,
-          ``series_certificate``: for the series order of resting states (``None`` where
-          they do not apply).
+        * ``lie_order_used``, ``lie_block_orders``, ``lie_order_driver``, ``lie_plateau``: the Lie
+          order used, the order per condition or chain, the condition that requires the highest
+          order, and the number of orders with constant rank that ended the saturation.
+          ``lie_certified``, ``lie_uncertified``: whether the order is proven sufficient, and the
+          conditions for which it is not; ``lie_certificate``: the proof that certified the order
+          after the saturation, or the reason why none is available with the symbolic engine.
+        * ``gap_order_used``, ``gap_certified``, ``gap_certificate``, ``gap_bound``: the
+          corresponding entries for the gap order of events after the start; ``series_certified``,
+          ``series_certificate``: those for the series order of resting states (``None`` where they
+          do not apply).
         * ``order_bound``, ``order_bound_why``: the probability that a certified order is not
-          sufficient, or why there is none; ``order_draws``: the most points drawn for one
-          random point of the Lie order certificate, which multiplies the terms of the certificate.
-        * ``bound``: the probability that a wrong closed form passes the kernel check, or
-          why none applies. ``proof``: per direction verified on every entry, why the exact
-          proof did not apply; ``attempts``: per open direction, the routes tried and why
-          they failed.
-        * ``verification``: the saturation guard, with ``ok`` and ``reason``; where ``ok`` is
-          False the rank still grows past the order used.
+          sufficient, or the reason why none is available; ``order_draws``: the maximum number of
+          points drawn for one random point of the Lie order certificate, a factor in the terms of
+          the certificate.
+        * ``closed_form_bound``: the ``probability`` that an incorrect closed form passes the kernel
+          check, or under ``why`` the reason why no bound applies. ``proof``: per direction verified
+          on every entry, the reason why the exact proof did not apply; ``attempts``: per open
+          direction, the routes attempted and the reasons for their failure.
+        * ``verification``: the saturation guard, with ``ok`` and ``reason``; where ``ok`` is False,
+          the rank still increases beyond the order used.
         * ``projection``: the rank modulo the unknown inputs, modulo the fresh coordinates of
           switch surfaces, or modulo resting states whose Jacobian is singular at the base point.
         * ``unknown_inputs``, ``known_inputs``: per input the jets and the order up to which
           they are exact.
         * ``assumptions``: the declared ``domain`` and switch ``starts`` the result assumes,
           and the ``error_bound`` of a verified closed form or rank.
-        * ``limits``: the work caps and orders that stopped part of the
-          analysis; while it is not empty, a direction without closed form may have one.
-          ``errors``: exceptions a route recorded.
-        * ``branches``: resting states with several roots modulo a prime, and the one taken.
-        * ``switching``: the surfaces and regimes of a model with switches; where the rule of
-          the switches is not proven, ``uncertified`` says why and ``candidates`` lists the
-          directions it leaves open, which are not reported as symmetries.
-          ``zero_states``: states every condition keeps at zero, which the analysis drops.
-        * ``gauge_suggestion``: the coordinates a gauge would fix, in a detection without
-          gauge that has scalings and general directions.
-        * ``conditions``, ``segments``, ``engine``, ``elapsed``, ``timing``, ``settings``:
-          the number of conditions and of segments between events, the engine, the seconds
-          elapsed in total and per stage, and the settings of the detection.
+        * ``limits``: the work caps and orders that terminated part of the analysis; if it is not
+          empty, a closed form may exist for a direction reported without one. ``errors``:
+          exceptions recorded by a route.
+        * ``branches``: resting states with several roots modulo a prime, and the root selected.
+        * ``switching``: the surfaces, the ``kinds`` of the switches and the regimes of a model with
+          switches, and the ``copies`` of the model that were analyzed together; where the rule of the
+          switches is not proven, ``uncertified`` states the reason and ``candidates`` lists the
+          directions left undecided, which are not reported as symmetries. ``zero_states``: states
+          that remain at zero in every condition and are excluded from the analysis.
+        * ``gauge_suggestion``: the coordinates that a gauge would fix, for a detection without
+          gauge that yields scalings and general directions.
+        * ``selection``: the conditions that were analyzed where the others add nothing to the rank;
+          ``resting``: whether the balances have a resting state in the domain.
+        * ``conditions``, ``segments``, ``engine``, ``seconds``, ``timing``, ``settings``: the
+          number of conditions and of segments between events, the engine, the elapsed time in
+          seconds, in total and per stage, and the settings of the detection.
+        * ``internal``: entries that :func:`reduce` reads; not part of the documented result.
     gauge : list of str or None
         The coordinates fixed by a gauged detection.
     model : Model or None
-        A copy of the model detected.
+        A copy of the analyzed model.
     method : str
         ``"observability"``, or ``"scaling"`` with ``scalings_only``.
     """
+
+    # the cores of the detection, which the closed loop of reduce() runs on
+    _cores = 1
+    # the free_initial of the detection, which selects the resting branch of the detections that follow
+    _free_initial = None
 
     def __init__(self, raw, model=None):
         self._raw = raw
@@ -399,23 +432,27 @@ class Symmetries:
         gl = report.global_lines(self._raw)
         return "\n".join(out + (gl[1:] if gl and out and out[-1] == "" else gl))
 
-    def unproven(self):
-        """The directions of level ``"verified"`` or ``"checked"``, whose closed form is checked but
-        not proven.
+    @property
+    def status(self):
+        return outcome.of_detection(self._raw)[0]
 
-        Returns
-        -------
-        list of Symmetry
-        """
+    @property
+    def message(self):
+        return outcome.of_detection(self._raw)[1]
+
+    @property
+    def unproven(self):
+        """list of Symmetry: the directions of level ``"verified"`` or ``"checked"``, whose closed form
+        has been checked but not proven."""
         return [s for s in self.symmetries if s.get("level") in ("verified", "checked")]
 
     def summary(self, verbose=False):
-        """The computation report and the result.
+        """Return the report of the computation and the result.
 
         Parameters
         ----------
         verbose : bool
-            Also the settings ``verify``, ``sym_engine`` and ``degree_cap``, and the reason of
+            Include the settings ``verify``, ``engine`` and ``degree_cap``, and the reason of
             each direction without closed form.
 
         Returns
@@ -425,15 +462,15 @@ class Symmetries:
         return _Text("\n".join(report.summary_lines(self._raw, verbose)))
 
     def solution_count(self, order=None):
-        """The number of values of the coordinates that give the output of a generic one.
+        """Count the coordinate values that yield the same output as a generic one.
 
-        Local identifiability leaves finitely many such values; more than one is a discrete
-        symmetry, which the Lie method does not see. The count solves the Taylor coefficients
-        of the observables up to `order` at a random point modulo a prime with msolve, so it is
-        a check at that point, not a proof. Values are counted over the algebraic closure, so
-        values outside the declared domain, such as the negative root of a square, count too.
-        The model has one condition (a one-row grid or one-element lists), no events, switches
-        or unknown inputs.
+        Under local identifiability the number of such values is finite. More than one value
+        corresponds to a discrete symmetry, which the Lie method does not detect. The equations for
+        the Taylor coefficients of the observables up to `order` are solved with msolve at a random
+        point modulo a prime; the count is therefore a check at that point and not a proof. The
+        solutions are counted over the algebraic closure, which includes values outside the declared
+        domain, such as the negative root of a square. The model must have a single condition (a
+        one-row grid or one-element lists) and no events, switches or unknown inputs.
 
         Parameters
         ----------
@@ -443,18 +480,19 @@ class Symmetries:
         Returns
         -------
         dict or None
-            ``{"count", "order", "prime"}``, or None where the model is not rational, msolve
-            fails, reaches the work caps (``msolve_work`` and ``msolve_terms`` of
-            :meth:`discrete`), or the solutions are not finitely many. Points where a
+            ``{"count", "order", "prime"}``, or None if the model is not rational or has a root
+            event, if msolve fails or reaches the work caps (``msolve_work`` and ``msolve_terms`` of
+            :meth:`discrete`), or if the number of solutions is not finite. Points where a
             coordinate or a denominator vanishes are not counted.
 
         Raises
         ------
         ValueError
-            For a result detected with ``reduce_cq``, a model with unknown inputs, or a model
-            that is not rational after the rewrites.
+            For a result that is not locally identifiable or was detected with ``equilibrate`` or
+            ``reduce_cq``, and for a model with switches, events at given times, unknown inputs or
+            more than one condition.
         MsolveMissingError
-            Where msolve is not found (:func:`install_msolve`).
+            If msolve is not found (:func:`install_msolve`).
         """
         from .detection.fiber import solution_count
 
@@ -508,27 +546,27 @@ class Symmetries:
         search_entries=None,
         elimination_terms=None,
     ):
-        """The discrete symmetries: other values of the coordinates in the domain with the same output.
+        """Compute the discrete symmetries: other coordinate values in the domain with the same output.
 
-        The Taylor coefficients of the observables up to `order` are equated with their values at
-        a point. msolve counts the solutions over the algebraic closure modulo a prime, and over
-        the reals in the declared domain at `points` random rational points, where the number may
-        differ between regions. Where the other solutions are rational functions sigma of the
-        coordinates, sigma is reconstructed from the characteristic polynomials of the
-        coordinates over the solutions, checked on the output at random points (``"checked"``)
-        and, where every state has a free initial value, proven by the map of the states
-        (``"exact"``). Permutations of coordinates with the same dependence of the output are
-        tested as candidates first. A model with logarithmic coordinates, observables under an
-        injective function or factors ``exp(a*time)`` is rewritten into rational form with the
-        same fiber, and the results are given in the coordinates of the model. Other non-rational
-        terms of the states become new states and new coordinates, their values at the start; the
-        count is then that of this relaxed model (``info["relaxed"]``). A free power x^alpha of a
-        state that starts at 0 enters through (x/c)^alpha, c the leading Taylor coefficient of x, as
-        a series in t and t^(k*alpha) (``info["start_powers"]``). A sigma that maps no point of
-        the domain into it is listed but not relevant. The jets of unknown inputs are unknowns of the
-        count, not coordinates; a sigma may change the input (``state_maps``). A result of ``reduce_cq``
-        is counted on the level sets of the conserved totals, with the species solved through the
-        totals in ``info["eliminated"]``.
+        The Taylor coefficients of the observables up to `order` are equated with their values at a
+        point. The solutions are counted with msolve over the algebraic closure modulo a prime, and
+        over the reals in the declared domain at `points` random rational points, where the number
+        may differ between regions. If the other solutions are rational functions sigma of the
+        coordinates, sigma is reconstructed from the characteristic polynomials of the coordinates
+        over the solutions, checked on the output at random points (``"checked"``) and, where every
+        state has a free initial value, proven by the map of the states (``"exact"``). Permutations
+        of coordinates on which the output depends in the same way are tested first as candidates. A
+        model with logarithmic coordinates, observables under an injective function or factors
+        ``exp(a*time)`` is transformed into a rational form with the same fiber, and the results are
+        expressed in the coordinates of the model. Other non-rational terms of the states are
+        replaced by new states, whose initial values are new coordinates; the count then refers to
+        this relaxed model (``info["relaxed"]``). A free power x^alpha of a state that starts at 0
+        is represented by (x/c)^alpha, where c denotes the leading Taylor coefficient of x, as a
+        series in t and t^(k*alpha) (``info["start_powers"]``). A sigma that maps no point of the
+        domain into it is listed but not relevant. The jets of unknown inputs are unknowns of the
+        count, not coordinates; a sigma may change the input (``state_maps``). For a result of
+        ``reduce_cq`` the count is performed on the level sets of the conserved totals, and
+        ``info["eliminated"]`` lists the species eliminated through the totals.
 
         Parameters
         ----------
@@ -540,77 +578,86 @@ class Symmetries:
         cores : int
             Threads of msolve.
         memory : float, optional
-            GiB of address space one call of msolve may take, 8 by default; past it the call
-            fails. The limit applies on Linux; macOS does not enforce it and Windows has none.
+            Address space in GiB available to one call of msolve, 8 by default; a call that exceeds
+            it fails. The limit is effective on Linux only; macOS does not enforce it and Windows
+            provides none.
         experiments : bool or int, optional
-            The count of several experiments with shared parameters and free starts, projected
-            onto the parameters and starts of the first, which bounds the fiber of a model with
-            free starts and no rational first integral, proven at one point of the parameters
-            (docs/method/global.rst, "Several experiments"). By default it runs where a short count of
-            one experiment finds none; ``True`` runs it first with the number of experiments from
-            the rank criterion, a number ``K`` with ``K`` experiments, ``False`` never.
-            ``info["experiments"]`` reports it, or why it does not apply.
+            Whether to count over several experiments with shared parameters and free starts,
+            projected onto the parameters and starts of the first experiment. This count bounds the
+            fiber of a model with free starts and no rational first integral, where the absence is
+            proven at one point of the parameters (docs/method/global.rst, "Several experiments").
+            By default it is performed where a short count of one experiment yields none. With
+            ``True`` it is performed first, with the number of experiments from the rank criterion,
+            with a number ``K`` for ``K`` experiments, and with ``False`` never.
+            ``info["experiments"]`` contains the result, or the reason why the count does not apply.
         msolve_work : int, optional
-            The work of the F4 rounds that one call of msolve may do, 10^10 by default, read from
+            Maximum work of the F4 rounds in one call of msolve, 10^10 by default, determined from
             the output of msolve: per round the columns of the matrix times the pairs selected and
-            the elements of the basis before it, and the new elements times the pairs after it. A
-            round is charged at the header with the widest matrix so far, so the call ends before
-            the symbolic preprocessing of a round past the cap, without a result. The first short
-            count and the count of a block before the stages take a fraction of it, and the calls
-            of one count share twice this cap.
+            the elements of the basis before it, and the new elements times the pairs after it. The
+            work of a round is charged at the header with the widest matrix so far. A call therefore
+            ends without a result before the symbolic preprocessing of a round that exceeds the cap.
+            The first short count and the count of a block before the stages are limited to a
+            fraction of the cap, and the calls of one count share twice the cap.
         msolve_terms : int, optional
-            The most terms of one system given to msolve, 10^5 by default; a larger system is not
-            solved.
+            Maximum number of terms of one system passed to msolve, 10^5 by default; a larger system
+            is not solved.
         search_entries : int, optional
-            The entries of the matrices over finite fields that the exact count may reduce, 2 * 10^9
-            by default, in the search for the invariant functions as rational functions of the
-            output coefficients (docs/method/global.rst, "The exact count").
+            Maximum number of entries of the matrices over finite fields reduced by the exact count,
+            2 * 10^9 by default, in the search for the invariant functions as rational functions of
+            the output coefficients (docs/method/global.rst, "The exact count").
         elimination_terms : int, optional
-            The most terms of a polynomial of the elimination of the states in the exact count,
-            3 * 10^6 by default, and of the minors of one determinant together.
-
-        The global analysis stops on these work limits and on further fixed caps on orders,
-        points and candidates, never on a clock, so that the result is the same on every machine.
-        A count or a proof that reaches a limit ends without a result, and ``info["limits"]`` or
-        the certificate names the limit and the value of the limit.
+            Maximum number of terms of a polynomial in the elimination of the states in the exact
+            count, 3 * 10^6 by default, and of all minors of one determinant together.
 
         Returns
         -------
         dict
-            ``symmetries``: per sigma the ``map`` of the coordinates it changes, ``changes``,
-            ``level``, ``found_by`` (``"candidates"``, ``"fiber"``), ``state_maps`` (the maps of
-            the states that prove it, one per segment), ``preserves_domain`` (True, False, or
-            None with the ``domain_conditions`` under which sigma(theta) lies in the domain) and
-            ``fixed_set``, the factors on which sigma fixes theta. ``info``: ``order``,
-            ``count`` (solutions over the algebraic closure at a random point modulo a prime),
-            ``count_bound`` (the probability that a generic point has more, None where the count
-            is exact or has no bound),
-            ``count_domain`` (the points of the fiber of a generic point of the domain inside the
-            domain, where the count is final and each map keeps the domain or leaves it entirely,
-            else None),
-            ``counts`` per point (``complex``, ``real``, ``in_domain``, ``undecided``),
-            ``closed_forms``, ``count_final`` (every solution is the image of a proven sigma),
-            ``fundamental_domain`` (inequalities that keep one point of each orbit),
-            ``rewrites``, ``candidates``, ``timing`` (seconds per stage), ``certificate`` (what
-            the result rests on: the invariance per map, the size of the orbit, ``exact`` with the
-            invariant functions as rational functions of the output coefficients, the verified
-            count with ``count_bound``, or the count modulo a prime without a bound where neither
-            applies, and ``complete``: ``"exact"``, ``"verified"``, ``"checked"``, ``"no"`` or
-            ``"open"``; ``premises``, each ``{"kind", "text"}``, under which the count holds at the
-            stated level; with the
-            count of several experiments also ``route``, and ``pinned`` where the exact search stopped
-            and the functions it proved were counted), ``experiments`` (the number of experiments,
-            the orders, the count and the certificate ``first_integrals`` of the premise, or ``why``
-            the route does not apply) and ``limits``.
+            ``symmetries``: per sigma the ``map`` of the coordinates changed by sigma, ``changes``,
+            ``level``, ``found_by`` (a list of ``"candidates"``, ``"fiber"`` and ``"monodromy"``),
+            ``state_maps`` (the maps of the states that prove it, one per segment),
+            ``preserves_domain`` (True, False, or None with the ``domain_conditions`` under which
+            sigma(theta) lies in the domain) and ``fixed_set``, the hypersurfaces on which sigma
+            fixes theta. ``info``: ``order``, ``gap_order`` (the order in the time between events),
+            ``order_stable`` (whether the count is the same at a higher order), ``count`` (solutions
+            over the algebraic closure at a random point modulo a prime), ``count_bound`` (the
+            probability that a generic point has more solutions, None where the count is exact or
+            has no bound), ``count_domain`` (the points of the fiber of a generic point of the
+            domain inside the domain, where the count is final and each map either preserves the
+            domain or maps it entirely outside, else None), ``counts`` per point (``complex``,
+            ``real``, ``in_domain``, ``undecided``), ``closed_forms``, ``count_final`` (every
+            solution is the image of a proven sigma), ``fundamental_domain`` (inequalities that
+            select one point of each orbit), ``rewrites``, ``candidates``, ``timing`` (seconds per
+            stage), ``certificate`` (the basis of the result: the invariance per map, the size of
+            the orbit, ``exact`` with the invariant functions as rational functions of the output
+            coefficients, the verified count with ``count_bound``, or the count modulo a prime
+            without a bound where neither applies, and ``level``: ``"exact"``, ``"verified"``,
+            ``"checked"``, ``"excess"`` or ``"open"``; ``premises``, each ``{"kind", "text"}``,
+            under which the count holds at the stated level; with the count of several experiments
+            also ``route``, and ``pinned`` where the exact search was terminated and the proven
+            functions were counted; ``tower``, the report of the stage tower), ``relaxed`` and
+            ``rest_exchange`` (the new coordinates of the count, see the guide),
+            ``relaxed_coordinates`` and ``fiber_coordinates`` (the exponentials and logarithms that
+            replace coordinates), ``observer`` (the report of the count by observer forms),
+            ``experiments`` (the number of experiments, the orders, the count and the certificate
+            ``first_integrals`` of the premise, or, under ``why``, the reason why the route does not
+            apply) and ``limits``.
 
         Raises
         ------
         ValueError
-            Unless the result is identifiable and was detected without ``equilibrate``, on a
-            model with one condition and no events or switches, and for a model with unknown inputs
-            and events, switches or more than one condition.
+            For a result with ``scalings_only``, a direction not removed by the reduction, unknown
+            inputs together with events, switches, ``equilibrate`` or more than one condition,
+            switches or known inputs under ``equilibrate``, resting balances without a steady-state
+            parametrization, and a term of the model that cannot be rewritten in rational form.
         MsolveMissingError
-            Where msolve is not found (:func:`install_msolve`).
+            If msolve is not found (:func:`install_msolve`).
+
+        Notes
+        -----
+        The global analysis is bounded by the work limits above and by further fixed caps on orders,
+        points and candidates. No time limit is applied, so that the result does not depend on the
+        machine. A count or a proof that reaches a limit ends without a result, and
+        ``info["limits"]`` or the certificate states the limit and the corresponding value.
         """
         from .detection import work
 
@@ -623,7 +670,7 @@ class Symmetries:
         for k, v in limits.items():
             if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 1):
                 raise InputError(f"`{k}` must be a positive number, not {v!r}")
-        with work.msolve_memory(memory), work.caps(**limits):
+        with work.msolve_memory(memory), work.caps(**limits), work.analysis():
             return self._discrete(order, points, cores, experiments)
 
     def _discrete(self, order, points, cores, experiments=None):
@@ -646,7 +693,7 @@ class Symmetries:
                         cores=cores,
                     )
                     if not (out["info"].get("certificate") or {}).get("relaxed_why"):
-                        if _level_rank(out) >= _level_rank({"info": {"certificate": {"complete": "verified"}}}):
+                        if _level_rank(out) >= _level_rank({"info": {"certificate": {"level": "verified"}}}):
                             return out
                         relaxed = out
                 except ValueError:
@@ -693,11 +740,17 @@ class Symmetries:
                 # a resting value holds the sign of the state; a coordinate solved in exchange holds none
                 old = [str(x) for x in declared(positive)[0] or ()] + [str(x) for x in declared(positive)[1]]
                 positive = [p for p in old if p not in rest["exchanged"]] + [
-                    r for x, r in rest["rest"].items() if x in old
+                    r for x, r in rest["rest"].items() if x.split("@")[0] in old
                 ]
         if rw["logs"] and positive is not True:
             # X = b^theta is positive whatever the domain of theta
             positive = list(declared(positive)[0] or ()) + [str(x) for x in declared(positive)[1]] + list(rw["logs"])
+        relaxed_c = {r["to"]: r["from"] for r in rw["rewrites"] if r.get("rewrite") == "relaxed coordinate"}
+        if relaxed_c:
+            # an exponential of the coordinates is a new positive coordinate
+            coords = list(coords) + list(relaxed_c)
+            if positive is not True:
+                positive = list(declared(positive)[0] or ()) + [str(x) for x in declared(positive)[1]] + list(relaxed_c)
         from .sym.msolve import msolve_threads
 
         with msolve_threads(cores):
@@ -719,6 +772,18 @@ class Symmetries:
         out["info"]["rewrites"] = rw["rewrites"]
         if rest is not None:
             self._rest_exchanged(out, rest)
+        if relaxed_c:
+            self._relaxed_coordinates(out, relaxed_c)
+        if any(part.get("any_events") for part in parts):
+            # the coefficients after an event are left out, so a count bounds the fiber from above only
+            info = out["info"]
+            cert = info.get("certificate") or {}
+            info["limits"].append(
+                "with switches and events, the coefficients after an event do not enter: a count bounds the fiber "
+                "from above"
+            )
+            if cert.get("level") == "excess":
+                cert["level"] = "open"
         if rw["eliminated"]:
             out["info"]["eliminated"] = {x: v.replace("**", "^") for x, v in rw["eliminated"].items()}
             free = [t for t in self.model.totals or {} if t in set(coords)]
@@ -738,9 +803,9 @@ class Symmetries:
         return self._keep_discrete(out)
 
     def _rest_exchanged(self, out, rest):
-        """The result of discrete() in the resting chart: the coordinates solved from the balances map the values
-        of the coordinates injectively into the chart, so a count of one there is one here; other counts and the
-        maps stay in the chart."""
+        """The result of discrete() mapped back from the steady-state parametrization."""
+        # the solved coordinates map the coordinates injectively into it, so a count of one there is one here;
+        # other counts and the maps stay in the parametrization
         info = out["info"]
         cert = info.get("certificate") or {}
         info["rest_exchange"] = rest
@@ -750,7 +815,7 @@ class Symmetries:
                 + ", ".join(rest["rest"].values())
                 + f" holds {rest['root']} and is a coordinate in place of "
                 + ", ".join(rest["exchanged"])
-                + ", solved from it (info['discrete']['rest_exchange']); the count is that of this chart, "
+                + ", solved from it (info['discrete']['rest_exchange']); the count is that of this parametrization, "
                 "and the domain does not hold the coordinates solved in exchange in their declared signs"
             )
         else:
@@ -759,25 +824,61 @@ class Symmetries:
                 + ", ".join(rest["rest"].values())
                 + " are coordinates in place of "
                 + ", ".join(rest["exchanged"])
-                + ", solved from the balances (info['discrete']['rest_exchange']); the count is that of this chart, "
-                "and the domain does not hold the coordinates solved in exchange in their declared signs"
+                + ", solved from the balances (info['discrete']['rest_exchange']); the count is that of this "
+                "parametrization, and the domain does not hold the coordinates solved in exchange in their declared "
+                "signs"
             )
         cert.setdefault("proven", []).append(
-            "the coordinates solved in exchange are rational functions of the chart, so the values of the "
-            "coordinates with the output of a generic point map injectively into the fiber of the chart"
+            "the coordinates solved in exchange, or for a value log(E) the exponential, are rational functions of "
+            "the steady-state parametrization, so the values of the coordinates with the output of a generic point "
+            "map injectively into the fiber of the parametrization"
         )
         info["count_domain"] = None
         if info.get("count") != 1:
-            # a map of the chart need not keep the resting state the model starts from
-            cert["rest_why"] = "the count of the chart is not one, and the maps of the chart are not mapped back"
-            if cert.get("complete") in ("exact", "verified", "checked"):
-                cert["complete"] = "open"
+            # a map of the parametrization need not keep the resting state the model starts from
+            cert["rest_why"] = (
+                "the count in the steady-state parametrization is not one, and the maps of the count are not "
+                "mapped back"
+            )
+            if cert.get("level") in ("exact", "verified", "checked"):
+                cert["level"] = "open"
             info["count_final"] = False
-            for sym in out["symmetries"]:
-                sym["chart"] = True
+
+    def _relaxed_coordinates(self, out, relaxed):
+        """The result of discrete() with the exponentials of the coordinates as the new coordinates `relaxed`."""
+        import sympy as spy
+
+        from .sym.parse import model_sympify
+
+        info = out["info"]
+        cert = info.get("certificate") or {}
+        info["relaxed_coordinates"] = dict(relaxed)
+        cert.setdefault("proven", []).append(
+            "the values of the coordinates with the output of a generic point, with the exponentials "
+            + ", ".join(relaxed.values())
+            + " at their values, are points of the fiber with these as coordinates, and these points are generic "
+            "outside a null set of the coordinates (info['discrete']['relaxed_coordinates'])"
+        )
+
+        def keeps(sym):
+            m = {spy.Symbol(k): model_sympify(v) for k, v in (sym.get("map") or {}).items()}
+            for w, e in relaxed.items():
+                if spy.Symbol(w) in m:
+                    return False
+                ex = model_sympify(e)
+                if spy.simplify(ex.xreplace(m) - ex) != 0:
+                    return False
+            return True
+
+        if info.get("count") == 1 or all(keeps(s) for s in out["symmetries"] if s.get("level") == "exact"):
+            return
+        cert["relaxed_why"] = "an exact map moves a new coordinate in place of an exponential, or the exponential"
+        if cert.get("level") in ("exact", "verified", "checked"):
+            cert["level"] = "open"
+        info["count_final"] = False
 
     def _keep_discrete(self, out):
-        """The result `out` of discrete(), stored on this result."""
+        """Store the result `out` of discrete() on this result and return it."""
         self.info["discrete"] = out["info"]
         self.discrete_symmetries = self._raw["discrete_symmetries"] = out["symmetries"]
         # a reduction computed before holds no discrete symmetries
@@ -785,9 +886,10 @@ class Symmetries:
         return out
 
     def _relaxed_discrete(self, exc, **opts):
-        """discrete() on the relaxed model of detection.relax: the count there, modulo the continuous directions, bounds
-        the count of the model, which is proven where the new coordinates are absorbed or independent and the maps
-        keep the starts of the new states (docs/method/global.rst, "Rational form of the fiber")."""
+        """Compute discrete() on the relaxed model of detection.relax: the count of that model, modulo the continuous
+        directions, bounds the count of the model, which is proven where the new coordinates are absorbed or
+        independent and the maps preserve the starts of the new states (docs/method/global.rst, "Rational form of the
+        fiber")."""
         from .detection.discrete import add_premise
         from .detection.relax import (
             affine_on_orbits,
@@ -847,14 +949,14 @@ class Symmetries:
             positive=rx["positive"],
             events=events,
         )
-        r = detect(mr, positive=rx["positive"], engine=st.get("sym_engine", "modular"), reconstruct=True)
+        r = _detect(mr, positive=rx["positive"], engine=st.get("engine", "modular"), reconstruct=True)
         r._relaxed = True
         out = r.discrete(**opts)
         info = out["info"]
         cert = info.get("certificate") or {}
         syms = r._raw.get("symmetries") or []
-        why = scalings_keep_leaves(syms, rx["leaves"], rx["dropped"]) if not r.identifiable else None
-        affine = why is not None and affine_on_orbits(syms, rx["leaves"], rx["dropped"]) is None
+        why = scalings_keep_leaves(syms, rx["leaves"], rx["dropped"], rx["positive"]) if not r.identifiable else None
+        affine = why is not None and affine_on_orbits(syms, rx["leaves"], rx["dropped"], rx["positive"]) is None
         monotone = (
             why is not None
             and not affine
@@ -895,7 +997,7 @@ class Symmetries:
                 for lf in rx["leaves"]
             ],
             "model": {"odes": rx["odes"], "observables": rx["observables"], "trafo": rx["trafo"]},
-            "rest_chart": None if chart is None else {"rest": chart["rest"], "exchanged": chart["exchanged"]},
+            "rest_exchange": None if chart is None else {"rest": chart["rest"], "exchanged": chart["exchanged"]},
             "coordinates": list(r.info.get("coordinates") or []),
         }
         info["limits"] = list(info.get("limits") or []) + [
@@ -905,12 +1007,12 @@ class Symmetries:
         ]
         if chart is not None:
             info["limits"].append(
-                "under equilibrate the count is over the points of the resting set, in the chart where the resting "
-                "values "
+                "under equilibrate the count is over the points of the resting set, in the steady-state "
+                "parametrization where the resting values "
                 + ", ".join(chart["rest"].values())
                 + " are coordinates in place of "
                 + ", ".join(chart["exchanged"])
-                + " (info['discrete']['relaxed']['rest_chart']); the counts in the "
+                + " (info['discrete']['relaxed']['rest_exchange']); the counts in the "
                 "domain do not hold these in their declared signs"
             )
         if why is not None:
@@ -918,8 +1020,8 @@ class Symmetries:
             info["relaxed"]["count"], info["count"] = count, None
             info["count_domain"] = None
             cert["relaxed_why"] = why
-            if cert.get("complete") in ("exact", "verified", "checked"):
-                cert["complete"] = "open"
+            if cert.get("level") in ("exact", "verified", "checked"):
+                cert["level"] = "open"
             info["count_final"] = False
         elif premise is not None:
             # with the premise of the count of the relaxed model
@@ -953,14 +1055,16 @@ class Symmetries:
         st = self.info.get("settings") or {}
         res = self
         if any(d.get("level") == "open" for d in self.symmetries):
-            res = detect(
+            res = _detect(
                 self.model,
                 positive=st.get("positive", True),
-                engine=st.get("sym_engine", "modular"),
+                engine=st.get("engine", "modular"),
                 equilibrate=bool(st.get("equilibrate")),
+                free_initial=self._free_initial,
                 reconstruct=True,
             )
-        # a rational trafo keeps the reduced model rational: a section met once is a chart by itself where it solves so
+        # a rational trafo keeps the reduced model rational: a section met once is a reparametrization where it
+        # solves so
         with state.options(section_charts=True):
             red = reduce(res).to_dict()
         if red.get("remaining"):
@@ -971,11 +1075,12 @@ class Symmetries:
         m, why = _reduced_copy(self.model, red, res.gauge, bool(st.get("equilibrate")))
         if why is not None:
             raise ValueError("discrete(): " + why)
-        r = detect(
+        r = _detect(
             m,
             positive=_reduced_positive(st.get("positive", True), red, list(m.odes)),
-            engine=st.get("sym_engine", "modular"),
+            engine=st.get("engine", "modular"),
             equilibrate=bool(st.get("equilibrate")),
+            free_initial=res._free_initial,
         )
         if not r.identifiable:
             raise ValueError("discrete(): the reduced model is not locally identifiable")
@@ -986,8 +1091,9 @@ class Symmetries:
     def _fiber_parts(self, order, what, switches=True):
         """The conditions of the model as the parts of the prolonged model: per condition the segments between the
         events at given times, with the trafo and the grid cells applied, the start at rest under equilibrate, the
-        events at the start in the initial values, the clock and the jets of the known inputs; the states the
-        observables depend on only. None where the model is not rational."""
+        events at the start in the initial values, the clock and the jets of the known inputs; restricted to the
+        states on which the observables depend. Returns (parts, the rewrites), or None for switches with `switches`
+        False; raises a NotRationalError for a term that no rewrite makes rational."""
         from .detection.conditions import (
             Grid,
             as_events,
@@ -998,7 +1104,7 @@ class Symmetries:
             time_value,
         )
         from .detection.core import _input_jets
-        from .detection.discrete import observed_states, resting_exchange, resting_start
+        from .detection.discrete import observed_states
         from .errors import SYMPY_FAILS
         from .rexpr import get_symbols, replace_symbols
         from .sym.switching import _SWITCHY
@@ -1045,7 +1151,8 @@ class Symmetries:
                 obs_list = list(obs) if isinstance(obs, (list, tuple)) else None
             elif hy is not None and equil:
                 raise ValueError(f"{what} handles switches without equilibrate")
-            elif hy is not None and events:
+            elif hy is not None and any(e.get("root") is None for e in events) and what != "discrete()":
+                # the root events are part of the switches; events at given times are not
                 raise ValueError(f"{what} handles switches without events")
         events = [e for e in events if e.get("root") is None]
         bad = [e["var"] for e in events if e["var"] not in f0]
@@ -1095,6 +1202,9 @@ class Symmetries:
         t0 = min([t for t in nums if t is not None] + [0])
         start = num_str(t0)
         known = [str(u) for u in getattr(m, "known_inputs", None) or []]
+        rest_ic = {}
+        if equil:
+            rest_ic, chart = self._resting_starts(per, f0, inputs, start, what)
         parts = []
         for c, (g, tr, cells, apply, ev) in enumerate(per):
             regimes = self._regimes(hy, c, apply, tr, cells, inputs, start, what) if hy is not None else None
@@ -1107,17 +1217,7 @@ class Symmetries:
             # inputs start at zero
             ic = {x: "0" if x in inputs else at_time(apply(tr.get(x, cells.get(x, x))), start) for x in f}
             if equil:
-                # the condition rests with the inputs at zero before the events at the start
-                cset = set(self.info.get("coordinates") or ())
-                try:
-                    ic = resting_start(f, ic, inputs, cset)
-                except ValueError as exc:
-                    if what != "discrete()" or "does not solve the balances" not in str(exc):
-                        raise
-                    try:
-                        ic = resting_exchange(f, ic, inputs, cset, chart, list(m.fixed or []), st.get("positive", True))
-                    except ValueError as err:
-                        raise ValueError(f"{exc}; no resting chart: {err}") from None
+                ic = rest_ic[c]
             # an event on a state the observables do not depend on changes nothing
             ev = [e for e in ev if e["var"] in f]
             first = [e for e in ev if time_value(e["time"]) is not None and time_value(e["time"]) <= t0]
@@ -1158,15 +1258,22 @@ class Symmetries:
             segs = [{"f": f, "g": g, "ic": ic, "t": start, "label": "" if one_seg else f"{rows[c]}:"}]
             if free_jets:
                 segs[0]["inputs"], segs[0]["input_of"] = list(free_jets), free_jets
-            for t in keys:
-                evs = [{k: e[k] for k in ("var", "method", "value")} for e in later if key(e) == t]
-                segs.append({"f": f, "g": g, "events": evs, "t": t, "label": f"{rows[c]}@{t}:"})
+            groups = [[{k: e[k] for k in ("var", "method", "value")} for e in later if key(e) == t] for t in keys]
+            if regimes is None:
+                for t, evs in zip(keys, groups):
+                    segs.append({"f": f, "g": g, "events": evs, "t": t, "label": f"{rows[c]}@{t}:"})
             parts.append({"segments": segs})
+            if regimes is not None and groups:
+                # with switches the regime at an event is not known: the condition gives the coefficients at the
+                # start only, and every map must keep each event in every regime
+                parts[-1]["any_events"] = groups
             n0 = len(parts) - 1
             # a copy switched into a regime across a surface to an allowed neighbor starts on that surface
             for k, r in enumerate(regimes or []):
                 gr = {y: apply(v) for y, v in r["g"].items()}
-                fr = {x: apply(r["f"][x]) for x in observed_states(r["f"], gr, [])}
+                # the copy starts on the surface it crosses, so the states the surface reads belong to it
+                on_read = {f"_on{j}": apply(r["surfaces"][j]) for j in r["entries"]}
+                fr = {x: apply(r["f"][x]) for x in observed_states(r["f"], {**gr, **on_read}, [])}
                 icr = {x: None for x in fr}
                 if known:
                     # the input is known at the switch as well: the jets take known values
@@ -1196,6 +1303,8 @@ class Symmetries:
             if regimes is not None:
                 for part in parts[n0:]:
                     part["surfaces"] = [apply(q) for q in regimes[0]["surfaces"]]
+                    if groups:
+                        part["any_events"] = groups
         coords = list(self.info.get("coordinates") or ())
         if not chart:
             from .detection.restchart import root_chart
@@ -1221,7 +1330,7 @@ class Symmetries:
         from .detection.rationalize import NotRationalError, rationalize
 
         try:
-            parts, rewrites, logs = rationalize(parts, coords, states)
+            parts, rewrites, logs = rationalize(parts, coords, states, relax_coordinates=what == "discrete()")
         except NotRationalError:
             raise
         except SYMPY_FAILS as exc:
@@ -1237,9 +1346,47 @@ class Symmetries:
                 rest.update(kind="root", root=chart["root"])
         return parts, {"rewrites": rewrites, "logs": logs, "states": states, "eliminated": recon, "rest": rest}
 
+    def _resting_starts(self, per, f0, inputs, start, what):
+        """({condition: {state: resting value}}, chart) of conditions `per` at rest with zero inputs at the start."""
+        from .detection.conditions import at_time
+        from .detection.discrete import NoClosedRestError, observed_states, resting_exchange, resting_start
+
+        st = self.info.get("settings") or {}
+        positive = st.get("positive", True)
+        cset = set(self.info.get("coordinates") or ())
+        out, hard, texts, first = {}, [], [], None
+        for c, (g, tr, cells, apply, ev) in enumerate(per):
+            g = {k: apply(v) for k, v in g.items()}
+            f = {k: apply(f0[k]) for k in observed_states(f0, g, ev)}
+            ic = {x: "0" if x in inputs else at_time(apply(tr.get(x, cells.get(x, x))), start) for x in f}
+            texts += list(f.values()) + list(g.values()) + list(ic.values()) + [e["value"] for e in ev]
+            try:
+                out[c] = resting_start(f, ic, inputs, cset, positive, self._free_initial or ())
+            except ValueError as exc:
+                if what != "discrete()" or not isinstance(exc, NoClosedRestError):
+                    raise
+                first = first or exc
+                hard.append((c, f, ic))
+        if not hard:
+            return out, {}
+        try:
+            ics, chart = resting_exchange(
+                [(f, ic) for _, f, ic in hard],
+                inputs,
+                cset,
+                list(self.model.fixed or []),
+                positive,
+                texts,
+                self._free_initial or (),
+            )
+        except ValueError as err:
+            raise ValueError(f"{first}; no steady-state parametrization: {err}") from None
+        out.update({c: ic for (c, _, _), ic in zip(hard, ics)})
+        return out, chart
+
     def _switches(self, f, obs, events, what):
-        """The model in the indicators of the undecided switches (sym.switching.Hybrid), a dict where the declared
-        signs decide them all, or None."""
+        """The model in terms of the indicators of the undecided switches (sym.switching.Hybrid), a dict where the
+        declared signs decide all switches, or None."""
         from .errors import InapplicableError
         from .sym.switching import hybrid_model
 
@@ -1253,8 +1400,9 @@ class Symmetries:
         return hy
 
     def _regimes(self, hy, c, apply, tr, cells, inputs, start, what):
-        """The regimes of condition c, the one of the start first: per regime the right-hand sides and observables
-        with the indicators set, and the switching surfaces. The start regime is decided at a random point."""
+        """The regimes of condition c, beginning with the regime at the start: per regime the right-hand sides and
+        observables with the indicators set, and the switching surfaces. The start regime is determined at a random
+        point."""
         import random
 
         import sympy as spy
@@ -1315,9 +1463,9 @@ class Symmetries:
         return first + [r for r in out if r is not first[0]]
 
     def reduce(self, **kwargs):
-        """Shortcut for :func:`reduce` with this result; `kwargs` are passed on.
+        """Apply :func:`reduce` to this result; `kwargs` are passed to that function.
 
-        A repeated call with the same arguments returns a copy of the reduction computed first.
+        A repeated call with the same arguments returns a copy of the reduction already computed.
 
         Returns
         -------
@@ -1330,7 +1478,7 @@ class Symmetries:
         return Reduction(copy.deepcopy(memo[key]))
 
     def to_dict(self):
-        """The raw result.
+        """Return the raw result.
 
         Returns
         -------
@@ -1341,82 +1489,93 @@ class Symmetries:
 
 
 class Reduction:
-    """Result of :func:`reduce`: the model in a chart, the invariants of the directions as new parameters.
+    """Result of :func:`reduce`: the reparametrized model with the invariants of the directions as new parameters.
 
     Attributes
     ----------
     trafo : dict or None
-        Parameter transformation over all coordinates; ``None`` without directions. An
-        entry named in a condition grid goes into the cells of the grid; under ``equilibrate`` an entry
-        named like a state pins the resting value it holds, which a model takes in ``fixed``
-        when it is a number.
+        Parameter transformation over all coordinates; ``None`` without directions. An entry named
+        in a condition grid is inserted into the cells of the grid. Under ``equilibrate`` an entry
+        named like a state fixes the corresponding resting value, which is passed to a model in
+        ``fixed`` when it is a number.
     blocks : list of dict
-        One entry per set of coupled directions, with ``labels``, ``support``, ``status``
-        (``"reduced"``, ``"fixed"`` when ``fixed`` removes the scaling, ``"invariant_only"``
-        when no section is certified, ``"unresolved"``), ``stage`` (the invariant search that
-        reduced it), ``level``, ``generator_level``, ``unproven`` (the claims of the block
-        section not proven), ``pins`` and, with ``zero_limits``, ``zero_compatibility``. A
-        scaling block holds the pinned coordinates as ``transversal``. A general block holds
-        ``invariants`` and ``new_parameters`` (the invariant each ``q_<k>`` stands for); a
-        curved one also ``section``, ``solved_domain``,
-        ``count``, ``injective`` (every orbit meets the section at most once; not claimed
-        under partial coverage or on a face) and ``reach`` (every level set of the
-        invariants is one orbit). ``coverage`` is ``"partial"`` when the section covers part
-        of the positive orthant only; ``sign_conditions`` then lists the entries without a
-        positivity certificate as conditions on the new parameters, and the trafo covers the
-        orbits on which they hold. A face section (``face``) holds ``face_why``, why the
-        model is not shown continuous up to the face (``None`` when it is), and
-        ``face_level``. A block of directions that unknown inputs absorb holds ``inputs``: the
-        inputs (``absorb``), the ``proof`` (``"inversion"`` with the ``determinant``, or
-        ``"lift"`` with the components of the lift per direction) and the ``condition`` under
-        which the section gives the output of a point.
+        One entry per set of coupled directions, with ``labels``, ``support``, ``kind`` (that of the
+        directions, ``"curved"`` where they differ), ``status``
+        (``"reduced"``, ``"fixed"`` when ``fixed`` removes the scaling, ``"invariant_only"`` when no
+        section is certified, ``"unresolved"``), ``stage`` (the invariant search that yielded the
+        reduction), ``level``, ``generator_level``, ``unproven`` (the unproven claims on the section
+        of the block), ``pins`` and, with ``zero_limits``, ``zero_compatibility``. A scaling block
+        contains the pinned coordinates as ``transversal`` and, as ``choices``, the sets of
+        coordinates that can be pinned instead. A general block contains ``invariants``
+        and ``new_parameters`` (the invariant denoted by each ``q_<k>``); a curved one also
+        ``section``, ``solved_domain``, ``count``, ``injective`` (every orbit intersects the section
+        at most once; not claimed on a face) and ``reach`` (every level set of the invariants is one
+        orbit); ``excluded``, where present, specifies the points for which neither property is
+        claimed, since the directions of the block vanish there. ``coverage`` is ``"partial"`` when
+        the section covers part of the positive orthant only; ``sign_conditions`` then lists the
+        entries without a positivity certificate as conditions on the new parameters, and the trafo
+        covers the orbits on which these conditions are satisfied. A face section (``face``)
+        contains ``face_why``, the reason why continuity of the model up to the face is not
+        established (``None`` when it is), and ``face_level``. ``implicit_parameters`` lists the
+        new parameters that are defined by an equation, ``certificates`` the steps of the proof, and
+        ``reason`` the reason why a block is not reduced; ``split`` names the invariant whose
+        sign decides the face through which the orbits leave the domain. A block of directions absorbed by
+        unknown inputs contains ``inputs``: the inputs (``absorb``), the ``proof`` (``"inversion"``
+        with the ``determinant``, or ``"lift"`` with the components of the lift per direction) and
+        the ``condition`` under which the section reproduces the output of a point. ``internal``
+        contains entries of the report that are not part of the documented result.
     removed, remaining : list of str
         Labels of the directions.
     dependent : list of str
-        Labels of listed directions that depend on the others and need no reduction.
+        Labels of listed directions that depend on the others and require no reduction.
     alternatives : list of dict
-        The charts of the other valid choices of the fixed coordinates, each with ``trafo``,
-        ``pins``, ``removed``, ``remaining`` and ``rational``; the returned one has the best
-        level, removes the most directions, and prefers charts without ``sign_conditions``, then
-        charts that cover the whole domain, then a rational trafo.
+        The reparametrizations of the other valid choices of the fixed coordinates, each with
+        ``trafo``, ``pins``, ``removed``, ``remaining`` and ``rational``; the returned one has the
+        best level and removes the largest number of directions, with preference for
+        reparametrizations without ``sign_conditions``, then for those that cover the whole domain,
+        then for a rational trafo. The branches of a discrete symmetry are also listed, with
+        ``branch`` and ``unproven`` in place of ``pins`` and ``rational``.
     partial : list of str
-        Removed directions whose chart covers only part of the domain: some positive
+        Removed directions whose reparametrization covers only part of the domain: some positive
         coordinates have no positive preimage in the new parameters.
     level : str
         The lowest level of the reduced blocks: ``"exact"``, ``"verified"``, ``"checked"``
         or ``"open"``, the last when a claim of a section is not proven.
     assumptions : dict
-        What the reduction assumes: ``domain`` (the declared positive coordinates, ``True``
-        for all) and ``starts`` (the sides of switches declared at the start by ``regimes``,
-        per condition), together with ``error_bound``, the probability that a verified
-        closed form or rank of the detection is wrong (``None`` without one).
+        The assumptions of the reduction: ``domain`` (the declared positive coordinates, ``True``
+        for all) and ``starts`` (the sides of switches declared at the start by ``regimes``, per
+        condition), together with ``error_bound``, the probability that a verified closed form or
+        rank of the detection is wrong (``None`` without one).
     checks : dict
-        ``pins`` and ``invariants``: whether every pin holds under the trafo and every
-        invariant of a block maps to the new parameter of the invariant, over Q (``failed`` lists the
-        others), and ``why`` where SymPy failed; ``loop``: the closed loop of
-        ``reduce(check=True)``, with the number of directions the reduced model has, the
-        number expected, the ``rank_status`` of that detection, ``ok`` (``None`` where the
-        loop could not run) and ``reason``.
+        ``pins`` and ``invariants``: whether every pin is satisfied under the trafo and every
+        invariant of a block maps to the new parameter of the invariant, over Q (``failed`` lists
+        the others), and ``why`` the reason where SymPy failed; ``loop``: the closed loop of
+        ``reduce(check=True)``, with the number of directions of the reduced model, the expected
+        number, the ``rank_status`` of that detection, ``ok`` (``None`` where the loop could not be
+        performed) and ``reason``.
+    status, message : int, str
+        Whether every direction is removed and every statement is exact or verified, and the reason;
+        the values are those of :class:`Symmetries`.
     errors : list of str
-        Exceptions that the reduction turned into failed routes, such as an alternative
-        section left out (see the ``DEBUG`` switch).
+        Exceptions that the reduction recorded as failed routes, such as an omitted alternative
+        section (see the ``DEBUG`` switch).
     limits : list of str
-        The work caps that stopped a section or invariant search.
+        The work caps that terminated a section or invariant search.
     coordinates : list of str
         The coordinates of the detection.
     fixed : list of str
         The coordinates held fixed: the ``fixed`` argument of :func:`reduce`, else the gauge
         of the detection.
     discrete : dict or None
-        With a detection that searched discrete symmetries (``detect(mode="global")``): the
-        ``symmetries`` that can map a point of the domain into it, the ``fundamental_domain``,
-        inequalities that keep one point of each of their orbits, and the ``coordinates`` they
-        are stated in (the reduced model's for a model with directions). ``injective`` and
-        ``reach`` of a section refer to the orbits of the directions: a discrete symmetry maps
-        a point of the section to another point with the same output, which the fundamental
-        domain excludes. ``branches`` holds per side of the fixed set of the map the chart of that side (see
-        :func:`reduce`, ``branch``), ``branch`` the chosen one, and ``why`` the reason where
-        there are none.
+        For a detection that included the discrete symmetries (``detect(mode="global")``): the
+        ``symmetries`` that can map a point of the domain into the domain, the
+        ``fundamental_domain``, inequalities that select one point of each of their orbits, and the
+        ``coordinates`` in which they are expressed (those of the reduced model for a model with
+        directions). ``injective`` and ``reach`` of a section refer to the orbits of the directions:
+        a discrete symmetry maps a point of the section to another point with the same output, which
+        the fundamental domain excludes. ``branches`` contains, for each side of the fixed set of
+        the map, the reparametrization of that side (see :func:`reduce`, ``branch``), ``branch`` the
+        chosen one, and ``why`` the reason where there are none.
     """
 
     def __init__(self, raw):
@@ -1440,16 +1599,24 @@ class Reduction:
     def __repr__(self):
         return "\n".join(report.reduction_lines(self._raw))
 
+    @property
+    def status(self):
+        return outcome.of_reduction(self._raw)[0]
+
+    @property
+    def message(self):
+        return outcome.of_reduction(self._raw)[1]
+
     def summary(self, verbose=False, detailed=False):
-        """The verdict, the reparametrization and one line per block.
+        """Return the verdict, the reparametrization and one line per block.
 
         Parameters
         ----------
         verbose : bool
-            Also the invariants of reduced and fixed blocks and the choices of pinned
+            Include the invariants of reduced and fixed blocks and the choices of pinned
             coordinates.
         detailed : bool
-            Explain each section.
+            Include an explanation of each section.
 
         Returns
         -------
@@ -1458,7 +1625,7 @@ class Reduction:
         return _Text("\n".join(report.reduction_summary_lines(self._raw, verbose, detailed=detailed)))
 
     def to_dict(self):
-        """The raw reduction.
+        """Return the raw reduction.
 
         Returns
         -------
@@ -1474,7 +1641,7 @@ class _Text(str):
 
 
 def _check_detect(model, *, cores, engine, trace, control, gauge, mode="local", global_options=None):
-    """InputError for an argument of detect() that no analysis takes."""
+    """Raise an InputError for an argument of detect() that no analysis accepts."""
     if mode not in ("local", "global"):
         raise InputError(f"`mode` must be 'local' or 'global', not {mode!r}")
     bad = sorted(set(global_options or {}) - set(_GLOBAL_OPTIONS))
@@ -1492,8 +1659,8 @@ def _check_detect(model, *, cores, engine, trace, control, gauge, mode="local", 
         bad = sorted(set(control) - set(reconst_control()))
         if bad:
             raise InputError(f"`control` has no setting {bad[0]}; see reconst_control()")
-    if isinstance(gauge, str):
-        raise InputError(f"`gauge` must be False, None or a sequence of names, not the string {gauge!r}")
+    if isinstance(gauge, str) and gauge != "auto" or gauge is True:
+        raise InputError(f"`gauge` must be None, 'auto' or a sequence of names, not {gauge!r}")
 
 
 def detect(
@@ -1506,7 +1673,7 @@ def detect(
     reconstruct=False,
     positive=None,
     verify=True,
-    gauge=False,
+    gauge=None,
     cores=1,
     control=None,
     engine="modular",
@@ -1514,26 +1681,28 @@ def detect(
     mode="local",
     global_options=None,
 ):
-    """Structural non-identifiabilities of a model, locally and, with ``mode="global"``, globally.
+    """Structural identifiability analysis of a model, local and, with ``mode="global"``, also global.
 
     Parameters
     ----------
     model : Model
     scalings_only : bool
-        Only the scaling symmetries, from an exact integer kernel.
+        Compute only the scaling symmetries, from an exact integer kernel.
     equilibrate : bool, optional
-        Start at a steady state with the inputs at zero, then apply the events at the start;
-        a state without dynamics that is not an input rests at the initial value.
-        Defaults to ``model.equilibrate``, else ``False``.
+        Start the model at a steady state with the inputs at zero and then apply the events at the
+        start; a state without dynamics that is not an input remains at the initial value. Defaults
+        to ``model.equilibrate``, else ``False``.
     reduce_cq : bool, optional
-        Eliminate one species per conserved total and take the totals as coordinates; an event
-        on a species of a total changes the total. Defaults to ``model.reduce_cq``, else ``False``.
+        Eliminate one species per conserved total and use the totals as coordinates; an event on a
+        species of a total changes the total. Defaults to ``model.reduce_cq``, else ``False``.
     free_initial : sequence of str, optional
-        States that hold the free resting value of their total (``equilibrate`` without
+        States that represent the free resting value of their total (``equilibrate`` without
         ``reduce_cq``), one per total with independent coefficients; an invalid choice raises an
-        ``InputError``. Not given, the states are chosen by the structure of the model, choices
-        that tie are compared by rank status and levels, and ``info["settings"]["free_initial"]``
-        holds the states taken.
+        ``InputError``. By default the states are selected by the structure of the model, equivalent
+        choices are compared by rank status and levels, and ``info["settings"]["free_initial"]``
+        contains the selected states. States that rest at zero on an invariant face of the resting
+        balances, such as the infected cells and the virus of a viral model, have a nonzero resting
+        value when named here; the result then applies to that branch of the resting set.
     reconstruct : bool
         Return general directions as exact rational functions.
     positive : bool or sequence of str, optional
@@ -1542,12 +1711,12 @@ def detect(
         ``x`` below one.
     verify : bool
         Check the rank where the Lie order is not proven sufficient.
-    gauge : bool, None or sequence of str
-        ``False`` reconstructs every direction; ``None`` fixes one coordinate per
-        scaling, chosen to keep the general directions narrow; a sequence ranks the
-        coordinates to fix (``*`` as wildcard).
+    gauge : "auto" or sequence of str, optional
+        With the default ``None`` every direction is reconstructed; ``"auto"`` fixes one coordinate
+        per scaling, selected such that the general directions remain narrow; a sequence specifies
+        the priority of the coordinates to be fixed (``*`` as wildcard).
     cores : int
-        Threads and worker processes.
+        Number of threads and worker processes.
     control : dict, optional
         Settings from :func:`reconst_control`.
     engine : str
@@ -1555,12 +1724,13 @@ def detect(
     trace : bool or str
         Print stage timings; ``"full"`` adds the Lie-order diagnostics.
     mode : str
-        ``"local"`` analyzes local identifiability only. ``"global"`` analyzes it first, reduces the
-        directions found, and then counts the values of the coordinates with the output of a generic
-        one and reconstructs the maps between them, the discrete symmetries (:meth:`Symmetries.discrete`,
-        needs msolve, implies ``reconstruct=True``). The result holds them in ``discrete_symmetries`` and
-        ``info["discrete"]``; a model the global analysis does not handle gets the reason in
-        ``info["discrete"]["unsupported"]`` and a warning.
+        ``"local"`` analyzes local identifiability only. ``"global"`` performs the local analysis
+        first, reduces the detected directions, and then counts the coordinate values that yield the
+        output of a generic one and reconstructs the maps between them, the discrete symmetries
+        (:meth:`Symmetries.discrete`; requires msolve and implies ``reconstruct=True``). The result
+        contains them in ``discrete_symmetries`` and ``info["discrete"]``. For a model not supported
+        by the global analysis, a warning is issued and ``info["discrete"]["unsupported"]`` states
+        the reason.
     global_options : dict, optional
         Arguments of the global analysis: ``order``, ``points``, ``memory``, ``experiments`` and the
         work limits ``msolve_work``, ``msolve_terms``, ``search_entries`` and
@@ -1570,6 +1740,49 @@ def detect(
     -------
     Symmetries
     """
+    res = _detect(
+        model,
+        scalings_only=scalings_only,
+        equilibrate=equilibrate,
+        reduce_cq=reduce_cq,
+        free_initial=free_initial,
+        reconstruct=reconstruct,
+        positive=positive,
+        verify=verify,
+        gauge=gauge,
+        cores=cores,
+        control=control,
+        engine=engine,
+        trace=trace,
+        mode=mode,
+        global_options=global_options,
+    )
+    code, why = res.status, res.message
+    # detection warns about an unsupported global analysis where it finds it
+    if code not in (outcome.SUCCESS, outcome.UNSUPPORTED):
+        warnings.warn(f"status {code}: {why}", stacklevel=2)
+    return res
+
+
+def _detect(
+    model,
+    *,
+    scalings_only=False,
+    equilibrate=None,
+    reduce_cq=None,
+    free_initial=None,
+    reconstruct=False,
+    positive=None,
+    verify=True,
+    gauge=None,
+    cores=1,
+    control=None,
+    engine="modular",
+    trace=False,
+    mode="local",
+    global_options=None,
+):
+    """detect() without the warning on the status."""
     _check_detect(
         model,
         cores=cores,
@@ -1583,8 +1796,8 @@ def detect(
     if mode == "global":
         # the reduction before the count needs the closed forms
         reconstruct = True
-    # the result holds the model as detected, whatever the caller changes later
-    model = _model_copy(model)
+    # the result holds the model as detected, whatever the caller changes later; every number of it is exact
+    model = _exact_copy(model)
     if equilibrate is None:
         equilibrate = bool(getattr(model, "equilibrate", None))
     if positive is None:
@@ -1592,11 +1805,14 @@ def detect(
     if reduce_cq is None:
         reduce_cq = bool(getattr(model, "reduce_cq", None))
 
+    # the detection takes False for no gauge and None for the choice by the widths of the general directions
+    preference = False if gauge in (None, False) else None if gauge == "auto" else gauge
+
     def run(pivots, cq_pivots):
         with _trace(trace):
             return symmetry_detection(
                 **model._kwargs(),
-                gauge_preference=gauge,
+                gauge_preference=preference,
                 equilibrate=equilibrate,
                 reduce_cq=reduce_cq,
                 free_initial=pivots,
@@ -1611,16 +1827,18 @@ def detect(
             )
 
     try:
-        res = Symmetries(pivot_choice(run, free_initial, reduce_cq), model)
+        res = Symmetries(published(pivot_choice(run, free_initial, reduce_cq, cores)), model)
+        res._cores = int(cores)
+        res._free_initial = list(free_initial) if free_initial else None
     finally:
         # the jets the kernel keeps for calls at higher orders belong to this detection
         _core.sym_clear_jets()
-    n_open = sum(s.level == "open" for s in res.symmetries)
-    free_moiety = equilibrate and not reduce_cq and bool(model.totals)
-    if free_moiety and n_open:
+    why_open = [s.reason for s in res.symmetries if s.level == "open"]
+    why_open += [why for d in res.info.get("attempts") or [] for _, why in d["attempts"]]
+    capped = dict.fromkeys(why for why in why_open if _actionable(why))
+    if capped:
         res.info["limits"] = list(res.info.get("limits") or []) + [
-            "a direction without a closed form moves the resting value of a conserved total; "
-            "reduce_cq=True reconstructs it in the total"
+            f"a direction without a closed form: {why}" for why in capped
         ]
     if mode == "global":
         global_step(res, global_options, cores)
@@ -1628,8 +1846,8 @@ def detect(
 
 
 def global_step(res, options=None, cores=1):
-    """The global analysis on a local result `res` in place: :meth:`Symmetries.discrete` with `options`; a setting
-    it does not handle warns and leaves the reason in ``res.info["discrete"]["unsupported"]``."""
+    """Perform the global analysis on a local result `res` in place: :meth:`Symmetries.discrete` with `options`; for
+    an unsupported setting a warning is issued and the reason is stored in ``res.info["discrete"]["unsupported"]``."""
     try:
         res.discrete(**{**dict(options or {}), "cores": cores})
     except ValueError as exc:
@@ -1640,8 +1858,7 @@ def global_step(res, options=None, cores=1):
 
 
 def _reduced_positive(positive, red, states):
-    """The declared domain in the chart of the reduction `red`: each new parameter with the domain the block solved,
-    the other names as declared."""
+    """The declared domain in the new parameters of `red`, each with the domain of the block in which it was solved."""
     import re
 
     names, exprs = declared(positive)
@@ -1674,11 +1891,11 @@ def reduce(
 ):
     """Reparametrization that removes the directions of a detection result.
 
-    The model is described in the invariants of the directions, each a new parameter ``q_<k>``. The
-    invariants are coordinates on the quotient of the parameter space by the orbits, a chart, which is
-    returned only where it is valid on the declared domain. A scaling (``Symmetry.kind``) fixes one
-    coordinate to one, a translation is replaced by the linear invariants with a coordinate fixed to zero on
-    a face of the positive orthant, and a curved direction by the invariants of that direction.
+    The model is expressed in terms of the invariants of the directions. Each invariant is a new
+    parameter ``q_<k>`` and an identifiable combination. The reparametrization is returned only
+    where it is valid on the declared domain. For a scaling (``Symmetry.kind``) one coordinate is
+    fixed to one. A translation is replaced by the linear invariants with a coordinate fixed to zero
+    on a face of the positive orthant, and a curved direction by the invariants of that direction.
 
     Parameters
     ----------
@@ -1692,33 +1909,34 @@ def reduce(
         Degree bounds of polynomial and rational invariants, Darboux polynomials and
         exponential-factor numerators.
     separable : bool
-        Solve separable blocks by quadratures.
+        Solve separable blocks by quadrature.
     zero_limits : bool
-        Report which coordinates each block can drive to zero.
+        Report the coordinates that each block can drive to zero.
     work_cap : int
-        Candidate sections the search of one block may try; reaching it is an entry in
-        ``Reduction.limits``.
+        Maximum work of the section searches of the whole call, summed over all blocks and
+        alternative reparametrizations, and separately of the zero limits; if it is reached, an
+        entry is added to ``Reduction.limits``.
     alternatives : bool
-        Also return, in ``Reduction.alternatives``, the charts of the other valid choices of the
-        fixed coordinates; they are searched anyway when the first chart contains a root that does
-        not simplify.
+        Also return, in ``Reduction.alternatives``, the reparametrizations of the other valid
+        choices of the fixed coordinates; they are computed regardless of this argument when the
+        first one contains a root that does not simplify.
     allow_open : bool
-        Reduce the directions with a closed form and leave those of level ``"open"`` in
-        place, with a warning; ``False`` makes such a direction an error.
+        Reduce the directions with a closed form and retain those of level ``"open"``, with a
+        warning; with ``False`` such a direction raises an error.
     allow_checked : bool
-        Reduce also on a direction of level ``"checked"`` and on a result whose saturation
-        check failed, with a warning; ``False`` makes either an error.
+        Also reduce a direction of level ``"checked"`` and a result whose saturation check failed,
+        with a warning; with ``False`` either case raises an error.
     check : bool
-        Run the detection again on the model with the trafo applied (closed loop) and
-        record in ``Reduction.checks`` whether exactly the remaining directions are
-        left; needs the model of a :class:`Symmetries` result of a detection without
-        ``scalings_only``. Large models may turn it off.
+        Repeat the detection on the model with the trafo applied (closed loop), on the cores of the
+        detection, and record in ``Reduction.checks`` whether exactly the remaining directions are
+        detected. The check requires the model of a :class:`Symmetries` result of a detection
+        without ``scalings_only``. It can be disabled for large models.
     branch : str, optional
-        With a discrete symmetry of a detection with ``mode="global"``: the side of the fixed set
-        as an inequality, such as ``"k01 > k12"``, on which the trafo maps free values in the
-        positive orthant one to one, chained with the section; ``Reduction.discrete["branches"]``
-        lists the sides. Without it every branch is in ``Reduction.alternatives`` and the trafo is
-        the section alone.
+        For a discrete symmetry of a detection with ``mode="global"``: the side of the fixed set as
+        an inequality, such as ``"k01 > k12"``, on which the trafo maps free values in the positive
+        orthant one to one, chained with the section; ``Reduction.discrete["branches"]`` lists the
+        sides. By default every branch is listed in ``Reduction.alternatives`` and the trafo is the
+        section alone.
 
     Warns
     -----
@@ -1737,7 +1955,7 @@ def reduce(
             raise InputError(f"`{name}` must be a non-negative integer, not {v!r}")
     if isinstance(work_cap, bool) or not isinstance(work_cap, int) or work_cap < 0:
         raise InputError(f"`work_cap` must be a non-negative integer, not {work_cap!r}")
-    raw = result.to_dict() if isinstance(result, Symmetries) else result
+    raw = unpacked(result.to_dict() if isinstance(result, Symmetries) else result)
     if positive is None:
         positive = detection_positive(raw)
     check_levels(raw, allow_open, allow_checked)
@@ -1758,6 +1976,7 @@ def reduce(
         zero_compatibility=zero_limits,
         alternatives=alternatives,
         work_cap=work_cap,
+        model=result.model if isinstance(result, Symmetries) else None,
     )
     if notes:
         from .reduction.absorb import annotate
@@ -1766,6 +1985,7 @@ def reduce(
     if check and isinstance(result, Symmetries) and isinstance(red, dict) and red.get("trafo"):
         red.setdefault("checks", {})["loop"] = _closed_loop(result, red)
     finish_reduction(raw, red)
+    red["detection_status"] = outcome.of_detection(raw)
     if attach_discrete(raw, red, positive, branch) and check and isinstance(result, Symmetries):
         # the closed loop on the trafo of the branch
         red.setdefault("checks", {})["loop"] = _closed_loop(result, red)
@@ -1773,8 +1993,8 @@ def reduce(
 
 
 def attach_discrete(raw, red, positive, branch=None):
-    """The discrete symmetries of the detection `raw` in the reduction `red`, with the branch charts; True where
-    `branch` replaced the trafo."""
+    """Add the discrete symmetries of the detection `raw` to the reduction `red`, with the branch reparametrizations;
+    return whether `branch` replaced the trafo."""
     if not isinstance(red, dict) or raw.get("discrete_symmetries") is None:
         if branch is not None:
             raise InputError('`branch` needs a detection with mode="global" that found a discrete symmetry')
@@ -1790,14 +2010,17 @@ def attach_discrete(raw, red, positive, branch=None):
 
 
 def _branches(red, d, raw, positive, branch):
-    """The branch charts of the discrete symmetry in `red` (alternatives, or the trafo of the chosen `branch`)."""
+    """Add the branch reparametrizations of the discrete symmetry to `red`, as alternatives or, for `branch`, as the
+    trafo."""
     from .reduction.branches import branch_charts, pick_branch
 
     section = (d.get("reduced") or {}).get("section")
     if d.get("reduced") and section != red.get("trafo"):
         # the maps are stated in the coordinates of the section that the global analysis took
         red["discrete"]["branches"] = []
-        red["discrete"]["why"] = "the discrete symmetries hold in the chart of reduce() with the default settings"
+        red["discrete"]["why"] = (
+            "the discrete symmetries hold in the reparametrization of reduce() with the default settings"
+        )
     else:
         bc = branch_charts(red["discrete"], red.get("trafo"), list(raw["info"].get("coordinates") or []), positive)
         red["discrete"]["branches"] = bc.get("branches") or []
@@ -1817,7 +2040,8 @@ def _branches(red, d, raw, positive, branch):
         ]
         return
     if not bs:
-        raise InputError("`branch`: no branch charts, " + red["discrete"].get("why", "no discrete symmetry"))
+        why = red["discrete"].get("why", "no discrete symmetry")
+        raise InputError(f"`branch`: no branch reparametrizations, {why}")
     b = pick_branch(bs, str(branch))
     red["trafo"] = b["trafo"]
     red["discrete"]["branch"] = b
@@ -1825,17 +2049,19 @@ def _branches(red, d, raw, positive, branch):
         warnings.warn(f"a claim of the branch {b['branch']} is not proven: " + "; ".join(b["unproven"]), stacklevel=3)
 
 
-def reduced_model(f, g, trafo, conditions, events, outer, equilibrate):
-    """{"trafo", "conditions", "fixed", "why"}: the model with the reduction trafo `outer` applied, `why` the
-    reason it cannot take it. A key in the grid goes into the cells of the grid, a pinned resting value into `fixed`."""
+def reduced_model(f, g, trafo, conditions, events, outer, equilibrate, totals=()):
+    """{"trafo", "conditions", "fixed", "why"}: the model with the reduction trafo `outer` applied, `why` the reason
+    where this is not possible. An entry named in the grid is inserted into the cells of the grid, a pinned resting
+    value or value of one of the conserved `totals` into `fixed`."""
     from .detection.conditions import Grid, as_events
     from .rexpr import get_symbols, is_number, replace_symbols
 
     outer = {str(k): str(v) for k, v in outer.items() if str(v).strip() != str(k)}
     fixed, why = [], None
     if equilibrate:
-        # under equilibrate an entry for a state is the resting value of that state, known when it is a number
-        for k in [k for k in outer if k in f]:
+        # under equilibrate an entry for a state is the resting value of that state, and an entry for a total the
+        # value the detection gives it; known when it is a number
+        for k in [k for k in outer if k in f or k in set(totals)]:
             if not is_number(outer[k]):
                 why = (
                     f"the reduction pins the resting value of {k} to {outer.pop(k)}, which `equilibrate` does not take"
@@ -1882,10 +2108,14 @@ def reduced_model(f, g, trafo, conditions, events, outer, equilibrate):
 
 
 def _reduced_copy(model, red, gauge, equilibrate):
-    """(model, why): a copy of `model` with the trafo of the reduction `red` applied and the fixed coordinates
-    added, or (None, why) where the model cannot take the trafo."""
+    """(model, why): a copy of `model` with the trafo of the reduction `red` applied and the fixed coordinates added,
+    or (None, why) where the trafo cannot be applied to the model."""
+    if not red.get("trafo"):
+        return None, "the reduction found no trafo that removes the nonidentifiable directions"
     m = copy.copy(model)
-    rm = reduced_model(m.odes, m.observables, m.trafo, m.conditions, m.events, red["trafo"], equilibrate)
+    rm = reduced_model(
+        m.odes, m.observables, m.trafo, m.conditions, m.events, red["trafo"], equilibrate, list(m.totals or {})
+    )
     if rm["why"] is not None:
         return None, rm["why"]
     m.trafo, m.conditions = rm["trafo"], rm["conditions"]
@@ -1894,7 +2124,8 @@ def _reduced_copy(model, red, gauge, equilibrate):
 
 
 def _closed_loop(result, red):
-    """The detection on the model with the trafo applied: the directions found against the remaining ones."""
+    """Repeat the detection on the model with the trafo applied and compare the detected directions with the
+    remaining ones."""
     if result.model is None or result.method != "observability":
         return None
     st = result.info.get("settings") or {}
@@ -1904,14 +2135,16 @@ def _closed_loop(result, red):
         return {"ok": None, "directions": None, "expected": want, "reason": "not run, " + why}
 
     def run():
-        r = detect(
+        r = _detect(
             m,
             equilibrate=bool(st.get("equilibrate")),
             reduce_cq=bool(st.get("reduce_cq")),
             positive=st.get("positive", True),
             verify=bool(st.get("verify", True)),
-            engine=st.get("sym_engine", "modular"),
+            engine=st.get("engine", "modular"),
             control=st.get("control"),
+            free_initial=result._free_initial,
+            cores=result._cores,
         )
         return r.to_dict()
 
@@ -1919,7 +2152,8 @@ def _closed_loop(result, red):
 
 
 def loop_outcome(run, want):
-    """The closed-loop check of the detection `run()`: failed for a trafo entry without effect, ok None if refused."""
+    """Perform the closed-loop check of the detection `run()`: failed for a trafo entry without effect, ok None if
+    the detection is refused."""
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         try:

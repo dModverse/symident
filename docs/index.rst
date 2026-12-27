@@ -15,6 +15,9 @@ symident
    settings.
 :doc:`method`
    the mathematics: local analysis, certificates, reduction, global analysis, conditions and inputs.
+:doc:`benchmark`
+   the local analysis on the PEtab benchmark collection, the cases of a tool comparison, ion
+   channels and spintronics.
 :doc:`api`
    every exported function, class and switch.
 :doc:`changelog`
@@ -30,6 +33,7 @@ symident
    quickstart
    guide
    method
+   benchmark
    api
    changelog
    genindex

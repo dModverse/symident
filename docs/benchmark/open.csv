@@ -1,0 +1,10 @@
+Run,Open,Reason
+:doc:`Raimundez_PCB2020 <benchmark/original/Raimundez_PCB2020>`,rank verified,Several resting states.
+:doc:`Bachmann_MSB2011_equilibrate <benchmark/unreduced/Bachmann_MSB2011_equilibrate>`,rank verified,Several resting states.
+:doc:`Boehm_JProteomeRes2014_equilibrate <benchmark/unreduced/Boehm_JProteomeRes2014_equilibrate>`,rank verified,Several resting states.
+:doc:`Brannmark_JBC2010_equilibrate <benchmark/unreduced/Brannmark_JBC2010_equilibrate>`,rank verified,Several resting states.
+:doc:`Chen_MSB2009_equilibrate <benchmark/unreduced/Chen_MSB2009_equilibrate>`,no result,The time limit of one hour.
+:doc:`Lucarelli_CellSystems2018_equilibrate <benchmark/unreduced/Lucarelli_CellSystems2018_equilibrate>`,rank verified,Several resting states.
+:doc:`Merkle_JAK2STAT5_PCB2016_equilibrate <benchmark/unreduced/Merkle_JAK2STAT5_PCB2016_equilibrate>`,rank verified,Several resting states.
+:doc:`Raimundez_PCB2020_equilibrate <benchmark/unreduced/Raimundez_PCB2020_equilibrate>`,rank verified,Several resting states.
+:doc:`p53 fitted_equilibrate <benchmark/rb/p53_fitted_equilibrate>`,"rank a lower bound, 1 of 2 directions without a closed form","The cap ``degree_cap_max=8`` of :func:`~symident.reconst_control`: the direction has entries of a higher degree. With 16 both directions are exact, the rank is proven, in 3528 s, and the reduction removes both."

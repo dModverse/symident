@@ -8,16 +8,19 @@ import time
 
 import sympy as spy
 
+from ..errors import LimitError
 from ..gfp import PRIMES
+from ..sym.factor import factor
+from . import work
 
 # the most experiments the choice tries
 _MAX_EXPERIMENTS = 8
 
 
 def eligible(series):
-    """(starts, why): per state with an unknown series the coordinate it starts from, or None and the reason where
-    the route does not apply: one condition without events and switches, every state starting from a coordinate
-    that nothing else reads, and no clock read."""
+    """(starts, why): per state with an unknown series the coordinate that is the start of the state, or None and the
+    reason where the route does not apply. The route requires one condition without events and switches, for every state
+    a start coordinate that occurs nowhere else, and equations that do not depend on a clock."""
     # a switch or a fixed start excludes the route whatever the number of conditions, so it is named first
     for part in series.parts:
         seg = part["segs"][0]
@@ -68,9 +71,9 @@ def eligible(series):
 
 def absorbed_starts(parts, coords):
     """({state: (new state, coordinate)}, parts): each state x with a fixed start s that enters, with a coordinate c,
-    only as c x (then Z = c x / s) or as c + x (then Z = x + c - s) becomes the state Z with the start c, and c leaves
-    the right-hand sides and the observables; the map of the states is invertible for c != 0, so the new model has the
-    same fiber. ({}, parts) where no state is so."""
+    only as c x (then Z = c x / s) or as c + x (then Z = x + c - s) becomes the state Z with the start c, and c is
+    eliminated from the right-hand sides and the observables; the map of the states is invertible for c != 0, so the
+    new model has the same fiber. ({}, parts) where no state has this form."""
     from ..sym.parse import model_sympify
     from .rationalize import _str
 
@@ -125,9 +128,10 @@ def absorbed_starts(parts, coords):
 
 
 def conservation_laws(seg, states):
-    """A basis of the linear forms sum_i c_i x_i in `states` that the right-hand sides of the segment keep constant,
+    """A basis of the linear forms sum_i c_i x_i in `states` conserved by the right-hand sides of the segment,
     sum_i c_i f_i = 0 identically in the states and inputs, the coefficients rational in the other symbols; each
-    as {state: coefficient}, in reduced echelon form (a pivot state with coefficient one per law)."""
+    as {state: coefficient}, in reduced echelon form (a pivot state with coefficient one per law). A LimitError is
+    raised where the common denominator of the right-hand sides is past the cap saturation_products."""
     from sympy.polys.matrices import DomainMatrix
 
     from ..sym.parse import model_sympify
@@ -137,6 +141,12 @@ def conservation_laws(seg, states):
     variables = [spy.Symbol(x) for x in seg["f"]]
     others = sorted(set().union(*[e.free_symbols for e in rhs]) - set(variables), key=str)
     nums, dens = zip(*[spy.fraction(spy.together(e)) for e in rhs])
+    size, cap = math.prod(len(spy.Add.make_args(spy.expand(d))) for d in set(dens)), work.cap("saturation_products")
+    if size > cap:
+        raise LimitError(
+            f"the common denominator of the right-hand sides has up to {size:.3g} terms, past the cap "
+            f"saturation_products of {cap:,}"
+        )
     common = spy.lcm_list(list(dens)) if dens else spy.Integer(1)
     cols = [spy.Poly(spy.expand(n * spy.cancel(common / d)), *variables) for n, d in zip(nums, dens)]
     monos = sorted({m for P in cols for m in P.monoms()})
@@ -151,14 +161,14 @@ def conservation_laws(seg, states):
     R = null.rref()[0].to_Matrix()
     out = []
     for r in range(R.rows):
-        law = {str(x): spy.factor(R[r, j]) for j, x in enumerate(xs) if R[r, j] != 0}
+        law = {str(x): factor(R[r, j]) for j, x in enumerate(xs) if R[r, j] != 0}
         if law:
             out.append(law)
     return out
 
 
 def _fresh(name, k, taken):
-    """The name of `name` in experiment k, clear of `taken`, which it joins."""
+    """A name for `name` in experiment k that is not in `taken`; it is added to `taken`."""
     out = f"{name}_e{k}"
     while out in taken:
         out += "_"
@@ -168,9 +178,9 @@ def _fresh(name, k, taken):
 
 def stacked(parts, coords, series, starts, K, laws=()):
     """(parts, coords): K experiments of the single condition of `parts`, the first with the starts of the model, the
-    others with new start coordinates, on the level set of the conservation `laws` of the first: the pivot state of
-    each law starts where the law takes the value of the first experiment. The coordinates of the model come
-    first."""
+    others with new start coordinates, on the level set of the conservation `laws` of the first: the start of the pivot
+    state of each law is determined by the value of the law in the first experiment. The coordinates of the model are
+    listed first."""
     from ..sym.parse import model_sympify
 
     seg = parts[0]["segments"][0]
@@ -203,7 +213,7 @@ def stacked(parts, coords, series, starts, K, laws=()):
 def plan(parts, coords, series, starts, ks=None, laws=()):
     """[(K, series, crit)] per number of experiments K in `ks` (by default 2 up to the parameters over the
     observables plus one, at most 8) whose stacked model has full rank: the orders of the rank criterion per
-    observable of each experiment, the lowest highest order first and among equal ones the fewest experiments."""
+    observable of each experiment, sorted by the highest order, then by the number of experiments."""
     from .discrete import Series
 
     if ks is None:
@@ -223,9 +233,10 @@ def plan(parts, coords, series, starts, ks=None, laws=()):
 
 def count(parts, coords, series, positive, floor, experiments=None):
     """The multi-experiment count: {"why"} where the route does not apply, else {"experiments", "orders", "count",
-    "first_integrals", "fiber", "crit", "seconds"}, with "failed" where msolve gives no count. The experiments share
-    the level set of the conservation laws of the first; the count modulo a prime takes the orders from the rank
-    criterion of the stacked model up, until it is stable or reaches `floor`, the orbit of the proven maps."""
+    "first_integrals", "fiber", "crit", "seconds"}, with "failed" where msolve yields no count. The experiments share
+    the level set of the conservation laws of the first. The count modulo a prime starts at the orders of the rank
+    criterion of the stacked model, which are increased until the count is stable or attains `floor`, the size of the
+    orbit of the proven maps."""
     from . import discrete, firstint
     from .discrete import choose_order
 
@@ -247,7 +258,10 @@ def count(parts, coords, series, positive, floor, experiments=None):
         return {"why": why}
     st = [str(x) for x in series.parts[0]["st"]]
     # linear first integrals are declared by the laws: the experiments share their level set
-    laws = conservation_laws(parts[0]["segments"][0], [st[i] for i in starts])
+    try:
+        laws = conservation_laws(parts[0]["segments"][0], [st[i] for i in starts])
+    except LimitError as exc:
+        return {"why": str(exc)}
     fi = firstint.certificate(series, laws)
     if not fi["proven"]:
         return {

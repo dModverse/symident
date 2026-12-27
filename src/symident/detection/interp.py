@@ -50,7 +50,7 @@ def _degrees_at(cap, f, pivots, point0, nv, zvals_of, rel, kbatch, nt_used, line
 
 
 def entry_degrees(f, pivots, point0, nv, zvals_of, rel, kbatch, nt_used, ctrl, lines=2):
-    """Per support entry the degree of the dense fit of the entry; "over" past degree_cap_max, None where no line gave
+    """Per support entry the degree of the dense fit of the entry; "over" above degree_cap_max, None if no line yielded
     values."""
     if not rel["relevant"]:
         return [None] * len(rel["support_cols"])
@@ -86,7 +86,7 @@ def interpolate_direction(
     aux_leaves=(),
     degrees=None,
 ):
-    """One residual direction as rational entries over the leaves that move each entry."""
+    """One residual direction as rational entries in the leaves on which each entry depends."""
     from .closedform import reconstruct_entry
 
     if kbatch is None:

@@ -1,18 +1,20 @@
-"""Powers b^n of a positive rational b under equilibrate: b joins a base K^n or is held as a constant."""
+"""Powers b^n of a positive rational b under equilibrate: b is absorbed into a base K^n or treated as a constant."""
 
+import numbers
 import re
 
 import sympy as spy
 
 from ..errors import SYMPY_FAILS, sympy_fail
 from ..sym.parse import model_sympify
+from .conditions import Grid
 
 # the start of the refusal of a power of a number in the resting model, see sym/tape.py
 EXP_REFUSAL = "equilibrate does not support a power b^x of a positive rational number b"
 
 
 def _bases(e, states):
-    """Positive rational bases b != 1 of the powers b^x of `e` whose exponent x holds no state."""
+    """Positive rational bases b != 1 of the powers b^x of `e` whose exponent x contains no state."""
     out = set()
     for pw in e.atoms(spy.Pow):
         if (
@@ -62,7 +64,7 @@ def _tag(b):
 
 
 def _symbol_bases(e, states):
-    """{exponent: symbols K} of the powers K^x of `e` whose base is a symbol and whose exponent holds no state."""
+    """{exponent: symbols K} of the powers K^x of `e` whose base is a symbol and whose exponent contains no state."""
     out = {}
     for pw in e.atoms(spy.Pow):
         if pw.base.is_Symbol and pw.base not in states and not pw.exp.is_number and not (pw.exp.free_symbols & states):
@@ -116,7 +118,8 @@ def _pinned(kw, name):
 
 
 def _absorb(kw, states):
-    """(kw2, {K: c}) with K^x written for (c*K)^x, K standing for c*K in the whole model; None if no power pairs."""
+    """(kw2, {K: c}) with K^x written for (c*K)^x, K standing for c*K in the whole model; None if no powers can be
+    paired."""
     scaled, kw2 = {}, kw
     for _ in range(4):
         places = [(d, k, _parsed(d[k])) for d, k in _leaves(kw2)]
@@ -147,8 +150,8 @@ def _absorb(kw, states):
 
 
 def numeric_bases(kw):
-    """(kw2, fixed, scaled): the model with every b^x of a positive rational b joined into a base K^x, or
-    held as a fixed parameter; fixed is {name: b}, scaled is {K: c} for K standing for c*K; None if none."""
+    """(kw2, fixed, scaled): the model with every b^x of a positive rational b absorbed into a base K^x, or replaced by
+    a fixed parameter; fixed is {name: b}, scaled is {K: c} for K standing for c*K; None if there are no such powers."""
     states = {spy.Symbol(str(k)) for k in dict(kw.get("f") or {})}
     kw2, scaled = _copy(kw), {}
     ab = _absorb(kw2, states)
@@ -159,7 +162,8 @@ def numeric_bases(kw):
     for _, _, e in places:
         if e is not None:
             bases |= _bases(e, states)
-    if not bases and not scaled:
+    cols = _condition_bases(kw2, places, states)
+    if not bases and not scaled and not cols:
         return None
     taken = {str(s) for _, _, e in places if e is not None for s in e.free_symbols} | {str(s) for s in states}
     taken |= {str(p) for p in kw.get("parameters") or []} | {str(p) for p in kw.get("fixed") or []}
@@ -179,8 +183,65 @@ def numeric_bases(kw):
             lambda x: sym[x.base] ** x.exp,
         )
         d[k] = str(e2).replace("**", "^")
-    kw2["fixed"] = list(kw.get("fixed") or []) + list(names.values())
+
+    # a number a condition sets for a symbol in the base of a free power is held as a constant as well
+    def held(v):
+        b = _number_of(v)
+        if b is None or b <= 0 or b == 1:
+            return v
+        if b not in names:
+            name = _tag(b)
+            while name in taken:
+                name += "_"
+            names[b], _ = name, taken.add(name)
+        return names[b]
+
+    if cols:
+        grid = Grid.from_any(kw2.get("conditions"))
+        if grid is not None:
+            for col in set(cols) & set(grid.colnames()):
+                grid.cols[col] = [held(v) for v in grid.cols[col]]
+            kw2["conditions"] = {"rows": list(grid.rows), "cols": dict(grid.cols)}
+        tr = kw2.get("trafo")
+        for d in tr if isinstance(tr, list) else []:
+            if isinstance(d, dict):
+                for k in set(cols) & set(d):
+                    d[k] = held(d[k])
+    kw2["fixed"] = list(kw.get("fixed") or []) + list(dict.fromkeys(names.values()))
     return kw2, {n: b for b, n in names.items()}, scaled
+
+
+def _number_of(v):
+    """A condition entry as a rational number, None for an expression."""
+    if isinstance(v, numbers.Rational) and not isinstance(v, bool):
+        return spy.Rational(v.numerator, v.denominator)
+    if not isinstance(v, str):
+        return None
+    try:
+        b = model_sympify(v)
+    except SYMPY_FAILS:
+        return None
+    return b if b.is_Rational else None
+
+
+def _condition_bases(kw, places, states):
+    """The symbols in power bases with a symbolic state-free exponent that a condition or `trafo` sets to a number."""
+    inbase = set()
+    for _, _, e in places:
+        if e is None:
+            continue
+        for pw in e.atoms(spy.Pow):
+            if not pw.exp.is_number and not (pw.exp.free_symbols & states):
+                inbase |= {str(x) for x in pw.base.free_symbols - states}
+    sets = {}
+    grid = Grid.from_any(kw.get("conditions"))
+    for c in grid.colnames() if grid is not None else []:
+        sets.setdefault(c, []).extend(grid.cols[c])
+    tr = kw.get("trafo")
+    for d in tr if isinstance(tr, list) else []:
+        for k, v in d.items() if isinstance(d, dict) else ():
+            sets.setdefault(str(k), []).append(v)
+    return sorted(c for c in inbase & set(sets) if any(_number_of(v) is not None for v in sets[c]))
 
 
 def _number(b):

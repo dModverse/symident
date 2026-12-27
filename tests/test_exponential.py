@@ -21,7 +21,7 @@ G_AB = {"y": "s*B"}
 
 
 def general(res):
-    return [d for d in res.symmetries if d["type"] == "general"]
+    return [d for d in res.symmetries if d["weights"] is None]
 
 
 def expr_equal(a, b):
@@ -111,7 +111,7 @@ def test_hodgkin_huxley():
     }
     obs = det(hh, {"y": "V"}, reconstruct=True)
     assert (obs.rank, obs.dim) == (10, 12)
-    sc = [d for d in obs.symmetries if d["type"] == "scaling"]
+    sc = [d for d in obs.symmetries if d["weights"] is not None]
     assert set(sc[0]["generator"]) == {"C", "I", "gK", "gL", "gNa"}
     gl = general(obs)[0]["generator"]
     assert set(gl) == {"EL", "I"}
@@ -123,7 +123,7 @@ def test_hodgkin_huxley():
 def test_translation_gauge_real_coordinates():
     obs = det(f_ab(), G_AB, reconstruct=True)
     # with every coordinate positive the orbit leaves the domain: the section covers part of the orbits
-    b = next(b for b in si.reduce(obs).blocks if b["type"] == "curved")
+    b = next(b for b in si.reduce(obs).blocks if b["kind"] != "scaling")
     assert b["coverage"] == "partial" and b["pins"]["kA"] == "1" and b["injective"]
     red = si.reduce(obs, positive=["B", "kB", "kd", "kE", "s"])
     assert red.remaining == []
@@ -172,7 +172,7 @@ def test_log_and_fractional_powers():
     for m in (False, True):
         r = det(gz, gg, scalings_only=m, reconstruct=True)
         assert len(r.symmetries) == 1
-        assert r.symmetries[0]["type"] == "scaling"
+        assert r.symmetries[0]["weights"] is not None
         assert scaled_weights(r.symmetries[0], ["K", "s", "x"]) == [1, -1, 1]
     obs = det(gz, gg, reconstruct=True)
     assert set(obs.info["coordinates"]) == {"x", "K", "a", "s"}
@@ -234,7 +234,7 @@ def test_trig_half_angle():
     r = det(pend, {"y": "th"})
     assert (r.rank, r.dim) == (4, 5)
     assert set(r.symmetries[0]["generator"]) == {"grav", "len"}
-    assert r.symmetries[0]["type"] == "scaling"
+    assert r.symmetries[0]["weights"] is not None
 
     # pi is the number, not a coordinate
     r = det({"x": "-k*x + A*cos(2*pi*w*time + ph)"}, {"y": "c*x"})
@@ -325,12 +325,12 @@ def test_a_state_under_a_free_exponent_that_starts_at_zero_is_expanded():
     # x^a is not analytic at x = 0: the kernel expands it in t and (c t^k)^a
     odes = {"x": "-k*x + u0", "z": "x^a/(g^a + x^a) - m*z"}
     r = si.detect(si.Model(odes, {"y": "z"}, trafo={"x": "0", "z": "0"}), cores=1)
-    assert (r.rank, r.dim) == (4, 5) and not r.info["lie_certified"]
+    assert (r.rank, r.dim) == (4, 5) and r.info["lie_certified"] and r.info["rank_proven"] is not None
     r = si.detect(si.Model(odes, {"y": "z"}, trafo={"x": "x0", "z": "0"}), reconstruct=True, cores=1)
     assert "zoo" not in r.info["coordinates"]
 
 
-def test_a_declared_positive_expression_charts_the_logarithm():
+def test_a_declared_positive_expression_recasts_the_logarithm():
     m = si.Model({"x": "s*x^a*(1-x) - (1-s)*x*(1-x)^a"}, {"y": "x"})
     r = si.detect(m, positive=["s", "a", "x", "1-x"], cores=1)
     assert r.rank == r.dim
@@ -421,3 +421,40 @@ def test_a_heart_model_with_unround_rates_keeps_to_small_degrees():
     assert res.info["lie_certified"]
     assert res.info["order_bound"] is None
     assert res.info["order_bound_why"].startswith("the Schwartz-Zippel bound reaches 1")
+
+
+def test_a_logarithm_of_a_state_and_a_parameter_leaves_the_parameter_constant():
+    # A in terms of log(A + x^2) would move with the state
+    res = si.detect(si.Model({"x": "-k*x"}, {"y": "x*log(A + x^2)"}, positive=True), cores=1)
+    assert res.identifiable
+    assert sorted(res.info["coordinates"]) == ["A", "k", "x"]
+
+
+def test_logarithms_of_two_states_in_each_other_and_a_fixed_start():
+    # two reversal potentials: each logarithm holds both states, which start at numbers
+    f = {"K": "-c*K", "N": "-d*N", "O": "-k*O", "P": "k*O - m*P"}
+    g = {"y": "g*O*log((1 + 2*R)/(N + R*K)) + h*P*log((1 + 2*S)/(N + S*K))"}
+    res = si.detect(si.Model(f, g, trafo={"K": "10", "N": "1", "O": "1", "P": "0"}, positive=True), cores=1)
+    assert res.identifiable
+    assert sorted(res.info["coordinates"]) == sorted("RScdghkm")
+
+
+def test_scalings_and_degrees_past_the_expansion_cap(monkeypatch):
+    # read off the expression tree they are those of the expanded expression
+    from symident.detection import bound
+    from symident.sym import scaling
+
+    X = spy.symbols("x y z")
+    x, y, z = X
+    e = (x * y + z**2) ** 3 * (x + 2 * y) / ((x**2 + y**2) * (z + x) ** 2 * z**3)
+
+    def rows():
+        scaling._expanded.cache_clear()
+        scaling._expr_rows.cache_clear()
+        return spy.Matrix([[dict(r).get(j, 0) for j in range(3)] for r in scaling._expr_rows(e, -1, X)])
+
+    full = rows()
+    monkeypatch.setattr(scaling, "_TERMS", 1)
+    tree = rows()
+    assert full.rank() == tree.rank() == full.col_join(tree).rank() == 2
+    assert bound._total_degree(spy.fraction(e)[0], X) == 7

@@ -3,11 +3,12 @@
 import sympy as spy
 
 from ..errors import SYMPY_FAILS, sympy_fail
+from .factor import factor_list
 from .parse import _make_local_parse
 
 
 def _canon_int_vector(prim, gens):
-    """Scale a polynomial vector to integer-primitive form, canonical for `gens`; None for non-rational coefficients."""
+    """Polynomial vector scaled to integer-primitive form, canonical for `gens`; None for non-rational coefficients."""
     coeffs = []
     for e in prim:
         if e == 0:
@@ -39,8 +40,8 @@ def _canon_int_vector(prim, gens):
 
 
 def _factor_map(e):
-    """{irreducible factor: multiplicity} and rational content of an expression, products not expanded."""
-    c, fl = spy.factor_list(e)
+    """(rational content, {irreducible factor: multiplicity}) of an expression, without expansion of products."""
+    c, fl = factor_list(e)
     out = {}
     for f, m in fl:
         # a factor fixed up to sign: keep one orientation, move the sign to c
@@ -53,7 +54,8 @@ def _factor_map(e):
 
 
 def _classify_factored(infis, gens):
-    """classify_direction() for wide directions from factor lists, exact over Q; None if not rational."""
+    """classify_generator() for directions with many components from factor lists, exact over Q; None if not
+    rational."""
     try:
         nz = [i for i, e in enumerate(infis) if e != 0]
         fr = [spy.fraction(spy.together(infis[i])) for i in nz]
@@ -162,10 +164,10 @@ def classify_generator(vector):
         for d in dens:
             L = spy.lcm(L, d)
         nums = [spy.expand(spy.cancel(e * L)) for e in infis]
-        for e in nums:
-            spy.Poly(e, *gens)  # raises if not polynomial in gens
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
+        return fallback
+    if not all(e.is_polynomial(*gens) for e in nums):
         return fallback
     g = spy.Integer(0)
     for e in nums:

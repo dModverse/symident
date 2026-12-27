@@ -1,20 +1,32 @@
-"""Hybrid models: the rank where stacked regimes and exact symmetries of every regime give equal bounds."""
+"""Hybrid models: the rank is determined if the stacked regimes and the exact symmetries of every regime yield equal
+bounds."""
 
 import itertools
+import math
 import re
 import time
 
+import mpmath
 import numpy as np
 import sympy as spy
+from sympy.polys.domains import QQ
+from sympy.polys.fields import sfield
+from sympy.polys.matrices import DomainMatrix
 
 from .. import _core, session, state
 from ..gfp import PRIMES
 from ..rexpr import sym_sort
+from ..sym.exact import bounded_cancel, over_q, too_large, value_at, vanishes
+from ..sym.factor import factor
+from ..sym.parse import nodes
 from ..sym.scaling import scaling_symmetries_multi
 from ..sym.switching import BACK, CONSTS, TIME, comparison, surface_ratios, to_str
 from ..sym.taylor import NoSeriesError, output_series
+from . import work
+from .classify import orbit_kind
 from .conditions import Grid, as_events, num_str
 from .finalize import finalize, public_symmetry
+from .observability.analysis import SINGULAR_REST
 
 _MAX_REGIMES = 4096
 _VISIBLE, _INVISIBLE, _UNDECIDED = "visible", "invisible", "undecided"
@@ -41,31 +53,76 @@ def _rational_point(syms, *key):
     return {s: spy.Rational(rng.randint(2, 89), rng.randint(2, 89)) for s in sorted(syms, key=str)}
 
 
+_POWER_BITS = 1 << 16
+
+
+def _too_big(e, args):
+    """Whether the power or exponential `e` of the evaluated `args` may exceed _POWER_BITS when evaluated."""
+    if isinstance(e, spy.exp):
+        b, x = spy.E, args[0]
+    elif isinstance(e, spy.Pow):
+        b, x = args
+    else:
+        return False
+    # exp(q*log(r)) evaluates to r**q, so an exponent with a logarithm is refused
+    if not x.is_Rational:
+        return x.has(spy.log)
+    if b.is_Rational and (b == 0 or abs(b) == 1):
+        return False
+    bits = max(abs(b.p).bit_length(), b.q.bit_length()) if b.is_Rational else 64
+    return max(abs(x.p), x.q) * bits > _POWER_BITS
+
+
+def _bounded(e, pt, memo):
+    """The value of e at the point, computed bottom up; None if a power of rationals would exceed _POWER_BITS."""
+    if e in pt:
+        return pt[e]
+    if e.is_Atom:
+        return e
+    if e in memo:
+        return memo[e]
+    args = [_bounded(a, pt, memo) for a in e.args]
+    v = None
+    if None not in args:
+        v = None if _too_big(e, args) else e.func(*args)
+    memo[e] = v
+    return v
+
+
 def _value(e, pt):
-    """e at the point as a rational number, None for a pole or a value that is not rational."""
+    """The value of e at the point as a rational number, None for a pole or a value that is not rational."""
     try:
-        v = spy.sympify(e).xreplace(pt)
+        v = _bounded(spy.sympify(e), pt, {})
     except (ZeroDivisionError, TypeError, ValueError):
         return None
-    return v if v.is_Rational else None
+    return v if v is not None and v.is_Rational else None
 
 
-def is_zero(e):
-    """Whether `e` vanishes identically, refuted at rational points and proven by simplification."""
+def _decided(e):
+    """Whether `e` vanishes identically, refuted at rational points and proven over Q; None past the caps."""
     e = spy.sympify(e)
     if e == 0:
         return True
-    for i in range(2):
-        v = _value(e, _rational_point(e.free_symbols, str(e), i))
-        if v is not None and v != 0:
-            return False
-    try:
-        r = spy.cancel(spy.together(e))
-    except (spy.PolynomialError, TypeError):
-        r = e
-    if r == 0:
-        return True
-    return spy.simplify(r) == 0
+    if not too_large(e):
+        for i in range(2):
+            v = _value(e, _rational_point(e.free_symbols, str(e), i))
+            if v is not None and v != 0:
+                return False
+        out = vanishes(e)
+        if out is not None:
+            return out
+    session.note("limits", "switching: an identity of the regimes is undecided within the caps of the zero test")
+    return None
+
+
+def is_zero(e):
+    """Whether `e` is shown to vanish identically."""
+    return _decided(e) is True
+
+
+def is_nonzero(e):
+    """Whether `e` is shown not to vanish identically."""
+    return _decided(e) is False
 
 
 def solve_linear(g, prefer):
@@ -81,14 +138,15 @@ def solve_linear(g, prefer):
         if p.degree() != 1:
             continue
         a1, a0 = p.all_coeffs()
-        if is_zero(a1):
+        if not is_nonzero(a1):
             continue
-        return s, spy.cancel(-a0 / a1)
+        out = bounded_cancel(-a0 / a1)
+        return None if out is None else (s, out)
     return None
 
 
 class HybridError(ValueError):
-    """A hybrid model the analysis does not support or cannot certify."""
+    """Raised for a hybrid model that is not supported or cannot be certified by the analysis."""
 
 
 def _applies(e, c):
@@ -117,9 +175,10 @@ class _Setup:
         self.sw = hy.sw
         if kw.get("gauge_preference", False) is not False:
             raise HybridError("a model with switches does not support `gauge`")
-        for bad, why in (("reduce_cq", "`reduce_cq`"), ("free_initial", "`free_initial`")):
-            if kw.get(bad) not in (None, False, [], ()):
-                raise HybridError(f"a model with switches does not support {why}")
+        if kw.get("free_initial") not in (None, False, [], ()):
+            raise HybridError("a model with switches does not support `free_initial`")
+        if kw.get("reduce_cq") and not kw.get("equilibrate"):
+            raise HybridError("a model with switches supports `reduce_cq` only under `equilibrate`")
         if kw.get("sym_engine", "modular") != "modular":
             raise HybridError('a model with switches needs engine="modular"')
         self.positive = kw.get("positive", True)
@@ -127,6 +186,8 @@ class _Setup:
         self.inputs = [str(u) for u in (kw.get("forcings") or [])]
         self.unknown = [str(w) for w in (kw.get("unknown_inputs") or [])]
         self.equilibrate = bool(kw.get("equilibrate"))
+        # a resting state keeps each conserved total at the value the symbol of the total names
+        self.totals = {_sym(k): _parse(v) for k, v in dict(kw.get("totals") or {}).items()}
         self.f = dict(hy.f)
         if "time" in self.f:
             raise HybridError("a state named `time` clashes with the clock")
@@ -155,7 +216,7 @@ class _Setup:
             cd.vis = {j: self.visibility(cd, j) for j in cd.surfaces}
 
     def _check_unknown(self):
-        """HybridError where an unknown input meets a part of the model that the rule does not cover."""
+        """Raise a HybridError if an unknown input occurs in a part of the model that is not covered by the rule."""
         us = {_sym(w) for w in self.unknown}
         for j, q in enumerate(self.sw.funcs):
             hit = sorted(str(s) for s in q.free_symbols & us)
@@ -359,7 +420,7 @@ class _Setup:
                 )
 
     def _check_start(self, cd, pick):
-        """Check the declared start against the initial values and record the sides they leave undecided."""
+        """Check the declared start against the initial values and record the sides not decided by them."""
         x0 = {TIME: self.t0e}
         x0.update({_sym(u): v for u, v in _start_inputs(self, cd).items()})
         if not cd.equil:
@@ -538,17 +599,31 @@ def _copies(st, names=None):
     """(copies, fresh coordinates): the copies whose observability rows every direction of the rule satisfies."""
     names = _Names(_model_symbols(st)) if names is None else names
     copies, fresh = [], []
+    # a state that rests at the value the state names is renamed in the rows, where that value is a coordinate
+    st.renamed = {}
+    if st.equilibrate and _implicit(st):
+        idle = set()
+        for cd in st.conds:
+            for sides in cd.regimes:
+                idle |= _rest_system(st, cd, sides)[1]
+        st.renamed = {str(x): names(f"{x}_state") for x in sorted(idle, key=str)}
     for cd in st.conds:
         first = len(copies)
         for sides in cd.regimes:
             # a resting start is each closed-form resting state of the regime
-            starts = (
-                [dict(cd.ic)]
-                if not cd.equil
-                else [{x: s[_sym(x)] for x in st.dyn} for s in _steady_states(st, cd, sides)]
-            )
+            rest = None
+            if not cd.equil:
+                starts = [dict(cd.ic)]
+            elif _implicit(st):
+                # the start is the implicit resting state of the regime, an isolated zero of the balances
+                _isolated(st, cd, sides)
+                _note_face(st, cd, sides)
+                rest, starts = sides, [{x: _sym(x) for x in st.dyn}]
+            else:
+                starts = [{x: s[_sym(x)] for x in st.dyn} for s in _steady_states(st, cd, sides)]
             for ic in starts:
-                copies += _switched({"cd": cd, "sides": sides, "ic": ic, "events": True, "obs": {}, "time": st.t0e}, st)
+                cp = {"cd": cd, "sides": sides, "ic": ic, "events": True, "obs": {}, "time": st.t0e, "rest": rest}
+                copies += _switched(cp, st)
         points = []
         for j in cd.surfaces:
             g = st.gfun(cd, j)
@@ -611,7 +686,7 @@ def _copies(st, names=None):
 
 
 def _jet_chains(st, order, names):
-    """{input: [input, jets of the input]} of the unknown inputs the model reads, `order` names each."""
+    """{input: [input, jets of the input]} of the unknown inputs that occur in the model, `order` names each."""
     # in a condition that renames an input the chain stands for the new name
     read = set().union(*[e.free_symbols for e in st.f.values()], *[e.free_symbols for g in st.hy.g for e in g.values()])
     return {w: [w] + [names(f"{w}_d{k}") for k in range(1, order)] for w in st.unknown if _sym(w) in read}
@@ -652,7 +727,8 @@ def _jet_values(copies, jets, names):
 
 
 def _uncovered(st, copies):
-    """(condition, regime, "start" or "switched") of each allowed regime no start copy, or no switched copy, holds."""
+    """(condition, regime, "start" or "switched") of each allowed regime that is not covered by a start copy or by a
+    switched copy, respectively."""
     out = []
     for cd in st.conds:
         own = [c for c in copies if c["cd"] is cd]
@@ -669,7 +745,8 @@ def _uncovered(st, copies):
 
 
 def _switched(cp, st):
-    """The copy and the versions of it switched at a fixed time into every other regime of the condition."""
+    """The copy and the versions of it switched at a fixed time into every other regime of the condition; only
+    the copy with unknown inputs."""
     # with unknown inputs the input restarts at a switch off the surfaces, and a copy from a free point stands in
     if st.unknown:
         return [cp]
@@ -685,7 +762,7 @@ def _switched(cp, st):
 
 
 def _core_text(e):
-    """`e` as a model string of the core, which takes pi and Euler's number as the numbers."""
+    """`e` as a model string of the core, in which pi and Euler's number denote the numbers."""
     return to_str(spy.sympify(e).xreplace(BACK))
 
 
@@ -693,7 +770,14 @@ def _rows_model(st, copies, fresh, jets=None, jet_fresh=None, order=0):
     """Keyword arguments of _symmetry_detection for the copies, the unknown-input jets as chains of nuisance values."""
     kw = dict(st.kw)
     kw["fixed"] = [s for s in kw.get("fixed") or [] if s not in {str(c) for c in CONSTS.values()}]
-    f = {x: _core_text(v) for x, v in st.f.items()}
+    implicit = any(cp.get("rest") is not None for cp in copies)
+    names = getattr(st, "renamed", {}) if implicit else {}
+    ren = {_sym(x): _sym(n) for x, n in names.items()}
+
+    def text(e):
+        return _core_text(spy.sympify(e).xreplace(ren) if ren else e)
+
+    f = {names.get(x, x): text(v) for x, v in st.f.items()}
     for chain in (jets or {}).values():
         f.update({x: chain[k + 1] if k + 1 < len(chain) else "0" for k, x in enumerate(chain)})
     for h in st.hy.names:
@@ -706,7 +790,7 @@ def _rows_model(st, copies, fresh, jets=None, jet_fresh=None, order=0):
     for x in st.hy.g:
         for e in x.values():
             used |= e.free_symbols
-    rows, cols, trafos, obs, events = [], {}, [], [], []
+    rows, cols, trafos, obs, events, rests = [], {}, [], [], [], []
     grid = st.grid
     for i, cp in enumerate(copies):
         cd = cp["cd"]
@@ -729,28 +813,28 @@ def _rows_model(st, copies, fresh, jets=None, jet_fresh=None, order=0):
         for k, v in list(cd.sub_t.items()) + list(cd.sub_g.items()):
             if k in here and (grid is None or str(k) not in grid.colnames()):
                 tr[str(k)] = _core_text(v)
-        for x in st.dyn:
+        if implicit:
+            rests.append(_rest_lines(st, cp, names, text))
+        for x in st.dyn if not implicit else []:
             v = cp["ic"].get(x)
             if v is not None:
                 tr[x] = _core_text(v)
         tr.update({x: _core_text(v) for x, v in (cp.get("jets") or {}).items()})
         for u, v in (cp.get("inputs") or {}).items():
             # an input starts at zero; an event at the start sets it
-            events.append(
-                {"var": u, "time": _core_text(st.t0e), "value": _core_text(v), "method": "replace", "cond": [i]}
-            )
-        if st.clock:
+            events.append({"var": u, "time": _core_text(st.t0e), "value": text(v), "method": "replace", "cond": [i]})
+        if st.clock and not implicit:
             tr["time"] = _core_text(cp["time"])
         trafos.append(tr)
-        o = {k: _core_text(v) for k, v in cd.obs.items()}
-        o.update({k: _core_text(v) for k, v in cp["obs"].items()})
+        o = {k: text(v) for k, v in cd.obs.items()}
+        o.update({k: text(v) for k, v in cp["obs"].items()})
         obs.append(o)
         for e in evs:
             events.append(
                 {
-                    "var": e["var"],
-                    "time": _core_text(e["time"]),
-                    "value": _core_text(e["value"]),
+                    "var": names.get(e["var"], e["var"]),
+                    "time": text(e["time"]),
+                    "value": text(e["value"]),
                     "method": e["method"],
                     "cond": [i],
                 }
@@ -787,9 +871,12 @@ def _rows_model(st, copies, fresh, jets=None, jet_fresh=None, order=0):
         reconstruct=True,
         reactions=None,
         totals=None,
-        equilibrate=False,
+        equilibrate=implicit,
+        reduce_cq=False,
         unknown_inputs=None,
     )
+    if implicit:
+        kw["rest_model"] = rests
     if jets:
         kw["nuisance"] = {
             "states": list(jet_fresh),
@@ -807,35 +894,404 @@ def _rows_model(st, copies, fresh, jets=None, jet_fresh=None, order=0):
             for n in fresh
             if n.startswith("si_time") or any(n.startswith(f"{x}_si") and x in set(pos or []) for x in st.f)
         ]
+        pos += [names[x] for x in pos if x in names]
         kw["positive"] = pos
     return kw
+
+
+def _rest_lines(st, cp, names, text):
+    """{state: balance} of the rows model whose zero is the start of the copy; None for a state fixed at zero."""
+    if cp.get("rest") is None:
+        out = {names.get(x, x): text(_sym(x) - v) for x, v in cp["ic"].items() if x in st.dyn}
+    else:
+        bal, idle, zero = _rest_system(st, cp["cd"], cp["rest"])
+        out = {names.get(str(x), str(x)): text(e) for x, e in bal.items()}
+        out.update({names.get(str(x), str(x)): None for x in zero})
+        out.update({names[str(x)]: _core_text(_sym(names[str(x)]) - x) for x in idle})
+    if st.clock:
+        out["time"] = _core_text(TIME - cp["time"])
+    return out
 
 
 def _compose(cur, method, value):
     return {"replace": value, "add": cur + value, "multiply": cur * value}[method]
 
 
-def _steady_states(st, cd, sides):
-    """The resting states of a regime with the inputs at zero, each in closed form."""
+def _rest_balances(st, cd, sides):
+    """(balances, idle): resting balance numerators of a regime with inputs at zero, and the states that occur in no
+    balance."""
     f, _ = st.model(cd, sides)
     # at rest the model reads the clock at the start
     rhs = [f[x].xreplace({_sym(u): 0 for u in st.inputs + st.unknown}).xreplace({TIME: st.t0e}) for x in st.dyn]
+    dyn = {_sym(x) for x in st.dyn}
+    rhs += [cd.apply(v - T) for T, v in st.totals.items() if v.free_symbols <= dyn]
+    eqs = [e for e in (spy.fraction(spy.together(e))[0] for e in rhs) if e != 0]
+    held = set().union(*[e.free_symbols for e in eqs]) if eqs else set()
+    return eqs, dyn - held
+
+
+def _idle_states(st, cd):
+    """The states that rest at their own value in some regime of an equilibrated condition."""
+    if not cd.equil:
+        return set()
+    out = set()
+    for sides in cd.regimes:
+        out |= {str(x) for x in _rest_balances(st, cd, sides)[1]}
+        if _implicit(st):
+            out |= {str(x) for x in _rest_system(st, cd, sides)[1]}
+            continue
+        try:
+            out |= {str(x) for s in _steady_states(st, cd, sides) for x, v in s.items() if v == x}
+        except HybridError:
+            pass
+    return out
+
+
+def _numerator(e):
+    """The numerator of `e` over Q, computed in the field of fractions over the generators of `e`; raises a
+    HybridError past the caps of bounded_cancel()."""
+    if e == 0:
+        return spy.Integer(0)
+    c = bounded_cancel(e)
+    if c is None:
+        raise HybridError("a resting balance exceeds the caps of a cancellation")
+    if over_q(e):
+        return spy.fraction(c)[0]
     try:
-        sol = spy.solve(rhs, [_sym(x) for x in st.dyn], dict=True)
-    except NotImplementedError:
-        sol = []
-    sol = [s for s in sol if set(s) == {_sym(x) for x in st.dyn}]
-    if not sol:
+        return sfield(e)[1].numer.as_expr()
+    except (spy.PolynomialError, spy.GeneratorsNeeded):
+        return spy.fraction(spy.together(e))[0]
+
+
+def _degrees(e, free, memo):
+    """(states, monomials) of the polynomial `e` in the states of `free`; None if `e` is not a polynomial in them."""
+    gens = tuple(sorted(e.free_symbols & free, key=str))
+    key = (e, gens)
+    if key not in memo:
+        try:
+            memo[key] = (gens, spy.Poly(e, *gens).monoms() if gens else [])
+        except spy.PolynomialError:
+            memo[key] = None
+    return memo[key]
+
+
+def _pivot(eqs, free, memo=None):
+    """(index, state, value, coefficient) of the balance and state to eliminate next, or None."""
+    memo = {} if memo is None else memo
+    held = {}
+    for e in eqs:
+        for x in e.free_symbols & free:
+            held[x] = held.get(x, 0) + 1
+    best = None
+    for i, e in enumerate(eqs):
+        d = _degrees(e, free, memo)
+        if d is None:
+            continue
+        gens, monoms = d
+        for k, x in enumerate(gens):
+            if max(m[k] for m in monoms) != 1:
+                continue
+            # the coefficient of x holds a state where a monomial of degree 1 in x holds another state
+            coupled = any(m[k] == 1 and any(m[j] for j in range(len(gens)) if j != k) for m in monoms)
+            cost = (coupled, held[x], sum(1 for m in monoms if m[k] == 0), str(x))
+            if best is None or cost < best[0]:
+                best = (cost, i, x)
+    if best is None:
+        return None
+    _, i, x = best
+    a1, a0 = spy.diff(eqs[i], x), eqs[i].xreplace({x: 0})
+    # a leading coefficient that cancels to zero leaves the balance of degree 0 in the state
+    if not is_nonzero(a1):
+        return None
+    return i, x, -a0 / a1, a1
+
+
+def _steady_states(st, cd, sides):
+    """Closed-form resting states of a regime with inputs at zero; a state that occurs in no balance rests at the value
+    of that state."""
+    eqs, idle = _rest_balances(st, cd, sides)
+    memo = st.__dict__.setdefault("_rests", {})
+    key = tuple(sorted(str(e) for e in eqs))
+    if key not in memo:
+        try:
+            pos = st.positive
+            signed = {_sym(x) for x in st.dyn} if pos is True else {_sym(x) for x in pos or []}
+            memo[key] = _solved_rest(eqs, {_sym(x) for x in st.dyn} - idle, idle, signed)
+        except HybridError:
+            memo[key] = None
+    if memo[key] is None:
         raise HybridError(
-            f"condition {cd.name}: a resting state of a regime has no closed form, "
-            "so a symmetry cannot be certified on it"
+            f"condition {cd.name}: a resting state of a regime has no closed form, so a symmetry cannot be certified "
+            "on it"
         )
-    return sol
+    return [dict(s) for s in memo[key]]
+
+
+def _solved_rest(eqs, dyn, idle, positive=()):
+    """Closed-form resting states of the balances `eqs` in `dyn`, without the solved branches that assign a negative
+    number to a state of `positive`."""
+    fail = HybridError("no closed form")
+    given, idle0 = list(eqs), set(idle)
+    # balances linear in a state are eliminated one by one, kept triangular, the values formed at the end;
+    # SymPy solves the rest within the caps rest_bezout and rest_block
+    eqs, order, free = [_numerator(e) for e in eqs], [], set(dyn)
+    eqs = [e for e in eqs if e != 0]
+    memo = {}
+    while (hit := _pivot(eqs, free, memo)) is not None:
+        i, x, v, a1 = hit
+        order.append((x, v, a1))
+        free.discard(x)
+        eqs = [_numerator(e.xreplace({x: v})) if x in e.free_symbols else e for j, e in enumerate(eqs) if j != i]
+        eqs = [e for e in eqs if e != 0]
+        if any(spy.count_ops(e) > work.CAPS["rest_terms"] for e in eqs):
+            raise fail
+    if any(not (e.free_symbols & free) and not is_zero(e) for e in eqs):
+        raise fail
+    # a state that no balance holds after the elimination rests at the value the state names, as an idle one
+    held = set().union(*[e.free_symbols for e in eqs]) if eqs else set()
+    idle = set(idle) | (free - held)
+    free &= held
+    # a balance equal to another up to a factor free of the states adds no condition
+    left = {}
+    for e in (e for e in eqs if e.free_symbols & free):
+        left.setdefault(spy.Poly(e, *sorted(free, key=str)).monic().as_expr() if e.is_polynomial(*free) else e, e)
+    eqs = list(left.values())
+    if not eqs:
+        if free:
+            raise fail
+        sols = [{}]
+    else:
+        if not all(e.is_polynomial(*free) for e in eqs):
+            raise fail
+        bezout = math.prod(max(1, spy.Poly(e, *free).total_degree()) for e in eqs)
+        if bezout > work.CAPS["rest_bezout"] or len(free) > work.CAPS["rest_block"]:
+            raise fail
+        try:
+            sols = spy.solve(eqs, sorted(free, key=str), dict=True)
+        except NotImplementedError:
+            sols = []
+        sols = [s for s in sols if set(s) == free]
+    out = []
+    for s in sols:
+        if any(x in positive and v.is_number and v.is_negative for x, v in s.items()):
+            continue
+        vals = dict(s)
+        for x, v, a1 in reversed(order):
+            # where the eliminated coefficient vanishes, the balances at the values so far are solved anew
+            zero = _decided(a1.xreplace(vals))
+            if zero is None:
+                raise fail
+            if zero:
+                if not vals:
+                    raise fail
+                sub = [_numerator(e.xreplace(vals)) for e in given]
+                out += [vals | r for r in _solved_rest(sub, set(dyn) - set(vals), idle0, positive)]
+                vals = None
+                break
+            vals[x] = bounded_cancel(v.xreplace(vals))
+            if vals[x] is None or spy.count_ops(vals[x]) > work.CAPS["rest_terms"]:
+                raise fail
+        if vals is not None:
+            out.append({x: x for x in idle} | vals)
+    if not out:
+        raise fail
+    return out
+
+
+def _implicit(st):
+    """Whether a resting start of a regime has no closed form, so that every start at rest is computed at each sample
+    point."""
+    if "_implicit" not in st.__dict__:
+        st._implicit = False
+        for cd in st.conds:
+            for sides in cd.regimes if cd.equil else []:
+                try:
+                    _steady_states(st, cd, sides)
+                except HybridError:
+                    st._implicit = True
+                    break
+            if st._implicit:
+                break
+        if st._implicit and st.unknown:
+            raise HybridError("a resting state without a closed form and unknown inputs are not supported together")
+    return st._implicit
+
+
+def _rest_system(st, cd, sides):
+    """(balances, idle, zero) of the implicit resting state of a regime; `zero`:  the states on an invariant face."""
+    eqs, idle = _rest_balances(st, cd, sides)
+    memo = st.__dict__.setdefault("_systems", {})
+    key = tuple(sorted(str(e) for e in eqs))
+    if key in memo:
+        return memo[key]
+    f, _ = st.model(cd, sides)
+    at = {_sym(u): 0 for u in st.inputs + st.unknown}
+    solve = [_sym(x) for x in st.dyn if _sym(x) not in idle]
+    rhs = {x: f[str(x)].xreplace(at).xreplace({TIME: st.t0e}) for x in solve}
+    dyn = {_sym(x) for x in st.dyn}
+    given = [(T, v) for T, v in st.totals.items() if v.free_symbols <= dyn and v.free_symbols & set(solve)]
+    zero = _face(rhs, solve, [v.free_symbols & set(solve) for _, v in given])
+    solve = [x for x in solve if x not in zero]
+    rhs = {x: rhs[x].xreplace(dict.fromkeys(zero, 0)) for x in solve}
+    given = [(T, v.xreplace(dict.fromkeys(zero, 0))) for T, v in given]
+    laws = [[spy.diff(v, x) for x in solve] for _, v in given]
+    if not all(c.is_number for row in laws for c in row):
+        raise HybridError(f"condition {cd.name}: a total with coefficients that are not numbers")
+    laws += _conserved(rhs, solve, laws)
+    pivots = []
+    for row in laws:
+        # the right-hand sides keep each law constant: sum c_i f_i = 0 identically
+        if not is_zero(sum((c * rhs[x] for c, x in zip(row, solve) if c), spy.Integer(0))):
+            raise HybridError(f"condition {cd.name}: a regime at rest does not keep a total constant")
+        pick = next((j for j in range(len(solve)) if _independent(laws[: len(pivots) + 1], pivots + [j])), None)
+        if pick is None:
+            raise HybridError(f"condition {cd.name}: the totals at rest are dependent")
+        pivots.append(pick)
+    out = {x: _numerator(v) for x, v in rhs.items()}
+    for k, (T, v) in enumerate(given):
+        out[solve[pivots[k]]] = _numerator(cd.apply(v - T))
+    # the pivot of a law beyond the given totals is idle, as the pivot of a total without reduce_cq
+    free = {solve[j] for j in pivots[len(given) :]}
+    out = {x: e for x, e in out.items() if x not in free}
+    memo[key] = (out, set(idle) | free, zero)
+    return memo[key]
+
+
+def _face(rhs, solve, totals):
+    """The states at zero of the resting branch taken: an invariant face with no total or conservation law on it."""
+
+    def close(z):
+        while drop := {x for x in z if not is_zero(rhs[x].xreplace(dict.fromkeys(z, 0)))}:
+            z = z - drop
+        return z
+
+    zero = close(set(solve))
+    while True:
+        bad = [t for t in totals if t <= zero]
+        if not bad:
+            on = [x for x in solve if x in zero]
+            bad = [{on[k] for k, c in enumerate(row) if c} for row in _conserved({x: rhs[x] for x in on}, on, [])]
+        if not bad:
+            return zero
+        zero = max((close(zero - {x}) for x in sorted(bad[0], key=str)), key=len)
+
+
+def _conserved(rhs, solve, known):
+    """A basis of rows c with sum c_i f_i = 0 at random points beyond the span of `known`; _rest_system() proves
+    each."""
+    if not solve:
+        return []
+    syms = sorted(set().union(*[e.free_symbols for e in rhs.values()]), key=str)
+    vals = []
+    for k in range(len(solve) + 4):
+        pt = _rational_point(syms, "laws", k)
+        row = [_value(rhs[x], pt) for x in solve]
+        if None not in row:
+            vals.append(row)
+    if len(vals) < len(solve) + 2:
+        return []
+    M = DomainMatrix([[QQ(v.p, v.q) for v in r] for r in vals], (len(vals), len(solve)), QQ)
+    basis = [
+        [spy.Rational(int(c.numerator), int(c.denominator)) for c in row] for row in M.nullspace().to_Matrix().tolist()
+    ]
+    out, rank = [], spy.Matrix(known).rank() if known else 0
+    for row in basis:
+        if spy.Matrix(list(known) + out + [row]).rank() > rank + len(out):
+            out.append(row)
+    return out
+
+
+def _independent(rows, cols):
+    """Whether the columns `cols` of the coefficient rows form an invertible matrix."""
+    return spy.Matrix([[r[k] for k in cols] for r in rows]).rank() == len(rows)
+
+
+def _isolated(st, cd, sides):
+    """Raise a HybridError unless the balances of _rest_system have an isolated solution modulo a prime at random
+    parameters."""
+    from ..sym.steady import solve_steady_state_modular
+
+    bal = _rest_system(st, cd, sides)[0]
+    memo = st.__dict__.setdefault("_isolated", {})
+    key = tuple(sorted(str(e) for e in bal.values()))
+    if key not in memo:
+        names = [str(x) for x in bal]
+        pars = sorted({str(s) for e in bal.values() for s in e.free_symbols} - set(names))
+        lines = [f"{x} = {e}" for x, e in bal.items()]
+        why = []
+        # a root over the prime field exists at some points only, as for a quadratic balance
+        for k in range(12):
+            p = PRIMES[k % len(PRIMES)]
+            pt = _rational_point([_sym(q) for q in pars], "rest", k)
+            vals = {str(q): v.p * pow(v.q, p - 2, p) % p for q, v in pt.items()}
+            r = solve_steady_state_modular(lines, names, pars, vals, p, joint_mode=True)
+            if not r.get("ok"):
+                why.append(r.get("why", ""))
+                continue
+            at = {_sym(q): spy.Integer(v) for q, v in vals.items()}
+            at |= {_sym(x): spy.Integer(v) for x, v in r["val_by"].items()}
+            J = np.array(
+                [
+                    [int(spy.diff(e, x).xreplace(at)) % p if x in e.free_symbols else 0 for x in bal]
+                    for e in bal.values()
+                ],
+                dtype=np.int64,
+            )
+            memo[key] = None
+            if _rank_mod(J, p) < len(bal):
+                memo[key] = (
+                    f"condition {cd.name}: the Jacobian of the resting balances of a regime is singular at the "
+                    "resting state, which is not isolated"
+                )
+            break
+        else:
+            memo[key] = (
+                f"condition {cd.name}: no resting state of a regime with the other states nonzero is found at random "
+                f"parameter values ({why[-1]})"
+            )
+    if memo[key] is not None:
+        raise HybridError(memo[key])
+
+
+def _note_face(st, cd, sides):
+    """Record a branch note for the states at zero of the implicit resting state of a regime."""
+    zero = sorted(str(x) for x in _rest_system(st, cd, sides)[2])
+    if zero:
+        session.note(
+            "branches",
+            f"condition {cd.name}: the resting states {', '.join(zero)} of a regime: their right-hand sides vanish "
+            "where all of them are zero; the result holds for them at zero",
+        )
+
+
+def _keeps_rest(st, cd, X):
+    """Whether X has no pole in the states, is tangent to the zero face and maps each resting balance F to q F."""
+    dyn = {_sym(x) for x in st.dyn}
+    # a pole of X in the states could lie on the resting state
+    if any(spy.fraction(spy.together(v))[1].free_symbols & dyn for v in X.values()):
+        return False
+    for sides in cd.regimes:
+        # X is tangent to the face of the states at zero
+        zero = _rest_system(st, cd, sides)[2]
+        if not all(is_zero(_apply(X, z).xreplace(dict.fromkeys(zero, 0))) for z in zero):
+            return False
+        for F in _rest_balances(st, cd, sides)[0]:
+            XF = _apply(X, F)
+            if is_zero(XF):
+                continue
+            q = bounded_cancel(XF / F)
+            if q is None or spy.fraction(q)[1].free_symbols & dyn:
+                return False
+    return True
 
 
 def _start_values(st, cd):
-    """The states of `cd` after the start events, at rest zero where all allowed regimes rest at zero; None if free."""
-    if cd.equil:
+    """The states of `cd` after the start events, for a start at rest zero if all allowed regimes rest at zero; None if
+    free."""
+    if cd.equil and _implicit(st):
+        zero = set.intersection(*[set(_rest_system(st, cd, sides)[2]) for sides in cd.regimes])
+        out = {x: spy.Integer(0) if _sym(x) in zero else None for x in st.dyn}
+    elif cd.equil:
         try:
             rests = [r for sides in cd.regimes for r in _steady_states(st, cd, sides)]
         except HybridError:
@@ -862,8 +1318,8 @@ def _regular_zero(e, sub):
 
 
 def _zero_set(st, cd, memo=None):
-    """The states that start at zero in `cd` and that every allowed regime and every later event keep at zero;
-    `memo` keeps the tests of _regular_zero across conditions, which repeat the same right-hand sides."""
+    """The states that start at zero in `cd` and remain at zero in every allowed regime and at every later event; `memo`
+    caches the tests of _regular_zero across conditions, which repeat the same right-hand sides."""
     memo = {} if memo is None else memo
 
     def regular(e, sub):
@@ -914,7 +1370,8 @@ def _zero_set(st, cd, memo=None):
 
 
 def zero_restriction(hy, kw, regimes=None):
-    """(kw, states, notes, setup): the model without the states every condition, regime and event keeps at zero."""
+    """(kw, states, notes, setup): the model without the states that remain at zero in every condition and regime; kw is
+    None if none is removed."""
     st = _Setup(hy, kw, regimes)
     memo = {}
     per = {cd.name: _zero_set(st, cd, memo) for cd in st.conds}
@@ -943,7 +1400,8 @@ def _zeroed(text, names):
 
 
 def _without_states(kw, names):
-    """`kw` with the states `names` at zero and dropped, None where a reaction network or another grid form has them."""
+    """`kw` with the states `names` at zero and dropped; None with a reaction network, totals or another grid form of
+    them."""
     drop = set(names)
     if kw.get("reactions") is not None or kw.get("totals"):
         return None
@@ -982,6 +1440,7 @@ def _without_states(kw, names):
 def _coords(st):
     """The coordinates of the model: free initial values, then parameters."""
     pars = set()
+    dyn = {_sym(x) for x in st.dyn}
     for cd in st.conds:
         for sides in st.regimes:
             f, h = st.model(cd, sides)
@@ -992,6 +1451,8 @@ def _coords(st):
         for v in cd.ic.values():
             if v is not None:
                 pars |= {str(s) for s in v.free_symbols}
+        if cd.equil:
+            pars |= {str(s) for T, v in st.totals.items() if v.free_symbols <= dyn for s in cd.apply(T).free_symbols}
         for e in cd.events:
             pars |= {str(s) for s in e["time"].free_symbols | e["value"].free_symbols}
         for e in cd.root_events:
@@ -999,10 +1460,10 @@ def _coords(st):
     pars -= set(st.f) | {"time"} | set(st.fixed) | set(st.inputs) | set(st.unknown)
     free = []
     for cd in st.conds:
-        if cd.equil:
-            continue
+        # a state that no resting balance holds rests at the value the state names
+        idle = _idle_states(st, cd)
         for x in st.dyn:
-            if cd.ic.get(x) is None and x not in free:
+            if (x in idle if cd.equil else cd.ic.get(x) is None) and x not in free:
                 free.append(x)
     return free, sorted(pars - set(free), key=str)
 
@@ -1036,18 +1497,91 @@ def _span(vectors, b, keys):
     if not vectors:
         return [] if all(is_zero(x) for x in bb) else None
     A = spy.Matrix([[spy.sympify(v.get(k, 0)) for v in vectors] for k in keys])
-    try:
-        sol, params = A.gauss_jordan_solve(bb)
-    except ValueError:
+    piv = _pivots(A)
+    if piv is not None:
+        # a basis of the columns at a point is one of the vectors; rows invertible there give the coefficients,
+        # and every row proves them
+        rows, cols = piv
+        part = _solved(A.extract(rows, cols), bb.extract(rows, [0])) if cols else []
+        if part is None:
+            return None
+        sol = spy.zeros(A.cols, 1)
+        for j, c in zip(cols, part):
+            sol[j] = c
+    elif sum(nodes(e, _SOLVE_NODES) for e in [*A, *bb]) > _SOLVE_NODES:
+        session.note("limits", "switching: a system without finite values exceeds the size of a symbolic solve")
         return None
-    sol = sol.xreplace({q: 0 for q in params})
+    else:
+        try:
+            sol, params = A.gauss_jordan_solve(bb)
+        except ValueError:
+            return None
+        sol = sol.xreplace({q: 0 for q in params})
     if all(is_zero(r) for r in A * sol - bb):
         return list(sol)
     return None
 
 
+def _solved(A, b):
+    """The solution of A c = b for a matrix `A` invertible at the point of _pivots(), by Gaussian elimination without
+    simplification: a pivot is an entry with a nonzero value there, an entry of value zero is dropped where it
+    vanishes identically."""
+    n = A.rows
+    pt = _rational_point(A.free_symbols | b.free_symbols, "span", A.shape)
+    M = [list(A.row(i)) + [b[i]] for i in range(n)]
+    with mpmath.workdps(_DIGITS):
+        try:
+            V = [[mpmath.mpmathify(value_at(e, pt, _DIGITS)) for e in r] for r in M]
+        except (TypeError, ValueError):
+            return None
+        for j in range(n):
+            i = next((i for i in range(j, n) if abs(V[i][j]) > _TINY), None)
+            if i is None:
+                return None
+            M[i], M[j], V[i], V[j] = M[j], M[i], V[j], V[i]
+            for i in (i for i in range(j + 1, n) if M[i][j] != 0):
+                f, v = M[i][j] / M[j][j], V[i][j] / V[j][j]
+                for k in (k for k in range(j + 1, n + 1) if M[j][k] != 0):
+                    M[i][k], V[i][k] = M[i][k] - f * M[j][k], V[i][k] - v * V[j][k]
+                    if abs(V[i][k]) < _TINY and is_zero(M[i][k]):
+                        M[i][k], V[i][k] = spy.Integer(0), mpmath.mpf(0)
+    out = [None] * n
+    for i in reversed(range(n)):
+        out[i] = (M[i][n] - sum((M[i][k] * out[k] for k in range(i + 1, n)), spy.Integer(0))) / M[i][i]
+    return out
+
+
+# nodes of a system without finite values at the point up to which SymPy row reduces it with simplification
+_SOLVE_NODES = 2000
+# digits of the values of an elimination, and the size below which a value counts as zero
+_DIGITS, _TINY = 60, mpmath.mpf(10) ** -30
+
+
+def _pivots(A):
+    """(rows, columns) of an invertible square block of the rank of A at a seeded point; None if A is not finite."""
+    pt = _rational_point(A.free_symbols, "span", A.shape)
+    try:
+        M = np.array(A.applyfunc(lambda e: value_at(e, pt, 30)).tolist(), dtype=complex)
+    except (TypeError, ValueError):
+        return None
+    # real values keep the arithmetic of real numbers; the roots of a cubic balance pass through complex ones
+    M = M if M.imag.any() else M.real
+    if not np.all(np.isfinite(M)):
+        return None
+    tol = 1e-9 * max(1.0, np.abs(M).max())
+    cols = []
+    for j in range(M.shape[1]):
+        if np.linalg.matrix_rank(M[:, cols + [j]], tol=tol) > len(cols):
+            cols.append(j)
+    rows = []
+    for i in range(M.shape[0]):
+        if len(rows) < len(cols) and np.linalg.matrix_rank(M[rows + [i]][:, cols], tol=tol) > len(rows):
+            rows.append(i)
+    return (rows, cols) if len(rows) == len(cols) else None
+
+
 def _bracket(st, X, f):
-    """[X, F] on the states for a field X and right-hand sides f."""
+    """[X, F] on the states and the parameters for a field X and right-hand sides f."""
     sx = [_sym(x) for x in f]
     out = {}
     for k, comp in X.items():
@@ -1060,7 +1594,7 @@ def _bracket(st, X, f):
     return out
 
 
-def _events_of(st, cd):
+def _events_of(cd):
     return [e for e in cd.events if not e["t0"]] + [
         {"var": e["var"], "time": None, "value": cd.apply(_parse(e["value"])), "method": e.get("method", "replace")}
         for e in cd.root_events
@@ -1069,7 +1603,10 @@ def _events_of(st, cd):
 
 def _starts(st, cd):
     """The start states of `cd`, given or resting, after the events at the start."""
-    if cd.equil:
+    if cd.equil and _implicit(st):
+        # the resting state is implicit: the states stand for their resting values
+        raw = [{_sym(x): _sym(x) for x in st.dyn}]
+    elif cd.equil:
         raw = [s for sides in cd.regimes for s in _steady_states(st, cd, sides)]
     else:
         raw = [{_sym(x): (cd.ic[x] if cd.ic.get(x) is not None else _sym(x)) for x in st.dyn}]
@@ -1087,8 +1624,9 @@ def _starts(st, cd):
     return out
 
 
-def certify_fields(st, cands, why=None):
-    """Indices of the candidates proven symbolically to be directions of the rule in every condition."""
+def certify_fields(st, cands, why=None, joined=None):
+    """Indices of the candidates proven symbolically to be directions of the rule in every condition; combinations
+    of candidates that fail only at the start and together map the start into the span are appended to `joined`."""
     why = [] if why is None else why
     alive = []
     for i, F in enumerate(cands):
@@ -1101,13 +1639,13 @@ def certify_fields(st, cands, why=None):
     while changed and alive:
         changed = False
         for cd in st.conds:
-            out = _family(st, cd, cands, alive, why)
+            out = _family(st, cd, cands, alive, why, joined)
             if out != alive:
                 alive, changed = out, True
     return alive
 
 
-def _family(st, cd, cands, alive, why):
+def _family(st, cd, cands, alive, why, joined=None):
     keys = sorted({_sym(z) for i in alive for z in cands[i].theta} | {_sym(x) for x in st.f}, key=str)
     fam = []
     for i in alive:
@@ -1120,7 +1658,7 @@ def _family(st, cd, cands, alive, why):
     fam += [(None, {_sym(x): spy.Integer(1)}) for x in st.dyn]
     models = [st.model(cd, r) for r in cd.regimes]
     surf = {j: (st.gfun(cd, j), st.on_surface(cd, j)) for j in cd.surfaces}
-    evs = _events_of(st, cd)
+    evs = _events_of(cd)
     drives = [_drives(st, f, h) for f, h in models]
 
     def local(X):
@@ -1180,30 +1718,84 @@ def _family(st, cd, cands, alive, why):
             why.append(f"{cands[fam[k][0]].origin}: condition {cd.name}: {reason}")
         fam.pop(k)
     vecs = [X for _, X in fam]
-    out = []
+    starts = _starts(st, cd)
+    ats = [[{k: spy.sympify(v).xreplace(x0) for k, v in Y.items()} for Y in vecs] for x0 in starts]
+    out, failed = [], []
+    implicit = cd.equil and _implicit(st)
+    states = {_sym(x) for x in st.f} if implicit else None
     for i, X in fam:
         if i is None:
             continue
-        ok = True
-        for x0 in _starts(st, cd):
-            at = [{k: spy.sympify(v).xreplace(x0) for k, v in Y.items()} for Y in vecs]
-            v0 = {k: spy.sympify(v).xreplace(x0) for k, v in X.items() if str(k) not in st.f}
-            for x in st.dyn:
-                v0[_sym(x)] = (
-                    _apply(X, x0[_sym(x)]) if x0[_sym(x)] != _sym(x) else spy.sympify(X.get(_sym(x), 0)).xreplace(x0)
-                )
-            if _span(at, v0, keys) is None:
-                ok = False
-                break
-        if ok:
+        if implicit and not _keeps_rest(st, cd, X):
+            why.append(f"{cands[i].origin}: condition {cd.name}: it moves the resting state off the balances")
+            continue
+        if all(_in_span(at, _start_vector(st, X, x0), keys, states) for x0, at in zip(starts, ats)):
             out.append(i)
         else:
             why.append(f"{cands[i].origin}: condition {cd.name}: the start vector leaves the span")
+            failed.append((i, X))
+    if joined is not None and len(failed) > 1 and starts:
+        joined += _start_combinations(st, cands, failed, starts[0], ats[0], keys)
     return [i for i in alive if i in out]
 
 
+def _in_span(at, v0, keys, states):
+    """Whether v0 lies in the span of the vectors `at`; with `states`, no state in a denominator."""
+    sol = _span(at, v0, keys)
+    if sol is None or not states:
+        return sol is not None
+    return not any(spy.fraction(spy.together(c))[1].free_symbols & states for c in sol)
+
+
+def _start_vector(st, X, x0):
+    """The field X at the start x0 with the state components induced on the start by the parameter components."""
+    v0 = {k: spy.sympify(v).xreplace(x0) for k, v in X.items() if str(k) not in st.f}
+    for x in st.dyn:
+        s = _sym(x)
+        v0[s] = _apply(X, x0[s]) if x0[s] != s else spy.sympify(X.get(s, 0)).xreplace(x0)
+    return v0
+
+
+def _start_combinations(st, cands, failed, x0, at, keys):
+    """Combinations of the failed candidates whose start vector lies in the span at x0, with state-free coefficients."""
+    v0 = {i: _start_vector(st, X, x0) for i, X in failed}
+    rest = [i for i, _ in failed]
+    states = {_sym(x) for x in st.f}
+    out = []
+    while len(rest) > 1:
+        k, others = rest[0], rest[1:]
+        sol = _span(at + [v0[j] for j in others], v0[k], keys)
+        rest = others
+        if sol is None:
+            continue
+        coef = {j: bounded_cancel(c) for j, c in zip(others, sol[len(at) :]) if not is_zero(c)}
+        if not coef or None in coef.values() or any(c.free_symbols & states for c in coef.values()):
+            continue
+        coef = {j: -c for j, c in coef.items()}
+        coef[k] = spy.Integer(1)
+        rest = [j for j in rest if j not in coef]
+        out.append(_combined([(c, cands[j]) for j, c in coef.items()]))
+    return out
+
+
+def _combined(terms):
+    """The field sum c F over the (coefficient, field) pairs."""
+    theta, states = {}, {}
+    for c, F in terms:
+        for k, v in F.theta.items():
+            theta[k] = theta.get(k, 0) + c * spy.sympify(v)
+        for idx, part in F.states.items():
+            dst = states.setdefault(idx, {})
+            for x, v in part.items():
+                dst[x] = dst.get(x, 0) + c * spy.sympify(v)
+    theta = {k: v for k, v in theta.items() if not is_zero(v)}
+    states = {idx: {x: v for x, v in part.items() if not is_zero(v)} for idx, part in states.items()}
+    origin = "combination of " + ", ".join(dict.fromkeys(F.origin for _, F in terms))
+    return _Field(theta, states, "general", origin=origin)
+
+
 def _drives(st, f, h):
-    """{input: direction of the input on the states} of the unknown inputs that no observable of the regime reads."""
+    """{input: direction of the input on the states} of the unknown inputs that occur in no observable of the regime."""
     read = set().union(*[v.free_symbols for v in h.values()])
     return {u: {_sym(x): spy.diff(f[x], _sym(u)) for x in st.f} for u in st.unknown if _sym(u) not in read}
 
@@ -1264,8 +1856,8 @@ def _event_image(st, X, e, post):
 
 
 def _hidden_jumps(st, cd, fam, keys, surf):
-    """(index, reason) of a member that moves a surface that is not visible and would see the switch of that surface,
-    else None."""
+    """(index, reason) of a member that moves a surface that is not visible and would be affected by the switch of that
+    surface, else None."""
     vecs = [X for _, X in fam]
     for j in cd.surfaces:
         if cd.vis[j] == _VISIBLE:
@@ -1310,7 +1902,7 @@ def _components(st, F, coords):
 
 
 def _rank_at_point(rows):
-    """The rank of the component rows at a rational point; None where a value is not rational."""
+    """The rank of the component rows at a rational point; None if a value is not rational."""
     syms = set()
     for r in rows:
         for e in r:
@@ -1325,7 +1917,7 @@ def _rank_at_point(rows):
 
 
 def _scaling_candidates(st):
-    """Scalings the integer kernel proposes over every regime, constrained by surfaces, initial values, events."""
+    """Candidate scalings from the integer kernel over every regime, constrained by surfaces, initial values, events."""
     models, obs, xm, xo = [], [], [], []
     for cd in st.conds:
         cons_m, cons_o = [], []
@@ -1371,7 +1963,7 @@ def _scaling_candidates(st):
 
 
 def _kernel_candidates(st, res, fresh):
-    """Closed forms of the stacked analysis that hold no fresh coordinate, lifted to the states."""
+    """Closed forms of the stacked analysis that contain no fresh coordinate, lifted to the states."""
     out = []
     for d in res.get("symmetries") or []:
         gen = d.get("generator")
@@ -1389,6 +1981,9 @@ def _kernel_candidates(st, res, fresh):
             continue
         theta = {k: v for k, v in comp.items() if k not in st.f}
         lift = _parsed(d.get("state_components") or {})
+        # the rows name an idle state apart from the value it rests at
+        back = {_sym(n): _sym(x) for x, n in getattr(st, "renamed", {}).items()}
+        lift = {str(back.get(_sym(k), k)): v.xreplace(back) for k, v in lift.items()}
         states = {}
         for cd in st.conds:
             part = {}
@@ -1406,7 +2001,7 @@ def _kernel_candidates(st, res, fresh):
 
 
 def _parsed(comp):
-    """String components as SymPy expressions; empty where one does not parse."""
+    """String components as SymPy expressions; empty if one cannot be parsed."""
     try:
         return {
             k: spy.sympify(str(v).replace("^", "**"), locals={n: spy.Symbol(n) for n in _names_in(v)})
@@ -1433,19 +2028,29 @@ def _names_in(v):
 
 
 def _certify(st, cands, coords, need):
-    """Up to `need` proven directions among the candidates, independent on the coordinates."""
+    """(directions, reasons): up to `need` proven (field, components), independent on the coordinates, and the reasons
+    why others fail."""
     pre, rows = [], []
-    for F in cands:
-        comps = _components(st, F, coords)
-        if all(is_zero(c) for c in comps):
-            continue
-        rk = _rank_at_point(rows + [comps])
-        if rk is None or rk <= len(rows):
-            continue
-        pre.append((F, comps))
-        rows.append(comps)
-    why = []
-    alive = certify_fields(st, [F for F, _ in pre], why)
+
+    def add(fields):
+        for F in fields:
+            comps = _components(st, F, coords)
+            if all(is_zero(c) for c in comps):
+                continue
+            rk = _rank_at_point(rows + [comps])
+            if rk is None or rk <= len(rows):
+                continue
+            pre.append((F, comps))
+            rows.append(comps)
+
+    add(cands)
+    why, joined = [], []
+    alive = certify_fields(st, [F for F, _ in pre], why, joined)
+    if joined:
+        # a combination lies in the span of failed candidates, so it is filtered against the proven ones only
+        rows[:] = [pre[i][1] for i in alive]
+        add(joined)
+        alive = certify_fields(st, [F for F, _ in pre], why)
     chosen, rows = [], []
     for i in alive:
         F, comps = pre[i]
@@ -1469,8 +2074,8 @@ def _entry(F, comps, coords, reconstruct):
             "exact": True,
             "route": "hybrid symmetry",
         }
-    w = {z: spy.cancel(c / _sym(z)) for z, c in zip(coords, comps) if z in support}
-    if w and all(r.is_Integer for r in w.values()):
+    w = {z: bounded_cancel(c / _sym(z)) for z, c in zip(coords, comps) if z in support}
+    if w and all(r is not None and r.is_Integer for r in w.values()):
         return {
             "support": support,
             "vector": {z: str(r) for z, r in w.items()},
@@ -1480,7 +2085,7 @@ def _entry(F, comps, coords, reconstruct):
             "exact": True,
             "route": "hybrid symmetry",
         }
-    vec = {z: to_str(spy.factor(c).xreplace(BACK)) for z, c in zip(coords, comps) if z in support}
+    vec = {z: to_str(factor(c).xreplace(BACK)) for z, c in zip(coords, comps) if z in support}
     if not reconstruct:
         return {"support": support, "type": "general", "closed_form": False, "certified": True}
     return {
@@ -1522,7 +2127,7 @@ def _settings(st):
         "equilibrate": st.equilibrate,
         "reconstruct": bool(kw.get("reconstruct")),
         "verify": bool(kw.get("verify", True)),
-        "sym_engine": "modular",
+        "engine": "modular",
         "degree_cap": None,
         "scalings_only": bool(kw.get("scalings_only")),
     }
@@ -1546,7 +2151,7 @@ def _entering(st, copies, fresh):
 
 
 def _reach_held(st, cp, pair, fr):
-    """The states that reach an observable of the copy in either regime of `pair`, with the held states at their
+    """The states that reach an observable of the copy in either regime of `pair`, with the held states fixed at the
     start value."""
     cd, ic = cp["cd"], cp["ic"]
     # a copy with the events of the condition, or without fresh start values, takes the plain reach
@@ -1600,7 +2205,7 @@ _FULL_BLOCKS = "the copies from the start and from the start points whose fresh 
 
 
 def _dropping_blocks(res, coords, copies, entering):
-    """The start points whose entering fresh columns drop rank at the sample point of the kernel."""
+    """The start points whose entering fresh columns lose rank at the sample point of the kernel."""
     ker = res["info"].get("kernel")
     if ker is None:
         return set()
@@ -1619,23 +2224,31 @@ def _dropping_blocks(res, coords, copies, entering):
     return out
 
 
-def _on_copies(st, kept, fresh, coords):
-    """(dimension of the projection or None where not proven, result, rows) of the stacked rows of `kept` alone."""
+def _stacked(rows):
+    """detection_with_primes() on the rows model, with starts at rest solved at the sample points."""
     from .core import detection_with_primes
 
+    if rows.get("rest_model") is None:
+        return detection_with_primes(rows)
+    with state.switches(NOFWDSEED=True):
+        return detection_with_primes(rows)
+
+
+def _on_copies(st, kept, fresh, coords):
+    """(dimension of the projection or None where not proven, result, rows) of the stacked rows of `kept` alone."""
     held = {z for cp in kept for z in cp.get("block") or ()}
     fresh = [z for z in fresh if z in held]
     # the kernel at the sample point bounds the rank; closed forms and the saturation guard are not needed
     rows = dict(_rows_model(st, kept, fresh), reconstruct=False, verify=False)
     with state.options(keep_kernel=True, random_kernel=False, open_coords=tuple(fresh), inner=True):
-        res = detection_with_primes(rows)
+        res = _stacked(rows)
     need, proven = _relaxed_dim(res, coords, fresh, _entering(st, kept, fresh))
     return need if proven else None, res, rows
 
 
 def _without_dropping_blocks(st, copies, fresh, res, coords, entering, start):
-    """The dimension of the projection, proven on the copies whose start points keep full column rank, or None;
-    `start` is the dimension on the copies without fresh coordinates, None where not taken."""
+    """The dimension of the projection, proven on the copies whose start points keep full column rank, or None; `start`
+    is the dimension on the copies without fresh coordinates, None if not computed."""
     drop = _dropping_blocks(res, coords, copies, entering)
     if not drop:
         return None
@@ -1663,11 +2276,12 @@ def _at_random(rows, res, coords, fresh, entering, need):
     if need_r != need:
         return {"status": "differs", "of": _OF_FRESH, "base": len(coords) - need, "random": len(coords) - need_r}, need
     cols = len(ker["coords"]) + len([z for z in ker["coords"] if z in set(fresh)])
-    return {"status": "verified", "of": _OF_FRESH, "probability": _minor_bound(rows, res, cols)}, need
+    return {"status": "verified", "of": _OF_FRESH, "error_bound": _minor_bound(rows, res, cols)}, need
 
 
 def _minor_bound(rows, res, cols):
-    """Schwartz-Zippel bound on a maximal minor of the stacked rows or their fresh columns vanishing, or None."""
+    """Schwartz-Zippel bound for the vanishing of a maximal minor of the stacked rows or of their fresh columns, or
+    None."""
     from .core import _model_bound
 
     order = int(res["info"].get("lie_order_used") or 0)
@@ -1718,12 +2332,12 @@ def hybrid_detection(hy, kw, regimes=None, setup=None):
     coords = free + pars
     if kw.get("scalings_only"):
         return _scalings_only(st, coords, t_start)
-    from .core import _jet_order, detection_with_primes
+    from .core import _JET_DOUBLINGS, _jet_order
 
     given = int(dict(kw.get("control") or {}).get("input_jet_order") or 0)
     order = given or (_jet_order(kw) if st.unknown else 0)
     start = None
-    while True:
+    for doubled in range(_JET_DOUBLINGS + 1):
         names = _Names(_model_symbols(st))
         jets = _jet_chains(st, order, names)
         copies, fresh = _copies(st, names)
@@ -1744,10 +2358,10 @@ def hybrid_detection(hy, kw, regimes=None, setup=None):
         rows = _rows_model(st, copies, fresh, jets, jet_fresh, order)
         # the closed forms below read only directions without fresh coordinates
         with state.options(keep_kernel=True, random_kernel=True, open_coords=tuple(fresh)):
-            res = detection_with_primes(rows)
+            res = _stacked(rows)
         short = bool((res["info"].get("nuisance") or {}).get("short"))
         # the chains are lengthened until exact at every Lie order taken
-        if not short or given:
+        if not short or given or doubled == _JET_DOUBLINGS:
             break
         order *= 2
     entering = _entering(st, copies, fresh)
@@ -1763,7 +2377,10 @@ def hybrid_detection(hy, kw, regimes=None, setup=None):
         projection = _with_inputs_projection(rows, res, projection)
     chosen, why = [], []
     off = fresh + list(jet_fresh) + [x for chain in jets.values() for x in chain]
-    if need > 0:
+    if need > 0 and _core_rest_singular(rows, res):
+        # an implicit start certifies a direction only where the root the core takes is isolated
+        why = ["the resting Jacobian of the stacked regimes is singular at the base point"]
+    elif need > 0:
         cands = _scaling_candidates(st) + _kernel_candidates(st, res, off) + _unit_candidates(st, coords)
         chosen, why = _certify(st, cands, coords, need)
     uncertified, candidates = None, None
@@ -1820,15 +2437,22 @@ def hybrid_detection(hy, kw, regimes=None, setup=None):
     return out
 
 
+def _core_rest_singular(rows, res):
+    """Whether the starts at rest are solved implicitly and the resting Jacobian is singular at the base point."""
+    pj = res["info"].get("projection") or {}
+    return rows.get("rest_model") is not None and pj.get("of") == SINGULAR_REST
+
+
 def _with_inputs_projection(rows, res, projection):
-    """The projection with the rank modulo the unknown inputs: the weaker status, chances added where both verified."""
+    """The projection with the rank modulo the unknown inputs: with the weaker status, and with the sum of the
+    probabilities if both are verified."""
     pj = res["info"].get("projection")
     if not pj or pj.get("status") == "proven":
         return projection
     nu = dict(pj, of="the unknown inputs")
     if nu["status"] == "verified":
         ker = res["info"]["kernel"]
-        nu["probability"] = _minor_bound(rows, res, len(ker["coords"]))
+        nu["error_bound"] = _minor_bound(rows, res, len(ker["coords"]))
     if projection is None or projection.get("status") == "proven":
         return nu
     if projection["status"] != "verified":
@@ -1837,20 +2461,20 @@ def _with_inputs_projection(rows, res, projection):
         return nu
     both = (
         None
-        if None in (projection.get("probability"), nu.get("probability"))
-        else float(min(1.0, projection["probability"] + nu["probability"]))
+        if None in (projection.get("error_bound"), nu.get("error_bound"))
+        else float(min(1.0, projection["error_bound"] + nu["error_bound"]))
     )
-    return {"status": "verified", "of": f"{projection['of']} and the unknown inputs", "probability": both}
+    return {"status": "verified", "of": f"{projection['of']} and the unknown inputs", "error_bound": both}
 
 
 def _candidate(e):
     """A direction of the stacked kernel that the rule does not prove: support and closed form."""
     pub = public_symmetry(e)
-    return {"type": pub["type"], "support": pub["support"], "generator": pub["generator"]}
+    return {"kind": orbit_kind(pub), "support": pub["support"], "generator": pub["generator"]}
 
 
 def _stacked_entries(res, fresh, have, n):
-    """Up to `n` directions of the stacked analysis without fresh coordinates, not among `have`."""
+    """Up to `n` directions of the stacked analysis without the fresh coordinates, of supports not in `have`."""
     sup = {tuple(sorted(d["support"])) for d in have}
     out = []
     for d in res.get("symmetries") or []:

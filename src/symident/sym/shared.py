@@ -1,5 +1,5 @@
-"""One tape for conditions that differ only in the values of symbols: the model is compiled once over
-placeholders, and each condition gives the placeholders as leaf values (a number or another leaf)."""
+"""One tape for conditions that differ only in the values of symbols: the model is compiled once with
+placeholders, and each condition assigns the placeholders as leaf values (a number or another leaf)."""
 
 import collections
 import re
@@ -51,8 +51,8 @@ def _text(v):
 
 
 class _Zeroed:
-    """The symbols of an expression after the placeholders that are 0 vanish, as SymPy evaluates a product with a
-    factor 0 and a sum with a term 0."""
+    """The symbols of an expression after placeholders equal to 0 are eliminated, as in the evaluation by SymPy of a
+    product with a factor 0 and a sum with a term 0."""
 
     def __init__(self, e, ph):
         self.tree = self._node(e, ph)
@@ -103,7 +103,7 @@ class _Zeroed:
 
 
 def _eligible(kw):
-    """Whether the conditions differ only in the values of symbols and nothing in them needs a tape per condition."""
+    """Whether the conditions differ only in the values of symbols and none of them requires a separate tape."""
     K = len(kw.get("condition_subs") or [])
     if K < 2 or kw.get("equilibrate") or kw.get("joint_steady_state") or kw.get("forcings"):
         return False
@@ -122,8 +122,8 @@ def _eligible(kw):
 
 
 def shared_tape_compile(compile_fn, kw):
-    """compile_fn(**kw) as one compile of the model over placeholders, the tape of each condition holding the
-    values of the placeholders as the leaves it sets; None where the conditions do not allow it."""
+    """compile_fn(**kw) as one compilation of the model with placeholders, where the tape of each condition contains
+    the values of the placeholders as the leaves it sets; None if the conditions are not eligible."""
     if not _eligible(kw):
         return None
     subs = [{str(k): str(v) for k, v in dict(d).items()} for d in kw["condition_subs"]]
@@ -267,7 +267,7 @@ def shared_tape_compile(compile_fn, kw):
 
 def _observable_values(obs):
     """(per condition {identifier: value}, the identifiers) of the identifiers in which the observables `obs` of the
-    conditions differ, None where the observables are not one template."""
+    conditions differ, None if the observables do not share one template."""
     tmpl = [(_IDENT.split(line), _IDENT.findall(line)) for line in obs[0]]
     obs_val = [{} for _ in obs]
     for c, lines in enumerate(obs):
@@ -289,7 +289,8 @@ def _observable_values(obs):
 
 
 def _scaling_groups(tpl, pval):
-    """(groups, canonical values): the conditions whose expressions have the same monomials, None where unexpanded."""
+    """(groups, canonical values): the conditions whose expressions have the same monomials, None if
+    the expressions are not expanded."""
     # no placeholder enters a denominator, so a value 0 drops a term, a symbol renames a factor and terms that meet
     # add: equal zero patterns, symbols and vanishing sums give equal monomials and equal scaling rows
     try:
@@ -375,7 +376,7 @@ def _scaling_groups(tpl, pval):
 
 
 def _reciprocals_free_of(tpl, base, nl, slots):
-    """Whether no reciprocal of the tape reads a value that depends on the leaves `slots`."""
+    """Whether every reciprocal of the tape is independent of the leaves `slots`."""
     dep = np.zeros(base + len(tpl["op"]), dtype=bool)
     for s in slots:
         dep[s] = True
@@ -403,8 +404,8 @@ def _reciprocals_free_of(tpl, base, nl, slots):
 
 
 def _template_exprs(tpl):
-    """The right-hand sides, observables and initial values of the template as SymPy expressions, None where they do
-    not parse."""
+    """The right-hand sides, observables and initial values of the template as SymPy expressions, None if they
+    cannot be parsed."""
 
     def rhs(lines):
         out = {}
@@ -457,8 +458,8 @@ def _reach(f_tr, g_tr, ic_tr, val):
 
 
 def kernel_tapes(tapes):
-    """The tapes for a kernel call: a tape that holds the same kernel arrays as an earlier one names that one as
-    `base` and gives only the leaves it sets."""
+    """The tapes for a kernel call: a tape with the same kernel arrays as an earlier one refers to that tape as
+    `base` and contains only the leaves it sets."""
     tapes = list(tapes)
     if not any("leaf_slot" in t for t in tapes):
         return tapes

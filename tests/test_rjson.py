@@ -53,7 +53,7 @@ def test_detect_and_reduce_round_trip(monkeypatch):
     assert "SYMIDENT_SOLVEDIAG" not in os.environ
     assert res["info"]["settings"]["switches"]["SOLVEDIAG"] == "0"
     assert (res["rank"], res["dim"], res["identifiable"]) == (2, 3, False)
-    assert res["info"]["kernel"] is None and res["warnings"] == []
+    assert "kernel" not in res["info"] and res["warnings"] == []
     assert [d["weights"] for d in res["symmetries"]] == [{"s": "1", "x": "-1"}]
     red = json.loads(rjson.reduce_json(out, json.dumps({"work_cap": 4000})))
     assert (red["removed"], red["remaining"], red["warnings"]) == (["X₁"], [], [])

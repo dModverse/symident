@@ -1,4 +1,4 @@
-"""Observability rank with sympy for small models."""
+"""Symbolic computation of the observability rank with sympy for small models."""
 
 import sympy as spy
 
@@ -22,7 +22,7 @@ def observability_sympy_multi(
     condition_obs=None,
     condition_rest_subs=None,
 ):
-    """Pure-symbolic multi-condition observability, the exact cross-check of the modular multi-condition engine."""
+    """Symbolic observability analysis over several conditions, the exact cross-check of the modular engine."""
 
     def as_l(v):
         return list(v) if isinstance(v, (list, tuple)) else ([] if v is None else [v])

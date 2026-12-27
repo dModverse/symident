@@ -1,14 +1,18 @@
 """Conserved moieties of a reaction network and states forced to zero at steady state."""
 
+import functools
 import math
+import sys
 from fractions import Fraction
 
+import flint
 import numpy as np
 import sympy as spy
 
-from ..errors import SYMPY_FAILS, InputError, sympy_fail
-from ..rexpr import eval_numeric, get_symbols, replace_symbols
-from ..sym.parse import _is_rational_expr, _make_local_parse
+from ..errors import SYMPY_FAILS, InputError, LimitError, sympy_fail
+from ..rexpr import eval_numeric, exact_number, get_symbols, replace_symbols
+from ..sym.exact import bounded_cancel, vanishes
+from ..sym.parse import _is_rational_expr, _make_local_parse, model_sympify
 
 # the pivot sets that tie with the chosen one by structure, at most this many in all
 PIVOT_CHOICES = 6
@@ -45,8 +49,9 @@ def _rank(M):
 
 
 def _pivot_weight(C, C2, species, rows, avoid, extra):
-    """A rank of each species as a pivot by structure, lower first: avoided, a coefficient that holds a symbol (it
-    differs between the generic points of C and C2), the number of totals that hold it, then `extra`."""
+    """A weight of each species as a pivot by structure, lower first: an avoided species, a coefficient that contains a
+    symbol (it differs between the generic points of C and C2), the number of totals that contain the species, then
+    `extra`."""
     w = {}
     for j, s in enumerate(species):
         held = [i for i in rows if abs(C[i, j]) > 1e-12]
@@ -56,7 +61,7 @@ def _pivot_weight(C, C2, species, rows, avoid, extra):
 
 
 def _greedy_basis(C, rows, species, order, start=()):
-    """The columns `start`, then those of `order` that raise the rank of C[rows], until it is full."""
+    """The columns `start`, then those of `order` that increase the rank of C[rows], until the rank is full."""
     target = _rank(C[rows]) if rows else 0
     cols = [species.index(s) for s in start]
     for s in order:
@@ -90,7 +95,7 @@ def _assign(C, rows, species, basis):
 
 
 def _free_initial_error(prefer, C, rows, species, totals):
-    """The InputError for states of `free_initial` whose resting values the totals do not leave independent."""
+    """The InputError for states of `free_initial` whose resting values are not independent under the totals."""
     names = list(totals)
     cols = [species.index(s) for s in prefer]
     shared = [names[i] for i in rows if sum(abs(C[i, j]) > 1e-12 for j in cols) >= 2]
@@ -110,10 +115,9 @@ def _free_initial_error(prefer, C, rows, species, totals):
 def pivot_decomposition(totals, states, parameters=(), avoid=(), prefer=(), extra=None):
     """One pivot species per independent conserved total, chosen by structure, and the pivot sets tied with it.
 
-    The pivots are a basis of the columns of the coefficient matrix of the totals, chosen by the lowest
-    _pivot_weight() (`extra` a further weight per species) in the order of `states`; `prefer` (``free_initial``)
-    are taken first and checked. "ties" are the other bases of the same weight, "valid" further bases, each at most
-    PIVOT_CHOICES - 1.
+    The pivots are a basis of the columns of the coefficient matrix of the totals, chosen by the lowest _pivot_weight()
+    (`extra` a further weight per species) in the order of `states`; `prefer` (``free_initial``) are selected first and
+    checked. "ties" are the other bases of the same weight, "valid" further bases, together at most PIVOT_CHOICES - 1.
     """
     names = list(totals)
     C, species, sets = _coef_matrix(totals, states)
@@ -185,7 +189,7 @@ def pivot_decomposition(totals, states, parameters=(), avoid=(), prefer=(), extr
 
 
 def substitute_cq(totals, f, states, parameters, avoid=(), prefer=(), extra=None):
-    """Each independent conserved total eliminates one pivot species, solved through the totals as parameters."""
+    """Eliminate one pivot species per independent conserved total, expressed through the totals as parameters."""
     parameters = list(parameters or [])
     if not totals:
         return {"f": f, "parameters": parameters, "cq_info": [], "elim_states": [], "decomposition": None}
@@ -231,11 +235,12 @@ def total_coefficient(total, x):
 
 
 def cq_events(events, totals, cq_info):
-    """The events of a model whose `cq_info` eliminated species through conserved totals, and the totals they change.
+    """The events of a model after the elimination of the species in `cq_info` through conserved totals, and the totals
+    changed by the events.
 
-    An event on a species x of a total T adds a*(E(x) - x) to T, where a is the coefficient of x in T and E(x) the
-    value of x after the events at that time; like every event value it reads the states before the events. An
-    event on an eliminated species changes only the totals, and an event value reads an eliminated species
+    An event on a species x of a total T adds a*(E(x) - x) to T, where a is the coefficient of x in T and E(x) the value
+    of x after the events at that time; as every event value, it is evaluated with the states before the events. An
+    event on an eliminated species changes only the totals, and an eliminated species in an event value is expressed
     through the totals.
     """
     from .conditions import compose_event
@@ -284,7 +289,8 @@ def cq_events(events, totals, cq_info):
 
 
 def check_conserved(totals, f):
-    """InputError for a total whose time derivative under the right-hand sides `f` does not vanish."""
+    """Whether the totals could be checked by SymPy; raises an InputError for a total whose time derivative under the
+    right-hand sides `f` does not vanish."""
     bad = None
     try:
         _, parse = _make_local_parse([f"{k} = {v}" for k, v in f.items()] + [str(v) for v in totals.values()])
@@ -297,16 +303,18 @@ def check_conserved(totals, f):
                 break
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
+        return False
     if bad is not None:
         name, e, d = bad
         raise InputError(
             f"the total {name} = {e} is not conserved: the time derivative under "
             f"the right-hand sides is {str(d).replace('**', '^')}, not zero"
         )
+    return True
 
 
 def _primitive(v):
-    """The integer vector of the direction of the rational vector `v`, coprime entries."""
+    """The integer vector with coprime entries in the direction of the rational vector `v`."""
     v = [Fraction(x) for x in v]
     scale = math.lcm(*(x.denominator for x in v)) if v else 1
     z = [int(x * scale) for x in v]
@@ -330,8 +338,8 @@ def _rref_rows(vectors, n):
 
 
 def _extreme_rays(basis, n):
-    """The extreme rays of the nonnegative vectors in the span of `basis` (independent rows), by the double
-    description method, or None past _RAY_CAP rays."""
+    """The extreme rays of the nonnegative vectors in the span of `basis` (independent rows), by the double description
+    method, or None above _RAY_CAP rays."""
     k = len(basis)
     A = [[basis[i][j] for i in range(k)] for j in range(n)]
     A = [a for a in A if any(a)]
@@ -380,9 +388,10 @@ def _extreme_rays(basis, n):
 
 
 def canonical_laws(vectors, n):
-    """A basis of the span of the conservation laws `vectors` (length n): the nonnegative extreme rays where they
-    span it, few species and small coefficients first, completed by reduced rows; each primitive, of positive
-    sum. Up to ties between species of the same role, the basis does not depend on the order of the species."""
+    """A basis of the span of the conservation laws `vectors` (length n): the nonnegative extreme rays where they span
+    it, ordered by the number of species and the size of the coefficients, completed by reduced rows. Each vector is
+    primitive, with a positive sum, or with sum zero and a positive first entry. Up to ties between species of the same
+    role, a basis of rays does not depend on the order of the species."""
     rows = _rref_rows(vectors, n)
     if not rows:
         return []
@@ -421,7 +430,7 @@ def canonical_laws(vectors, n):
     chosen, ech = [], []
 
     def independent(r):
-        """Whether `r` is outside the span of the chosen laws; the echelon rows `ech` grow with it."""
+        """Whether `r` is outside the span of the chosen laws; an independent `r` is added to the echelon rows `ech`."""
         v = [Fraction(x) for x in r]
         for pc, row in ech:
             if v[pc]:
@@ -468,7 +477,7 @@ def conserved_totals(smatrix, species):
         nz = {}
         for j, x in enumerate(r):
             if x:
-                q = _exact(x)
+                q = Fraction(exact_number(x))
                 nz[j] = QQ(q.numerator, q.denominator)
         if nz:
             rows[i] = nz
@@ -494,7 +503,8 @@ def exact_totals(totals, odes):
     kept = {}
     for name, total in (totals or {}).items():
         try:
-            check_conserved({name: total}, odes)
+            if not check_conserved({name: total}, odes):
+                continue
         except InputError:
             continue
         kept[name] = total
@@ -524,35 +534,50 @@ def conserved_totals_of_odes(odes):
     for v in canonical_laws(vecs, len(states)):
         total = _total_text(states, v)
         try:
-            check_conserved({"total": total}, odes)
+            if not check_conserved({"total": total}, odes):
+                continue
         except InputError:
             continue
         out[f"total{len(out) + 1}"] = total
     return out
 
 
-def _exact(x):
-    """A stoichiometric coefficient as a rational; a float by the shortest decimal."""
-    if isinstance(x, (int, Fraction)):
-        return Fraction(x)
-    if isinstance(x, (float, np.floating)):
-        return Fraction(repr(float(x)))
-    return Fraction(str(x))
+@functools.lru_cache(maxsize=1 << 14)
+def _parsed_rate(text):
+    """(expr, numerator, denominator) of a rate; the last two are None if it is not rational in the symbols."""
+    _, parse = _make_local_parse([text])
+    e = parse(text)
+    if _is_rational_expr(e):
+        c = bounded_cancel(spy.together(e))
+        if c is not None:
+            return (e, *spy.fraction(c))
+    return e, None, None
 
 
-def _expr_is_zero(expr, dead):
-    """Whether `expr` vanishes with the symbols in `dead` at zero, decided exactly; undecided counts as nonzero."""
+@functools.lru_cache(maxsize=1 << 16)
+def _zero_at(text, dead):
+    """_expr_is_zero() of the rate `text` with the symbols of the frozenset `dead` that occur in it set to zero."""
     try:
-        _, parse = _make_local_parse([str(expr)])
-        e = parse(str(expr))
+        e, num, den = _parsed_rate(text)
         at = {x: 0 for x in e.free_symbols if str(x) in dead}
-        if _is_rational_expr(e):
-            num, den = spy.fraction(spy.cancel(spy.together(e)))
+        if num is not None:
             return spy.expand(num.xreplace(at)) == 0 and spy.expand(den.xreplace(at)) != 0
-        return spy.simplify(e.xreplace(at)) == 0
+        return vanishes(e.xreplace(at)) is True
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return False
+
+
+def _expr_is_zero(expr, dead):
+    """Whether `expr` vanishes for zero values of the symbols in `dead`, decided exactly; an undecided expression counts
+    as nonzero."""
+    text = str(expr)
+    try:
+        names = {str(x) for x in _parsed_rate(text)[0].free_symbols}
+    except SYMPY_FAILS as exc:
+        sympy_fail(exc)
+        return False
+    return _zero_at(text, frozenset(names & set(dead)))
 
 
 def _exact_lp(M, c):
@@ -589,16 +614,73 @@ def _exact_lp(M, c):
     return w
 
 
+def _float_vertex(M, rows, c):
+    """The lexicographically smallest minimizer of c.w over M w <= 0, 0 <= w <= 1, over Q; None if none is found."""
+    from scipy.optimize import linprog
+
+    m, n = M.shape
+    cf = np.asarray(c, dtype=float)
+    res = linprog(cf, A_ub=M, b_ub=np.zeros(m), bounds=(0, 1), method="highs-ds")
+    if res.status != 0:
+        return None
+    x, tol = res.x, 1e-7
+    # the lexicographically smallest optimum, so that the vertex does not depend on the solver
+    A = np.vstack([M, cf])
+    b = np.append(np.zeros(m), res.fun + tol * (1 + np.abs(cf).sum()))
+    bounds = [(0.0, 1.0)] * n
+    for j in range(n):
+        if x[j] > tol:
+            r = linprog(np.eye(n)[j], A_ub=A, b_ub=b, bounds=bounds, method="highs-ds")
+            if r.status != 0:
+                return None
+            # the slack of the objective row moves a value by up to that slack
+            x = np.where(r.x < 1e-5, 0.0, np.where(r.x > 1 - 1e-5, 1.0, r.x))
+        bounds[j] = (x[j], x[j])
+    w = [Fraction(0) if v <= tol else Fraction(1) for v in x]
+    free = [j for j, v in enumerate(x) if tol < v < 1 - tol]
+    if free:
+        r = M @ x
+        tight = [i for i in range(m) if abs(r[i]) <= 1e-5 * (1 + np.abs(M[i]).sum())]
+        pos = {j: k for k, j in enumerate(free)}
+        A = flint.fmpq_mat(len(tight), len(free) + 1)
+        for t, i in enumerate(tight):
+            rhs = Fraction(0)
+            for j, a in rows[i]:
+                if j in pos:
+                    A[t, pos[j]] = flint.fmpq(a.numerator, a.denominator)
+                else:
+                    rhs -= a * w[j]
+            A[t, len(free)] = flint.fmpq(rhs.numerator, rhs.denominator)
+        R, rank = A.rref()
+        # a unique solution: the pivots are exactly the columns of the free coordinates
+        if rank != len(free) or any(R[k, k] != 1 for k in range(rank)):
+            return None
+        for k, j in enumerate(free):
+            v = R[k, len(free)]
+            w[j] = Fraction(int(v.p), int(v.q))
+    if any(v < 0 or v > 1 for v in w) or any(sum(a * w[j] for j, a in row) > 0 for row in rows):
+        return None
+    return w
+
+
 def _sink_cluster(M):
-    """(zero, branches): the sole positive-weight reactant of each drained reaction, the reactants where several."""
+    """(zero, branches): the only positive-weight reactant of each drained reaction, or the reactants if there are
+    several."""
+    M = np.asarray(M, dtype=float)
     n_f, n_s = M.shape
     if n_f == 0 or n_s == 0:
         return [], []
-    Mq = [[Fraction(float(a)) for a in row] for row in M]
-    w = _exact_lp(Mq, [sum(row[j] for row in Mq) for j in range(n_s)])
-    flux = [sum(a * x for a, x in zip(row, w)) for row in Mq]
+    rows = [[(int(j), Fraction(float(row[j]))) for j in np.nonzero(row)[0]] for row in M]
+    c = [Fraction(0)] * n_s
+    for row in rows:
+        for j, a in row:
+            c[j] += a
+    w = _float_vertex(M, rows, c)
+    if w is None:
+        w = _exact_lp([[Fraction(float(a)) for a in row] for row in M], c)
+    flux = [sum(a * w[j] for j, a in row) for row in rows]
     # a drained reaction lowers a weight that no reaction raises
-    drained = [[j for j in range(n_s) if w[j] > 0 and Mq[i][j] < 0] for i, f in enumerate(flux) if f < 0]
+    drained = [[j for j, a in row if w[j] > 0 and a < 0] for row, f in zip(rows, flux) if f < 0]
     drained = [r for r in drained if r]
     zero = sorted({r[0] for r in drained if len(r) == 1})
     return zero, [r for r in drained if len(r) > 1 and not set(r) & set(zero)]
@@ -606,7 +688,7 @@ def _sink_cluster(M):
 
 def _one_way(smatrix, rates):
     """The reactions with each net rate whose numerator has terms of both signs split into a forward and a backward
-    reaction, the terms of each sign over the denominator: every rate then runs one way."""
+    reaction, with the terms of each sign over the denominator, so that every rate has one direction."""
     S = np.nan_to_num(np.asarray(smatrix, dtype=float))
     rows, out = [], []
     for i, r in enumerate(rates):
@@ -633,12 +715,20 @@ def _one_way(smatrix, rates):
     return np.asarray(rows, dtype=float).reshape(-1, S.shape[1] if S.ndim == 2 else 0), out
 
 
+@functools.lru_cache(maxsize=8)
+def _one_way_cached(data, shape, rates):
+    """_one_way() of the stoichiometry with bytes `data` and `shape`, cached for repeated calls."""
+    S, out = _one_way(np.frombuffer(data, dtype=float).reshape(shape), rates)
+    S.setflags(write=False)
+    return S, tuple(out)
+
+
 def _zero_states(smatrix, species, rates, forcings):
     """(zero, branches): the states forced to zero at rest with the forcings at zero, and _sink_cluster() branches."""
     S = np.nan_to_num(np.asarray(smatrix, dtype=float))
     if S.size == 0:
         return [], []
-    S, rates = _one_way(S, rates)
+    S, rates = _one_way_cached(S.tobytes(), S.shape, tuple(map(str, rates)))
     vs = [set(get_symbols(r)) for r in rates]
     allv = set().union(*vs) if vs else set()
     dead = [f for f in forcings if f in set(species) | allv]
@@ -676,7 +766,8 @@ def _zero_states(smatrix, species, rates, forcings):
 
 
 def equil_zero_branches(smatrix, species, rates, forcings):
-    """(zero, notes): the forced zeros, then the first reactant of each branch of _zero_states(), a note per choice."""
+    """(zero, notes): the forced zeros, then the first reactant of each branch of _zero_states(), with a note per
+    choice."""
     taken, notes = [], []
     while True:
         zero, br = _zero_states(smatrix, species, rates, list(forcings) + taken)
@@ -690,8 +781,134 @@ def equil_zero_branches(smatrix, species, rates, forcings):
         taken.append(r[0])
 
 
+# branches of the search of no_nonnegative_rest() past which it gives no answer
+_REST_SEARCH_NODES = 5000
+
+
+class _UndecidedError(LimitError):
+    """Raised if the search of no_nonnegative_rest() exceeds the cap on the number of branches."""
+
+
+def _positive_factor(f, species):
+    """Whether `f` is a symbol, a power of a parameter, a nonnegative integer power of a species, or exp()."""
+    if f.is_Symbol or f == 1 or isinstance(f, spy.exp):
+        return True
+    if not (f.is_Pow and f.base.is_Symbol):
+        return False
+    if str(f.base) in species:
+        return f.exp.is_Integer and f.exp > 0
+    return True
+
+
+def _positive_terms(e, positive, species):
+    """The terms of the expanded `e` as frozensets of species; None unless coefficients and symbols are positive."""
+    out = []
+    for t in spy.Add.make_args(spy.expand(e)):
+        if t == 0:
+            continue
+        c, rest = t.as_coeff_Mul()
+        names = {str(s) for s in rest.free_symbols}
+        if not c > 0 or (positive is not True and names - species - positive):
+            return None
+        if not all(_positive_factor(f, species) for f in spy.Mul.make_args(rest)):
+            return None
+        out.append(frozenset(names & species))
+    return out
+
+
+def _signed_balances(smatrix, species, rates, values, positive):
+    """Per species the resting balance terms as (sign, species of the monomial); None unless all rates have this
+    form."""
+    spset = set(species)
+    at = {spy.Symbol(k): model_sympify(v) for k, v in values.items()}
+    terms = {s: [] for s in species}
+    for row, rate in zip(smatrix, rates):
+        try:
+            _, num, den = _parsed_rate(str(rate))
+            if num is None:
+                return None
+            nt = _positive_terms(num.xreplace(at), positive, spset)
+            dt = _positive_terms(den.xreplace(at), positive, spset)
+        except SYMPY_FAILS as exc:
+            sympy_fail(exc)
+            return None
+        if nt is None or dt is None or frozenset() not in dt:
+            return None
+        for s, a in zip(species, row):
+            if a:
+                terms[s] += [(a > 0, m) for m in nt]
+    return terms
+
+
+def no_nonnegative_rest(smatrix, species, rates, forcings, totals, values, positive):
+    """Whether the resting balances of the network provably have no solution with every species nonnegative, at the
+    parameter `values` and any positive values of the symbols `positive` (True: all), with the `forcings` at zero. A
+    total of `totals` whose value in `values` is a nonzero sum of positive terms excludes the species of the total all
+    at zero. False if undecided."""
+    species = [str(s) for s in species]
+    # initial values of species do not hold at rest
+    values = {str(k): str(v) for k, v in dict(values or {}).items() if str(k) not in set(species)}
+    values.update({str(u): "0" for u in forcings})
+    positive = positive if positive is True else {str(p) for p in positive or ()}
+    terms = _signed_balances(smatrix, species, rates, values, positive)
+    if terms is None:
+        return False
+    spset = set(species)
+    held = []
+    for name, expr in (totals or {}).items():
+        try:
+            parts = _positive_terms(model_sympify(str(expr)), positive, spset)
+            val = _positive_terms(model_sympify(values.get(name, name)), positive, spset)
+        except SYMPY_FAILS as exc:
+            sympy_fail(exc)
+            continue
+        if parts and val and all(len(m) == 1 for m in parts) and not any(val):
+            held.append(frozenset().union(*parts))
+
+    def forced(zero):
+        """(zero, disjunction) closed under the sign rule; None if a balance or a total has no solution."""
+        zero = set(zero)
+        while True:
+            new, split = set(), None
+            for s in species:
+                live = [(sg, m) for sg, m in terms[s] if not m & zero]
+                if not live or len({sg for sg, _ in live}) > 1:
+                    continue
+                # nonnegative terms of one sign that sum to zero vanish one by one
+                for _, m in live:
+                    if not m:
+                        return None
+                    if len(m) == 1:
+                        new |= m
+                    elif split is None:
+                        split = sorted(m)
+            if any(t <= zero | new for t in held):
+                return None
+            if not new:
+                return zero, split
+            zero |= new
+
+    nodes = [0]
+
+    def excluded(zero):
+        nodes[0] += 1
+        if nodes[0] > _REST_SEARCH_NODES:
+            raise _UndecidedError
+        r = forced(zero)
+        if r is None:
+            return True
+        zero, split = r
+        return split is not None and all(excluded(zero | {x}) for x in split)
+
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * len(species) + 200))
+    try:
+        return excluded(set())
+    except _UndecidedError:
+        return False
+
+
 def reduced_by_totals(odes, observables, events, totals, eliminated):
-    """The model on the level sets of the conserved `totals`: the species `eliminated` solved through the totals as
+    """The model on the level sets of the conserved `totals`: the species `eliminated` expressed through the totals as
     parameters, and an event on a species of a total changing that total, which becomes a state without dynamics.
     Returns the right-hand sides, the observables (a dict or a list of dicts), the events and the solved species."""
     cq = substitute_cq(totals, dict(odes), list(odes), [], prefer=list(eliminated))

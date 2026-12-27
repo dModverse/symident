@@ -8,7 +8,7 @@ import sympy as spy
 
 from .. import _core
 from ..errors import SYMPY_FAILS, InapplicableError, sympy_fail
-from ..gfp import PRIMES, Pool, invmod, mulmod, rat_recon, rref_modp
+from ..gfp import PRIMES, Pool, invmod, mulmod, rat_recon, rref_extend, rref_modp
 from ..rexpr import sym_sort
 from ..sym.invariants import verify_invariants
 from .expr import eval_batch, red_locals, red_sympify
@@ -82,16 +82,17 @@ def eta_rows(preps, vars_, pt, p):
 
 
 def modular_nullspace(rows_at, n, eval_vars, min_rows=0):
-    """Common nullspace of sampled rows over the engine primes as primitive integer columns, past `min_rows` rows."""
+    """Common nullspace of sampled rows over the engine primes as primitive integer columns, from at least `min_rows`
+    rows."""
     basis_per, pivots_per, n_rows = {}, {}, 0
     nv = len(eval_vars)
     for pi, p in enumerate(PRIMES, start=1):
         pool = Pool()
-        rows = np.zeros((0, n), dtype=np.int64)
+        n_new = 0
         prev, flat = -1, 0
         off, draws = 50 * pi, 0
         chunk = max(1, min(16, n // 8))
-        red = np.zeros((0, n), dtype=np.int64)
+        red, rpiv = np.zeros((0, n), dtype=np.int64), []
         pend = np.zeros((0, n), dtype=np.int64)
         while True:
             pt = dict(zip(eval_vars, [int(x) for x in pool(np.arange(1, nv + 1) + off)]))
@@ -103,25 +104,26 @@ def modular_nullspace(rows_at, n, eval_vars, min_rows=0):
                     break
                 continue
             new = np.asarray(new, dtype=np.int64).reshape(-1, n)
-            rows = np.vstack([rows, new])
+            n_new += new.shape[0]
             pend = np.vstack([pend, new])
-            if pend.shape[0] < chunk and rows.shape[0] <= 4 * n + 20:
+            if pend.shape[0] < chunk and n_new <= 4 * n + 20:
                 continue
-            rr = rref_modp(np.vstack([red, pend]) % p, p)
-            red = rr["R"][: rr["rank"]]
+            red, rpiv = rref_extend(red, rpiv, pend, p)
             pend = np.zeros((0, n), dtype=np.int64)
-            r = rr["rank"]
+            r = len(rpiv)
             if r == n:
                 break
             flat = flat + 1 if r == prev else 0
             prev = r
-            if (flat >= 2 and rows.shape[0] >= min_rows) or rows.shape[0] > max(4 * n + 20, min_rows):
+            if (flat >= 2 and n_new >= min_rows) or n_new > max(4 * n + 20, min_rows):
                 break
-        n_rows = max(n_rows, rows.shape[0])
-        if rows.shape[0] == 0:
+        n_rows = max(n_rows, n_new)
+        if n_new == 0:
             return {"basis": None, "rows": 0}
-        ref = rref_modp(rows % p, p)
-        piv = [int(x) for x in ref["piv"]]
+        if pend.shape[0]:
+            red, rpiv = rref_extend(red, rpiv, pend, p)
+        ref = {"R": red}
+        piv = list(rpiv)
         free = [c for c in range(n) if c not in set(piv)]
         if not free:
             return {"basis": np.zeros((n, 0), dtype=np.int64), "rows": n_rows}
@@ -281,15 +283,30 @@ def poly_invariants(preps, d_poly):
 
     moved = sym_sort(list(dict.fromkeys(v for pr in preps for v in pr["support"])))
     vars_ = sym_sort(list(dict.fromkeys(moved + [v for pr in preps for v in pr["vars"]])))
-    expts = mono_table(len(vars_), int(d_poly))
+    # the ansatz of the largest degree up to d_poly within POLY_CAP unknowns; it holds those of lower degree
+    d_used = int(d_poly)
+    while (
+        d_used >= 1
+        and math.comb(len(vars_) + d_used, d_used) - math.comb(len(vars_) - len(moved) + d_used, d_used) > POLY_CAP
+    ):
+        d_used -= 1
+    if d_used < 1:
+        return {
+            "ok": False,
+            "invariants": [],
+            "cert": f"polynomial stage skipped: degree 1 is over the {POLY_CAP}-unknown budget",
+        }
+    expts = mono_table(len(vars_), d_used)
     mi = [vars_.index(m) for m in moved]
     expts = expts[expts[:, mi].sum(axis=1) > 0]
     N = expts.shape[0]
     if not N:
         return {"ok": False, "invariants": [], "cert": "polynomial stage skipped: empty ansatz"}
     ns = _checked_nullspace(preps, vars_, expts, N)
+    capped = f", lowered from {d_poly} to the {POLY_CAP}-unknown budget" if d_used < int(d_poly) else ""
+    d_poly = d_used
     cert = (
-        f"polynomial stage (degree <= {d_poly}, {N} monomials): exact modular nullspace over "
+        f"polynomial stage (degree <= {d_poly}{capped}, {N} monomials): exact modular nullspace over "
         f"{len(PRIMES)} primes, {ns['rows']} sampling rows" + ns["note"]
     )
     if ns["basis"] is None:
@@ -314,7 +331,7 @@ def poly_invariants(preps, d_poly):
 
 
 def _checked_nullspace(preps, vars_, expts, N):
-    """The sampled nullspace with every basis vector checked exactly as an invariant; `note` says what was left out."""
+    """The sampled nullspace with every basis vector checked exactly as an invariant; `note` states what was omitted."""
     ns = modular_nullspace(_rows_mono(preps, vars_, expts), N, vars_)
     ns["note"] = ""
     for attempt in range(2):
@@ -344,6 +361,8 @@ def _checked_nullspace(preps, vars_, expts, N):
 
 
 RATIONAL_CAP = 700
+# unknowns of the polynomial ansatz; past it the degree is lowered
+POLY_CAP = 2000
 
 
 def rational_invariants(preps, d_poly):
@@ -381,6 +400,10 @@ def rational_invariants(preps, d_poly):
             "component (no usable denominator)"
         )
     moved_idx = [vars_.index(m) for m in moved]
+    nv, d = len(vars_), int(d_poly)
+    N = math.comb(nv + d, d) - math.comb(nv - len(moved) + d, d) + len(den_c) * math.comb(nv - 1 + d, d)
+    if N > RATIONAL_CAP:
+        return skip(f"rational stage skipped ({N} Laurent monomials over the {RATIONAL_CAP}-unknown budget)")
     T0 = mono_table(len(vars_), int(d_poly))
     keep0 = T0[:, moved_idx].sum(axis=1) > 0
     laur = []

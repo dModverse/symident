@@ -1,5 +1,5 @@
-// Python bindings of the kernel: arguments are converted to plain C++ values while the GIL
-// is held, the kernel runs without it, the result is converted back.
+// Python bindings of the kernel: arguments are converted to plain C++ values under the GIL, the
+// kernel runs without the GIL, and the result is converted back.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>

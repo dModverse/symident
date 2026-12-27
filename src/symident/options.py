@@ -20,67 +20,77 @@ def reconst_control(
     perprime_min_primes=3,
     homotopy=True,
     homotopy_degree=4,
+    homotopy_work=30000,
     seed=0,
     exact_proof=True,
     degree_cap_max=8,
-    exact_work_cap=500000,
+    exact_work_cap=1000000,
     input_jet_order=0,
 ):
-    """Saturation and closed-form reconstruction settings.
+    """Settings of the saturation and the closed-form reconstruction.
 
     Parameters
     ----------
     relevance_cap : int
-        Coordinates in one entry for the dense fit; wider entries use sparse interpolation.
+        Maximum number of coordinates in one entry for the dense fit; wider entries are fitted by
+        sparse interpolation.
     relevance_cap_dir : int
-        Coordinates in one direction; a wider one is reported by the support. The narrow route, which samples
-        the kernel on the support of the direction alone, bounds each entry only where the model has no event
-        gaps, resting states or unknown inputs.
+        Maximum number of coordinates in one direction; a wider direction is reported by the
+        support. For the forward route of resting states the cap is at least 48. The narrow route,
+        which samples the kernel on the support of the direction alone, bounds each entry only where
+        the model has no event gaps, resting states or unknown inputs.
     relevance_cap_sparse : int
-        Coordinates in one entry for the sparse fit; a wider entry is reported by the support of the direction.
+        Maximum number of coordinates in one entry for the sparse fit; a wider entry is reported by
+        the support of the direction.
     degree_cap : int
         Total degree bound of the dense rational fit.
     degree_cap_max : int
-        Total degree up to which an entry past `degree_cap` is probed along lines, doubling
-        the bound, and fitted at the degree found.
+        Total degree up to which an entry past `degree_cap` is probed along lines, doubling the
+        bound, and fitted at the degree determined.
     sample_slack : int
-        Samples beyond the minimum of the fit.
+        Number of samples beyond the minimum required for the fit.
     probe_retries : int
-        Retries of the relevance probe when a perturbation changes the pivots.
+        Number of repetitions of the relevance probe when a perturbation changes the pivots.
     laurent_deg_num, laurent_deg_den : int
         Numerator degree and monomial denominator degree of the sparse Laurent fit.
     laurent_cand_cap : int
-        Candidate monomials of the Laurent and general sparse fits.
+        Maximum number of candidate monomials of the Laurent and general sparse fits.
     term_cap : int
-        Terms of a sparse entry.
+        Maximum number of terms of a sparse entry.
     general_deg_num, general_deg_den : int
         Numerator and denominator degree of the general sparse rational fit.
     gap_order_cap : int
-        Highest order of the power series in the time between events; reaching it is an
-        entry in ``info["limits"]``. Curve samples of resting conditions start at this
-        order and double it, up to four times, where a kernel at eps = 1 needs more.
+        Highest order of the power series in the time between events; if it is reached, an entry is
+        added to ``info["limits"]``. Curve samples of resting conditions start at this order, which
+        is doubled at most twice where a kernel at eps = 1 requires a higher order.
     minsupport_cand_cap : int
-        Column subsets searched for directions with small support.
+        Maximum number of column subsets searched for directions with small support.
     perprime_cap : int
-        Samples per prime for the reconstruction under a steady state.
+        Maximum number of samples per prime for the reconstruction under a steady state.
     perprime_min_primes : int
-        Primes with samples for a reconstruction under a steady state.
+        Minimum number of primes with samples for a reconstruction under a steady state.
     homotopy : bool
-        Whether directions still open are fitted along parameter lines as a last route.
+        Whether the remaining open directions are fitted along parameter lines as the last route.
     homotopy_degree : int
         Total degree bound of the entries fitted by the homotopy route.
+    homotopy_work : int
+        Work cap of the homotopy route, in series columns: the cost of each line is the order of the
+        series times the columns of the kernel. If the cap is reached, the directions without a
+        closed form at that point remain open and an entry is added to ``info["limits"]``.
     seed : int
-        Seed of the random choices: sample points and the order of trials. The same seed
-        and model give the same result.
+        Seed of the random choices: sample points and the order of trials. The same seed and model
+        yield the same result.
     exact_proof : bool
-        Whether closed forms that no route proved over Q are proven through the fields of
-        each regime; this runs a detection per regime unless the field route already did.
+        Whether closed forms not proven over Q by any route are proven through the fields of each
+        regime; this requires a detection per regime unless the field route has already performed
+        it.
     exact_work_cap : float
-        Work budget of those detections, regimes times coordinates times tape length; past it
-        the proof is skipped and listed in `info["limits"]`.
+        Work budget of those detections, regimes times coordinates times tape length; beyond it the
+        proof is omitted and listed in `info["limits"]`.
     input_jet_order : int
-        Jets per unknown input, the input and the time derivatives of the input; 0 chooses them from the
-        model and lengthens them while the Lie order reaches past them.
+        Number of jets per unknown or known input, that is, the input and the time derivatives of
+        the input. With 0 the number is determined from the model and increased while the Lie order
+        exceeds it.
 
     Returns
     -------
@@ -104,6 +114,7 @@ def reconst_control(
         and perprime_cap >= 1
         and perprime_min_primes >= 2
         and homotopy_degree >= 1
+        and homotopy_work >= 1
         and degree_cap_max >= 0
         and exact_work_cap > 0
         and input_jet_order >= 0
@@ -128,6 +139,7 @@ def reconst_control(
         "perprime_min_primes": int(perprime_min_primes),
         "homotopy": bool(homotopy),
         "homotopy_degree": int(homotopy_degree),
+        "homotopy_work": int(homotopy_work),
         "seed": int(seed),
         "exact_proof": bool(exact_proof),
         "degree_cap_max": int(max(degree_cap, degree_cap_max)),

@@ -15,7 +15,7 @@ from ..sym.linalg import exact_int_kernel
 
 
 def red_coordinates(obj):
-    """The coordinates of the detection result, else those moved by some direction, with a warning."""
+    """The coordinates of the detection result, else those changed by some direction, with a warning."""
     co = obj["info"].get("coordinates")
     if co:
         return [str(c) for c in co]
@@ -32,7 +32,7 @@ def coords_of(d):
 
 
 def weight_rows(syms):
-    """Integer weight rows of the scalings; symbolic weights are listed apart."""
+    """Integer weight rows of the scalings; symbolic weights are listed separately."""
     rows, symbolic, wlist = [], [], []
     for i, d in enumerate(syms):
         if not (d.get("type") == "scaling" and d.get("weights") is not None):
@@ -100,7 +100,8 @@ def mono_string(a, vars_):
 
 
 def scaling_fixed(W, cols, fixed):
-    """The scalings of `W` that leave `fixed` unmoved, the count removed, redundant fixed coordinates, combinations."""
+    """The scalings of `W` that do not change `fixed`, the number of scalings removed, the redundant fixed
+    coordinates and the combinations."""
     S = [c for c in fixed if c in cols]
     k = W.shape[0]
     if not S:
@@ -135,6 +136,85 @@ def certify_transversal(W, cols, T):
     return Mr
 
 
+def _lattice_basis(W):
+    """Columns that span the integer lattice of the columns of `W`, which has full row rank, in triangular form."""
+    cols, basis = [[int(x) for x in c] for c in W.T], []
+    for r in range(W.shape[0]):
+        while True:
+            use = sorted((c for c in cols if c[r]), key=lambda c: abs(c[r]))
+            if len(use) <= 1:
+                break
+            p = use[0]
+            for c in use[1:]:
+                q = c[r] // p[r]
+                c[:] = [x - q * y for x, y in zip(c, p)]
+        if not use:
+            return None
+        basis.append(use[0])
+        cols = [c for c in cols if c is not use[0] and any(c)]
+    return basis
+
+
+def _quotient(vecs, c):
+    """The integer vectors `vecs` modulo the primitive vector `c`, in one dimension less."""
+    c, vecs = list(c), [list(v) for v in vecs]
+    while sum(1 for x in c if x) > 1:
+        i = min((j for j, x in enumerate(c) if x), key=lambda j: abs(c[j]))
+        for j in range(len(c)):
+            if j != i and c[j]:
+                q = c[j] // c[i]
+                c[j] -= q * c[i]
+                for v in vecs:
+                    v[j] -= q * v[i]
+    i = next(j for j, x in enumerate(c) if x)
+    return [tuple(v[:i] + v[i + 1 :]) for v in vecs]
+
+
+SEARCH_CAP = 20000
+
+
+def integer_transversal(W, cols, names):
+    """Columns among `names` that span the integer lattice of all columns of `W`, or None; at most SEARCH_CAP steps."""
+    basis = _lattice_basis(W)
+    if basis is None:
+        return None
+    # coordinates in the triangular basis, by forward substitution
+    coords = {}
+    for n in names:
+        v, x = [int(e) for e in W[:, cols.index(n)]], []
+        for r, b in enumerate(basis):
+            q = v[r] // b[r]
+            x.append(q)
+            v = [e - q * f for e, f in zip(v, b)]
+        coords[n] = tuple(x)
+    failed, steps = set(), 0
+
+    def search(vecs):
+        nonlocal steps
+        if vecs and not vecs[0][1]:
+            return []
+        # vectors that agree up to the sign span the same lattice with the rest
+        first = {}
+        for n, v in vecs:
+            if math.gcd(*v) == 1:
+                first.setdefault(max(v, tuple(-x for x in v)), n)
+        key = frozenset(first)
+        if key in failed:
+            return None
+        for v, n in first.items():
+            steps += 1
+            if steps > SEARCH_CAP:
+                return None
+            rest = [(m, w) for m, w in vecs if m != n]
+            T = search(list(zip([m for m, _ in rest], _quotient([w for _, w in rest], v)))) if len(v) > 1 else []
+            if T is not None:
+                return [n, *T]
+        failed.add(key)
+        return None
+
+    return search(list(coords.items()))
+
+
 def _signed_coordinates(names):
     """The coordinates among `names` outside the declared positive set."""
     from .sign import positive_set
@@ -144,7 +224,7 @@ def _signed_coordinates(names):
 
 
 def transversal(Wres, cols, fixed, allowed=None):
-    """A certified transversal, the family of valid transversals and the survivor meanings."""
+    """A certified transversal, the family of valid transversals and the meanings of the remaining coordinates."""
     k = Wres.shape[0]
     supp = [c for j, c in enumerate(cols) if np.any(Wres[:, j] != 0) and c not in set(fixed)]
     supp_all = list(supp)
@@ -181,10 +261,14 @@ def transversal(Wres, cols, fixed, allowed=None):
                 break
             if rank_modp(Wres[:, [cols.index(t) for t in T + [cn]]]) > len(T):
                 T.append(cn)
-        if len(T) == k:
-            M = certify_transversal(Wres, cols, T)
+        M = certify_transversal(Wres, cols, T)
+        for names in ([c for c in ordc if c not in signed], ordc):
             if M is not None:
-                out["T"], out["M"] = T, M
+                break
+            T = integer_transversal(Wres, cols, names)
+            M = certify_transversal(Wres, cols, T) if T else None
+        if M is not None:
+            out["T"], out["M"] = T, M
         ref = rref_modp(Wres[:, [cols.index(c) for c in supp]] % PRIMES[0], PRIMES[0])
         out["matroid"] = [[supp[j] for j in np.nonzero(ref["R"][r])[0]] for r in range(ref["rank"])]
     if out["T"] is not None:

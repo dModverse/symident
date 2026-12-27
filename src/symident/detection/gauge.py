@@ -1,4 +1,4 @@
-"""Gauge choice: one coordinate per scaling fixed, chosen so the general directions stay narrow."""
+"""Gauge choice: one fixed coordinate per scaling, chosen such that the general directions have small supports."""
 
 import fnmatch
 import time
@@ -11,7 +11,7 @@ from ..rexpr import eval_numeric
 
 
 def _settled(info):
-    """Whether the rank is proven, or the invariant fields hold the kernel at every order."""
+    """Whether the rank is proven, or the invariant fields establish the kernel at every order."""
     return info.get("rank_proven") is not None or info.get("rank_fields") is not None
 
 
@@ -43,7 +43,7 @@ def outside_span(W, chosen_idx):
 
 
 def gauge_shape(kernel, coords, count=None):
-    """The coordinates each remaining kernel direction moves, as a function of the fixed set."""
+    """The number of coordinates moved by each remaining kernel direction, as a function of the fixed set, or None."""
     if kernel is None or kernel.get("N") is None or not np.asarray(kernel["N"]).size:
         return None
     if not all(c in kernel["coords"] for c in coords):
@@ -74,7 +74,7 @@ def _coords_of(d):
 
 
 def gauge_suggest(syms, kernel, coordinates, fixed=()):
-    """The suggested scaling gauge and the plain choice, with the sizes of the general directions each leaves."""
+    """The suggested scaling gauge and the plain choice, with the resulting sizes of the general directions for both."""
     scal = [d for d in syms if d["type"] == "scaling"]
     gen = [d for d in syms if d["type"] != "scaling"]
     if not scal or not gen:
@@ -141,7 +141,7 @@ def choose_gauge(scal, pref, avoid=(), fixed=(), kernel=None):
 
 
 def gauged_detection(args, pref, fixed, reconstruct):
-    """Scalings first, then the general directions in a gauge of the scalings."""
+    """Detect the scalings first, then the general directions in a gauge of the scalings."""
     from .core import symmetry_detection
 
     args = dict(args, gauge_preference=False)
@@ -210,7 +210,9 @@ def gauged_detection(args, pref, fixed, reconstruct):
         # the second pass reconstructs the general directions: the proofs, attempts and bound of the pass
         res["info"]["attempts"] = s2["info"].get("attempts") or []
         res["info"]["proof"] = list(s1info.get("proof") or []) + list(s2["info"].get("proof") or [])
-        res["info"]["bound"] = _joint_bound(s1info.get("bound"), s2["info"].get("bound"))
+        res["info"]["closed_form_bound"] = _joint_bound(
+            s1info.get("closed_form_bound"), s2["info"].get("closed_form_bound")
+        )
         if not s1info.get("lie_certified") and not _settled(s1info):
             res["rank"] = int(s2["rank"])
             res["identifiable"] = res["rank"] == res["dim"]
@@ -226,13 +228,13 @@ def gauged_detection(args, pref, fixed, reconstruct):
             res["info"]["rank_fields"] = int(s2["info"]["rank_fields"] + len(scal))
             res["info"]["rank_fields_bound"] = s2["info"].get("rank_fields_bound")
     res["gauge"] = gauge
-    res["info"]["settings"] = dict(res["info"]["settings"], gauge_preference=pref)
-    res["info"]["elapsed"] = time.monotonic() - t0
+    res["info"]["settings"] = dict(res["info"]["settings"], gauge="auto" if pref is None else pref)
+    res["info"]["seconds"] = time.monotonic() - t0
     return res
 
 
 def _joint_bound(b1, b2):
-    """The bound of the closed forms of both passes: the sum of the probabilities, or why one has none."""
+    """The bound of the closed forms of both passes: the sum of the probabilities, or the reason why one has none."""
     if b1 is None or b2 is None:
         return b2 if b1 is None else b1
     for b in (b1, b2):

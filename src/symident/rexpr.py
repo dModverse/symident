@@ -2,7 +2,9 @@
 
 import functools
 import math
+import numbers
 import re
+from fractions import Fraction
 
 from .errors import SYMPY_FAILS, InapplicableError
 
@@ -75,6 +77,64 @@ def _as_list(x):
     return list(x)
 
 
+def exact_numbers(expr):
+    """`expr` with every decimal literal written as the fraction it denotes, so that every parse of the expression is
+    exact."""
+    s = str(expr)
+    if not _DECIMAL.search(s):
+        return s
+    out, pos = [], 0
+    while pos < len(s):
+        m = _TOKEN.match(s, pos)
+        if m is None:
+            return s
+        text = m.group(0)
+        if m.lastgroup == "num" and not text.lower().startswith("0x") and _DECIMAL.search(text):
+            text = fraction_text(Fraction(text.rstrip("L")))
+        out.append(text)
+        pos = m.end()
+    return "".join(out)
+
+
+def fraction_text(q):
+    """A Fraction as an integer or a parenthesized quotient of integers."""
+    return str(q.numerator) if q.denominator == 1 else f"({q.numerator}/{q.denominator})"
+
+
+def exact_number(x):
+    """A finite number or numeric string as an int or Fraction, a float by the shortest decimal that represents it;
+    other values unchanged."""
+    if x is None or isinstance(x, bool):
+        return x
+    if isinstance(x, numbers.Integral):
+        return int(x)
+    if isinstance(x, Fraction):
+        return x
+    if getattr(x, "is_Rational", False):
+        return Fraction(int(x.p), int(x.q))
+    if isinstance(x, numbers.Real):
+        x = float(x)
+        return Fraction(repr(x)) if math.isfinite(x) else x
+    if isinstance(x, str) and is_number(x) and x.strip() not in ("Inf", "-Inf"):
+        s = x.strip()
+        q = _ratio(s)
+        return Fraction(s) if q is None else q
+    return x
+
+
+def exact_text(x):
+    """An expression or number as a string with every decimal literal and float written as the fraction it denotes;
+    None and booleans unchanged."""
+    if isinstance(x, str):
+        return exact_numbers(x)
+    q = exact_number(x)
+    return fraction_text(Fraction(q)) if isinstance(q, (int, Fraction)) else q
+
+
+_RATIO = re.compile(r"([+-]?\d+)\s*/\s*([1-9]\d*)")
+_DECIMAL = re.compile(r"[\d.][eE.]|\.\d")
+
+
 def get_symbols(exprs):
     """Symbols of the expressions in order of first appearance (cOde::getSymbols)."""
     seen = {}
@@ -88,7 +148,7 @@ def get_symbols(exprs):
 
 
 def _atomic(text):
-    """Whether `text` binds as one operand: a symbol, an unsigned number, a call or a parenthesized group."""
+    """Whether `text` forms a single operand: a symbol, an unsigned number, a call or a parenthesized group."""
     toks = tokens(text)
     if len(toks) == 1:
         return toks[0][0] in ("sym", "num")
@@ -116,7 +176,7 @@ def _replace_one(expr, table, bare):
 
 
 def replace_symbols(what, by, x):
-    """Replace tokens named in `what` by `by`, a compound replacement in parentheses; shape is kept."""
+    """Replace tokens named in `what` by `by`, a compound replacement in parentheses; the shape is preserved."""
     what = [str(w) for w in _as_list(what)]
     by = [str(b) for b in _as_list(by)]
     if not what:
@@ -148,7 +208,7 @@ def subst(keys, vals):
 
 
 def eqn_lines(e):
-    """`name = rhs` lines from a dict, the form the engine entry points read."""
+    """`name = rhs` lines from a dict, the form read by the engine entry points."""
     if not e:
         return None
     return [f"{k} = {v}" for k, v in e.items()]
@@ -158,16 +218,30 @@ _FREE_EXP = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s*\^\s*(?![0-9])")
 
 
 def free_exponent_bases(exprs, states):
-    """States that are the base of a free exponent (`C3` in `C3^nhill`)."""
+    """States that are the base of a free exponent (`C3` in `C3^nhill`), also inside a bracketed base
+    (`(C3/v)^nhill`)."""
     exprs = _as_list(exprs)
     if not exprs or not states:
         return []
     bases = []
     for e in exprs:
-        for m in _FREE_EXP.finditer(str(e).replace("**", "^")):
+        text = str(e).replace("**", "^")
+        for m in _FREE_EXP.finditer(text):
             b = re.sub(r"\s*\^.*$", "", m.group(0))
             if b not in bases:
                 bases.append(b)
+        if ")^" in text.replace(" ", ""):
+            import sympy as spy
+
+            from .sym.parse import model_sympify
+
+            try:
+                pows = model_sympify(text).atoms(spy.Pow)
+            except SYMPY_FAILS:
+                continue
+            for pw in pows:
+                if not pw.exp.is_number:
+                    bases += sorted({str(x) for x in pw.base.free_symbols} - set(bases))
     st = set(states)
     return [b for b in bases if b in st]
 
@@ -229,10 +303,24 @@ def eval_numeric(expr, env=None):
         return None
 
 
+def _ratio(s):
+    """The Fraction of a quotient of integers such as ``3/2`` or ``-(3/2)``, else None."""
+    t = s[1:].lstrip() if s[:1] in "+-" else s
+    if t[:1] == "(" and t[-1:] == ")":
+        t = t[1:-1].strip()
+    m = _RATIO.fullmatch(t)
+    if m is None:
+        return None
+    q = Fraction(int(m.group(1)), int(m.group(2)))
+    return -q if s[:1] == "-" else q
+
+
 def is_number(x):
-    """Whether the string parses as an R number (as.numeric() is not NA)."""
-    if isinstance(x, (int, float)) and not isinstance(x, bool):
+    """Whether the string parses as an R number (as.numeric() is not NA) or is a quotient of integers."""
+    if isinstance(x, numbers.Real) and not isinstance(x, bool):
         return not math.isnan(x)
+    if isinstance(x, str) and _ratio(x.strip()) is not None:
+        return True
     try:
         s = str(x).strip()
         if s in ("Inf", "-Inf"):
@@ -252,7 +340,8 @@ def as_number(x):
         return math.inf
     if s == "-Inf":
         return -math.inf
-    return float(s)
+    q = _ratio(s)
+    return float(s) if q is None else float(q)
 
 
 def sym_sort(x):

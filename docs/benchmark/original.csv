@@ -1,0 +1,37 @@
+Model,States,Conditions,Rank,Status,Directions,General,Levels,Reduced,Seconds
+:doc:`Alkan_SciSignal2018 <benchmark/original/Alkan_SciSignal2018>`,36,73,44 / 44,proven,0,0,\-,\-,3.9
+:doc:`Armistead_CellDeathDis2024 <benchmark/original/Armistead_CellDeathDis2024>`,4,2,10 / 10,proven,0,0,\-,\-,0.1
+:doc:`Bachmann_MSB2011 <benchmark/original/Bachmann_MSB2011>`,25,36,100 / 101,proven,1,0,1 exact,1 of 1,7.6
+:doc:`Becker_Science2010 <benchmark/original/Becker_Science2010>`,6,13,12 / 12,proven,0,0,\-,\-,0.2
+:doc:`Beer_MolBioSystems2014 <benchmark/original/Beer_MolBioSystems2014>`,4,19,70 / 70,proven,0,0,\-,\-,1.7
+:doc:`Bertozzi_PNAS2020 <benchmark/original/Bertozzi_PNAS2020>`,3,2,6 / 6,proven,0,0,\-,\-,0.1
+:doc:`Blasi_CellSystems2016 <benchmark/original/Blasi_CellSystems2016>`,16,1,8 / 8,proven,0,0,\-,\-,3.5
+:doc:`Boehm_JProteomeRes2014 <benchmark/original/Boehm_JProteomeRes2014>`,8,1,6 / 6,proven,0,0,\-,\-,0.1
+:doc:`Borghans_BiophysChem1997 <benchmark/original/Borghans_BiophysChem1997>`,3,1,18 / 22,proven,4,2,4 exact,4 of 4,25
+:doc:`Brannmark_JBC2010 <benchmark/original/Brannmark_JBC2010>`,13,8,18 / 18,proven,0,0,\-,\-,2.0
+:doc:`Bruno_JExpBot2016 <benchmark/original/Bruno_JExpBot2016>`,7,6,13 / 13,proven,0,0,\-,\-,0.1
+:doc:`Chen_MSB2009 <benchmark/original/Chen_MSB2009>`,413,4,146 / 146,proven,0,0,\-,\-,1525
+:doc:`Elowitz_Nature2000 <benchmark/original/Elowitz_Nature2000>`,8,1,17 / 20,proven,3,0,3 exact,3 of 3,2.8
+:doc:`Fiedler_BMCSystBiol2016 <benchmark/original/Fiedler_BMCSystBiol2016>`,6,3,20 / 20,proven,0,0,\-,\-,0.5
+:doc:`Fujita_SciSignal2010 <benchmark/original/Fujita_SciSignal2010>`,10,6,19 / 19,proven,0,0,\-,\-,0.2
+:doc:`Giordano_Nature2020 <benchmark/original/Giordano_Nature2020>`,38,1,43 / 43,proven,0,0,\-,\-,7.2
+:doc:`Isensee_JCB2018 <benchmark/original/Isensee_JCB2018>`,35,123,41 / 43,proven,2,0,2 exact,2 of 2,25
+:doc:`Kok_MSB2020 <benchmark/original/Kok_MSB2020>`,41,25,85 / 85,proven,0,0,\-,\-,4.3
+:doc:`Lang_PLOSComputBiol2024 <benchmark/original/Lang_PLOSComputBiol2024>`,120,1,266 / 273,proven,7,0,7 exact,7 of 7,12
+:doc:`Laske_PLOSComputBiol2019 <benchmark/original/Laske_PLOSComputBiol2019>`,34,3,8 / 8,proven,0,0,\-,\-,1.2
+:doc:`Liu_IFACPapersOnLine2025 <benchmark/original/Liu_IFACPapersOnLine2025>`,7,2,7 / 7,proven,0,0,\-,\-,0.4
+:doc:`Lucarelli_CellSystems2018 <benchmark/original/Lucarelli_CellSystems2018>`,25,16,72 / 72,proven,0,0,\-,\-,1.0
+:doc:`Merkle_JAK2STAT5_PCB2016 <benchmark/original/Merkle_JAK2STAT5_PCB2016>`,23,106,174 / 176,proven,2,1,2 exact,2 of 2,337
+:doc:`Okuonghae_ChaosSolitonsFractals2020 <benchmark/original/Okuonghae_ChaosSolitonsFractals2020>`,8,1,14 / 14,proven,0,0,\-,\-,0.1
+:doc:`Oliveira_NatCommun2021 <benchmark/original/Oliveira_NatCommun2021>`,9,1,10 / 11,proven,1,1,1 exact,1 of 1,316
+:doc:`Perelson_Science1996 <benchmark/original/Perelson_Science1996>`,4,1,2 / 2,proven,0,0,\-,\-,0.0
+:doc:`Rahman_MBS2016 <benchmark/original/Rahman_MBS2016>`,7,1,9 / 9,proven,0,0,\-,\-,0.2
+:doc:`Raia_CancerResearch2011 <benchmark/original/Raia_CancerResearch2011>`,14,4,21 / 23,proven,2,0,2 exact,2 of 2,0.8
+:doc:`Raimundez_PCB2020 <benchmark/original/Raimundez_PCB2020>`,21,170,128 / 134,verified,6,2,6 exact,6 of 6,160
+:doc:`SalazarCavazos_MBoC2020 <benchmark/original/SalazarCavazos_MBoC2020>`,75,4,6 / 6,proven,0,0,\-,\-,4.3
+:doc:`Schwen_PONE2014 <benchmark/original/Schwen_PONE2014>`,11,19,28 / 28,proven,0,0,\-,\-,0.4
+:doc:`Sneyd_PNAS2002 <benchmark/original/Sneyd_PNAS2002>`,6,9,12 / 14,proven,2,2,2 exact,2 of 2,7.8
+:doc:`Swameye_PNAS2003 <benchmark/original/Swameye_PNAS2003>`,9,1,13 / 13,proven,0,0,\-,\-,34
+:doc:`Weber_BMC2015 <benchmark/original/Weber_BMC2015>`,15,2,31 / 31,proven,0,0,\-,\-,3.1
+:doc:`Zhao_QuantBiol2020 <benchmark/original/Zhao_QuantBiol2020>`,4,7,21 / 21,proven,0,0,\-,\-,0.3
+:doc:`Zheng_PNAS2012 <benchmark/original/Zheng_PNAS2012>`,16,1,45 / 45,proven,0,0,\-,\-,3.7

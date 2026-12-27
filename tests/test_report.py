@@ -2,9 +2,9 @@
 
 from symident import report
 
-SCAL = {"type": "scaling", "generator": {"x": "x", "s": "-s"}}
-GEN = {"type": "general", "generator": {"k1": "k1*k2 - 1.5e-3*k1", "k2": "-(a - b)*k2"}, "route": "quadrature"}
-SUPP = {"type": "general", "generator": None, "support": ["a", "b"], "reason": "too large"}
+SCAL = {"weights": {"x": "1", "s": "-1"}, "generator": {"x": "x", "s": "-s"}}
+GEN = {"generator": {"k1": "k1*k2 - 1.5e-3*k1", "k2": "-(a - b)*k2"}, "route": "quadrature"}
+SUPP = {"generator": None, "support": ["a", "b"], "reason": "too large"}
 
 
 def res(syms, **kw):
@@ -78,7 +78,7 @@ def test_summary_computation_lines():
         "switching": {"surfaces": ["c - x = 0"], "regimes": [[1], [-1]], "excluded": [[0]]},
         "settings": {"reconstruct": True, "verify": True},
         "verification": {"ok": False, "reason": "r"},
-        "elapsed": 1.25,
+        "seconds": 1.25,
         "gauge_suggestion": {"gauge": ["k"], "sizes": [2], "plain": ["s"], "plain_sizes": [4]},
     }
     out = report.summary_lines(res([SCAL], info=info), width=80)
@@ -86,7 +86,7 @@ def test_summary_computation_lines():
     assert comp == [
         "  Lie order 3 (gap order 0), set by condition 2",
         "  saturation: certified except condition 1, 3 (rank bound not reached)",
-        "  gauge: fixing k leaves the general directions on 2 coordinates (s: up to 4); gauge=None takes it",
+        "  gauge: fixing k leaves the general directions on 2 coordinates (s: up to 4); gauge='auto' takes it",
         "  2 conditions, 3 segments",
         "  switches: 1 surface, 2 regimes, 1 excluded sign pattern (info['switching']); a direction is free "
         "only where it is free in every allowed regime, from any point of a switching surface",
@@ -114,7 +114,7 @@ def test_summary_saturation_and_guard_variants():
     assert comp(lie_plateau=2) == ["  saturation: provisional (plateau 2, no rank bound reached)"]
     assert comp(verification={"ok": True, "reason": "ok"}) == ["  saturation guard: PASSED (ok)"]
     assert comp(verification={}) == ["  saturation guard: inconclusive (unavailable)"]
-    assert comp(elapsed=0.01) == []
+    assert comp(seconds=0.01) == []
 
 
 def test_reduction_verdict():
@@ -140,7 +140,8 @@ SEC = {
     "blocks": [
         {
             "labels": ["X₁"],
-            "type": "scaling",
+            "kind": "scaling",
+            "weighted": True,
             "status": "reduced",
             "support": ["K", "P"],
             "transversal": ["P"],
@@ -148,7 +149,8 @@ SEC = {
         },
         {
             "labels": ["X₂"],
-            "type": "curved",
+            "kind": "curved",
+            "weighted": False,
             "status": "reduced",
             "support": ["kL", "kS"],
             "face": True,
@@ -159,7 +161,8 @@ SEC = {
         },
         {
             "labels": ["X₃"],
-            "type": "curved",
+            "kind": "curved",
+            "weighted": False,
             "status": "reduced",
             "support": ["c", "k"],
             "face": False,
@@ -171,7 +174,8 @@ SEC = {
         },
         {
             "labels": ["X₄"],
-            "type": "curved",
+            "kind": "curved",
+            "weighted": False,
             "status": "reduced",
             "support": ["a", "b"],
             "face": False,
@@ -206,7 +210,8 @@ def test_sections_short_list_the_equations_and_point_to_the_details():
 def test_a_section_of_several_generators_is_explained_by_its_proof():
     b = {
         "labels": ["X₁", "X₂"],
-        "type": "curved",
+        "kind": "curved",
+        "weighted": False,
         "status": "reduced",
         "support": ["a", "b", "c"],
         "face": False,
@@ -240,10 +245,10 @@ def test_sections_detailed_explain_each_choice():
 
 
 def test_a_rank_that_is_not_proven_names_what_it_rests_on():
-    pj = {"status": "verified", "of": "the unknown inputs", "probability": 1e-8}
+    pj = {"status": "verified", "of": "the unknown inputs", "error_bound": 1e-8}
     rs = {
         "status": "verified",
-        "probability": 1e-8,
+        "error_bound": 1e-8,
         "why": "full rank at a point; the rank modulo the unknown inputs holds at a random point modulo a prime",
     }
     info = {"engine": "modular", "settings": {}, "rank_status": rs, "projection": pj}
@@ -253,6 +258,6 @@ def test_a_rank_that_is_not_proven_names_what_it_rests_on():
     closed = dict(rs, why="every direction is closed and lies in the kernel; " + rs["why"])
     line = report.result_lines(res([SCAL], info=dict(info, rank_status=closed)), width=200)[1]
     assert "unless a verified closed form is wrong or the columns of the unknown inputs drop rank" in line
-    low = {"status": "lower bound", "probability": None, "why": "the rank modulo the unknown inputs differs"}
+    low = {"status": "lower bound", "error_bound": None, "why": "the rank modulo the unknown inputs differs"}
     line = report.result_lines(res([], rank=5, info=dict(info, rank_status=low)), width=200)[1]
     assert line.endswith("the full rank may hold at this point only.")

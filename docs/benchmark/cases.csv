@@ -1,0 +1,54 @@
+Case,States,Conditions,Rank,Status,Directions,General,Levels,Reduced,Seconds
+:doc:`Arabidopsis generic <benchmark/rb/Arabidopsis_generic>`,7,1,32 / 35,proven,3,0,3 exact,3 of 3,2.8
+:doc:`Arabidopsis ics <benchmark/rb/Arabidopsis_ics>`,7,1,25 / 28,proven,3,0,3 exact,3 of 3,3.3
+:doc:`Arabidopsis fitted_trivial <benchmark/rb/Arabidopsis_fitted_trivial>`,8,1,32 / 37,proven,5,0,5 exact,5 of 5,2.7
+:doc:`BIG generic <benchmark/rb/BIG_generic>`,3,1,6 / 8,proven,2,0,2 exact,2 of 2,1.7
+:doc:`BIG fitted_equilibrate <benchmark/rb/BIG_fitted_equilibrate>`,1,2,2 / 6,proven,4,0,4 exact,4 of 4,2.1
+:doc:`C2Ma generic <benchmark/rb/C2Ma_generic>`,2,1,6 / 6,proven,0,0,\-,\-,1.4
+:doc:`C2Ma fitted_trivial <benchmark/rb/C2Ma_fitted_trivial>`,3,2,4 / 4,proven,0,0,\-,\-,1.4
+:doc:`C2Mb generic <benchmark/rb/C2Mb_generic>`,2,1,5 / 7,proven,2,1,2 exact,2 of 2,21
+:doc:`C2Mb fitted_analytic <benchmark/rb/C2Mb_fitted_analytic>`,2,2,4 / 5,proven,1,0,1 exact,1 of 1,1.4
+:doc:`C2Mb fitted_equilibrate <benchmark/rb/C2Mb_fitted_equilibrate>`,2,2,4 / 5,proven,1,0,1 exact,1 of 1,1.9
+:doc:`C2Mc generic <benchmark/rb/C2Mc_generic>`,2,1,1 / 6,proven,5,0,5 exact,5 of 5,1.8
+:doc:`Cholera generic <benchmark/rb/Cholera_generic>`,4,1,11 / 11,proven,0,0,\-,\-,1.3
+:doc:`Cholera fitted_trivial <benchmark/rb/Cholera_fitted_trivial>`,4,1,9 / 9,proven,0,0,\-,\-,1.4
+:doc:`Competition generic <benchmark/rb/Competition_generic>`,2,1,5 / 8,proven,3,3,3 exact,3 of 3,116
+:doc:`Competition fitted_trivial <benchmark/rb/Competition_fitted_trivial>`,2,2,5 / 6,proven,1,1,1 exact,1 of 1,24
+:doc:`HIV1a generic <benchmark/rb/HIV1a_generic>`,3,1,8 / 8,proven,0,0,\-,\-,1.5
+:doc:`HIV1a fitted_analytic <benchmark/rb/HIV1a_fitted_analytic>`,4,1,7 / 7,proven,0,0,\-,\-,1.4
+:doc:`HIV1a fitted_equilibrate <benchmark/rb/HIV1a_fitted_equilibrate>`,4,1,7 / 7,proven,0,0,\-,\-,1.7
+:doc:`HIV1b generic <benchmark/rb/HIV1b_generic>`,3,1,7 / 8,proven,1,1,1 exact,1 of 1,5.9
+:doc:`HIV2 generic <benchmark/rb/HIV2_generic>`,4,1,12 / 14,proven,2,1,2 exact,2 of 2,3.0
+:doc:`HIV2 fitted_analytic <benchmark/rb/HIV2_fitted_analytic>`,4,1,9 / 11,proven,2,1,2 exact,2 of 2,3.4
+:doc:`HIV2 fitted_equilibrate <benchmark/rb/HIV2_fitted_equilibrate>`,4,1,9 / 11,proven,2,1,2 exact,2 of 2,5.1
+:doc:`HIV3 generic <benchmark/rb/HIV3_generic>`,5,1,13 / 15,proven,2,0,2 exact,2 of 2,2.9
+:doc:`HIV3 fitted_trivial <benchmark/rb/HIV3_fitted_trivial>`,3,1,12 / 15,proven,3,1,3 exact,3 of 3,3.2
+:doc:`JAKSTAT1 generic <benchmark/rb/JAKSTAT1_generic>`,10,1,30 / 32,proven,2,0,2 exact,2 of 2,2.5
+:doc:`JAKSTAT1 ics <benchmark/rb/JAKSTAT1_ics>`,10,1,21 / 23,proven,2,0,2 exact,2 of 2,2.5
+:doc:`JAKSTAT1 fitted_trivial <benchmark/rb/JAKSTAT1_fitted_trivial>`,11,2,21 / 23,proven,2,0,2 exact,2 of 2,1.7
+:doc:`JAKSTAT2 generic <benchmark/rb/JAKSTAT2_generic>`,25,1,49 / 52,proven,3,1,3 exact,3 of 3,49
+:doc:`JAKSTAT2 ics <benchmark/rb/JAKSTAT2_ics>`,25,1,24 / 27,proven,3,0,3 exact,3 of 3,48
+:doc:`JAKSTAT2 fitted_trivial <benchmark/rb/JAKSTAT2_fitted_trivial>`,26,5,24 / 27,proven,3,0,3 exact,3 of 3,4.0
+:doc:`MAPK generic <benchmark/rb/MAPK_generic>`,3,1,17 / 17,proven,0,0,\-,\-,1.2
+:doc:`MAPK fitted_equilibrate <benchmark/rb/MAPK_fitted_equilibrate>`,2,2,15 / 18,proven,3,0,3 exact,3 of 3,2.8
+:doc:`NFKB1 generic <benchmark/rb/NFKB1_generic>`,15,1,39 / 44,proven,5,0,5 exact,5 of 5,3.6
+:doc:`NFKB1 ics <benchmark/rb/NFKB1_ics>`,15,1,26 / 29,proven,3,0,3 exact,3 of 3,3.0
+:doc:`NFKB1 fitted_equilibrate <benchmark/rb/NFKB1_fitted_equilibrate>`,3,2,30 / 37,proven,7,0,7 exact,7 of 7,6.7
+:doc:`NFKB2 generic <benchmark/rb/NFKB2_generic>`,15,1,27 / 28,proven,1,0,1 exact,1 of 1,2.8
+:doc:`p53 generic <benchmark/rb/p53_generic>`,4,1,27 / 27,proven,0,0,\-,\-,1.7
+:doc:`p53 fitted_equilibrate <benchmark/rb/p53_fitted_equilibrate>`,5,2,25 / 27,lower bound,2,2,1 exact,1 of 2,1134
+:doc:`Phosphorylation generic <benchmark/rb/Phosphorylation_generic>`,6,1,12 / 12,proven,0,0,\-,\-,1.4
+:doc:`Phosphorylation fitted_trivial <benchmark/rb/Phosphorylation_fitted_trivial>`,6,1,11 / 12,proven,1,0,1 exact,1 of 1,1.5
+:doc:`PK1 generic <benchmark/rb/PK1_generic>`,4,1,12 / 13,proven,1,1,1 exact,1 of 1,5.7
+:doc:`PK1 fitted_trivial <benchmark/rb/PK1_fitted_trivial>`,1,2,8 / 9,proven,1,1,1 exact,1 of 1,6.2
+:doc:`PK2 generic <benchmark/rb/PK2_generic>`,4,1,11 / 11,proven,0,0,\-,\-,1.3
+:doc:`PK2 fitted_trivial <benchmark/rb/PK2_fitted_trivial>`,4,2,4 / 7,proven,3,0,3 exact,3 of 3,1.5
+:doc:`Ruminal generic <benchmark/rb/Ruminal_generic>`,5,1,8 / 8,proven,0,0,\-,\-,1.4
+:doc:`Ruminal fitted_trivial <benchmark/rb/Ruminal_fitted_trivial>`,5,2,4 / 4,proven,0,0,\-,\-,1.3
+:doc:`SIRS generic <benchmark/rb/SIRS_generic>`,5,1,10 / 11,proven,1,0,1 exact,1 of 1,1.4
+:doc:`SIRS fitted_trivial <benchmark/rb/SIRS_fitted_trivial>`,5,1,9 / 9,proven,0,0,\-,\-,1.4
+:doc:`TSa generic <benchmark/rb/TSa_generic>`,2,1,12 / 12,proven,0,0,\-,\-,2.2
+:doc:`TSa fitted_equilibrate <benchmark/rb/TSa_fitted_equilibrate>`,4,4,12 / 12,proven,0,0,\-,\-,2.7
+:doc:`TSb generic <benchmark/rb/TSb_generic>`,2,1,2 / 8,proven,6,0,6 exact,6 of 6,9.0
+:doc:`Tumor generic <benchmark/rb/Tumor_generic>`,5,1,10 / 10,proven,0,0,\-,\-,1.3
+:doc:`Tumor fitted_trivial <benchmark/rb/Tumor_fitted_trivial>`,5,2,5 / 5,proven,0,0,\-,\-,1.4

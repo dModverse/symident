@@ -1,21 +1,34 @@
 """Conditions, events and initial values as per-segment inputs of the tape compiler."""
 
 import math
+import numbers
 import re
+from fractions import Fraction
 
 from ..errors import InputError
-from ..rexpr import as_number, eval_numeric, get_symbols, is_number, replace_symbols, sym_sort
+from ..rexpr import (
+    as_number,
+    eval_numeric,
+    exact_text,
+    fraction_text,
+    get_symbols,
+    is_number,
+    replace_symbols,
+    sym_sort,
+)
 from ..sym.charts import log_param_backsub
 
 
 def num_str(x):
-    """A number as R's as.character() writes it (15 significant digits)."""
+    """A number as text with 15 significant digits, a Fraction exact; TRUE, FALSE, NA and Inf as in R."""
     if isinstance(x, str):
         return x
     if isinstance(x, bool):
         return "TRUE" if x else "FALSE"
     if isinstance(x, int):
         return str(x)
+    if isinstance(x, Fraction):
+        return fraction_text(x)
     x = float(x)
     if math.isnan(x):
         return "NA"
@@ -46,7 +59,7 @@ class Grid:
 
     @classmethod
     def from_any(cls, x):
-        """A Grid from a pandas DataFrame or a dict with `rows` and `cols`; None and a Grid pass through."""
+        """A Grid from a pandas DataFrame or a dict with `rows` and `cols`; None and a Grid are returned unchanged."""
         if x is None or isinstance(x, Grid):
             return x
         if hasattr(x, "to_dict") and hasattr(x, "index"):
@@ -69,8 +82,8 @@ class Grid:
         return num_str(self.cols[col][i])
 
     def is_numeric(self, col):
-        """Whether every entry of column `col` is an int or a float."""
-        return all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in self.cols[col])
+        """Whether every entry of column `col` is a number."""
+        return all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in self.cols[col])
 
     def is_character(self, col):
         """Whether column `col` holds a string."""
@@ -127,7 +140,7 @@ def _resolver(conditions, cond_subs):
 
 
 def time_value(t):
-    """The number of a resolved event time, None while it holds a symbol."""
+    """The numerical value of a resolved event time, None if it contains a symbol."""
     n = as_number(t)
     if n is None and not get_symbols([t]):
         n = eval_numeric(t)
@@ -135,7 +148,7 @@ def time_value(t):
 
 
 def start_time(events, conditions=None, cond_subs=None, n=1):
-    """The start of the experiment: 0, or the earliest event time that resolves to a number in a condition."""
+    """The start of the experiment: the earliest event time that resolves to a number in a condition, but at most 0."""
     resolve = _resolver(conditions, cond_subs)
     K = max(1, n, len(cond_subs or []), 0 if conditions is None else conditions.nrow)
     nums = []
@@ -147,8 +160,8 @@ def start_time(events, conditions=None, cond_subs=None, n=1):
 
 
 def at_time(value, t):
-    """`value` with the clock `time` read at the time `t`."""
-    return replace_symbols(["time"], [str(t)], value) if "time" in get_symbols([str(value)]) else value
+    """`value` with the clock `time` evaluated at the time `t`."""
+    return replace_symbols(["time"], [exact_text(t)], value) if "time" in get_symbols([str(value)]) else value
 
 
 def resolve_conditions(
@@ -334,7 +347,7 @@ def scaling_component(w, var):
 
 
 def log_param_back(res, lp):
-    """A log parameter analyzed in X = base^theta reported in theta."""
+    """The result for a log parameter analyzed in X = base^theta, expressed in theta."""
     if res is None or not lp or not isinstance(res, dict) or res.get("rerun_blocks"):
         return res
     X = [str(e["X"]) for e in lp]
@@ -380,7 +393,8 @@ def grid_pinned_states(conditions, states):
 
 
 def event_pinned_states(events, conditions):
-    """States pinned by a numeric replace or add dose in any condition."""
+    """The states set by a replace or add event with a number as value; a value that names a column of the grid must be
+    a number in every condition."""
     if not events:
         return []
     cols = conditions.colnames() if conditions is not None else []
@@ -398,7 +412,7 @@ def event_pinned_states(events, conditions):
 
 
 def initial_value_split(trafos, states, taken=()):
-    """State names on the right of a trafo renamed to fresh initial-value coordinates."""
+    """Rename the state names on the right-hand side of a trafo to fresh initial-value coordinates."""
     trafos = [dict(t) for t in trafos]
     none = {"trafos": trafos, "from": [], "to": []}
     if not trafos or not states:
@@ -438,7 +452,7 @@ def initial_value_split(trafos, states, taken=()):
 
 
 def rename_result(raw, frm, to):
-    """Initial-value coordinates mapped back onto the names the user gave."""
+    """Map the initial-value coordinates back to the names given by the user."""
     if not frm or raw is None or not isinstance(raw, dict):
         return raw
 

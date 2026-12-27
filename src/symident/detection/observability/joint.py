@@ -5,7 +5,7 @@ import re
 import numpy as np
 
 from ... import _core, session, state
-from ...errors import SYMPY_FAILS, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, swallow, sympy_fail
 from ...gfp import PRIMES, exp_rows, invmod, mulmod, random_point, tape_fn
 from ...sym.continuation import continue_resting_state
 from ...sym.restforward import solve_forward_modular
@@ -23,8 +23,25 @@ _CURVE_RAISES = 2
 _IDENT = re.compile(r"[A-Za-z._][A-Za-z0-9._]*")
 
 
+def _rref(M, p):
+    """(R, pivots) of the reduced row echelon form of `M` modulo `p`."""
+    if not M.shape[0] or not M.shape[1]:
+        return np.zeros((0, M.shape[1]), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    rr = _core.sym_rref_mod(M.astype(np.float64), p)
+    rk = int(rr["rank"])
+    return np.asarray(rr["R"], dtype=np.int64).reshape(rk, M.shape[1]), np.atleast_1d(rr["piv"]).astype(np.int64)[:rk]
+
+
+def _mulmod(A, B, p):
+    """A B modulo `p`."""
+    if not A.size or not B.size:
+        return np.zeros((A.shape[0], B.shape[1]), dtype=np.int64)
+    out = _core.sym_matmul_mod(A.astype(np.float64), B.astype(np.float64), p)
+    return np.asarray(out, dtype=np.int64).reshape(A.shape[0], B.shape[1]) % p
+
+
 class JointSystem(RestingStates):
-    """Resting states per condition, their solves and the wide kernel over shared and per-condition state columns."""
+    """Resting states per condition, their solutions and the wide kernel over shared and per-condition state columns."""
 
     def __init__(self, run):
         self.run = run
@@ -164,14 +181,14 @@ class JointSystem(RestingStates):
             self.chain()
 
     def chain(self):
-        """Single segments as chains, for the series of the diagonal start."""
+        """Convert single segments to chains, for the series of the diagonal start."""
         run = self.run
         run.as_chains()
         self.chains = [run.chain_tapes(run.chain_groups[run.chain_idx[self.equil_conds[mi]]]) for mi in range(self.kc)]
         self.chained = True
 
     def unchain(self):
-        """Back to single segments, for kernels at points of GF(p) itself."""
+        """Revert to single segments, for kernels at points of GF(p) itself."""
         self.run.as_segments()
         self.chains = None
         self.chained = False
@@ -210,7 +227,7 @@ class JointSystem(RestingStates):
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "diagonal start")
             return None
         good = ds.ok and self.diagonal_trial(ds)
@@ -287,7 +304,7 @@ class JointSystem(RestingStates):
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return False
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "diagonal trial")
             return False
         return True
@@ -327,7 +344,7 @@ class JointSystem(RestingStates):
 
     def cond_local(self, mi, obs, sc0, p, scale=True):
         """One condition's rows on the local columns of the condition, state columns scaled unless continued; None
-        rejects the point."""
+        where the point is rejected."""
         from ..fields import ser_inv, ser_mul
 
         if not ok(obs):
@@ -463,7 +480,7 @@ class JointSystem(RestingStates):
         return {"W": W, "series": ser}
 
     def _project(self, locs, p, cores):
-        """Rows on the shared columns once each condition eliminates the state columns of the condition, with series
+        """The rows on the shared columns after elimination of the state columns within each condition, with series
         projections."""
         st_l, sh_l = self.per_cond_cols, self.shared_idx
         n_first = len(st_l)
@@ -519,6 +536,103 @@ class JointSystem(RestingStates):
         )
         res["rank_s"] = int(r_ps + r_qs)
         res["N"] = N
+        return res
+
+    def block_reduce(self, Ms, p, cols=None):
+        """The reduced row echelon form of the stacked local rows `Ms` (one matrix per resting condition, None for an
+        omitted condition) over the wide columns `cols`, from the kernel: the state columns are eliminated within
+        each condition, so only the rows on the shared columns are stacked. Equal to the form of the dense stack."""
+        cl = list(range(self.nz_wide)) if cols is None else [int(c) for c in cols]
+        pos = {w: k for k, w in enumerate(cl)}
+        m = len(cl)
+        shared = [k for k, w in enumerate(cl) if w < self.n_shared]
+        s_of = {k: i for i, k in enumerate(shared)}
+        conds, Q = [], []
+        for mi, M in enumerate(Ms):
+            if M is None:
+                continue
+            wc = self.wide_cols[mi]
+            own = [j for j in range(self.nz_local) if int(wc[j]) in pos and int(wc[j]) >= self.n_shared]
+            shr = [j for j in range(self.nz_local) if int(wc[j]) in pos and int(wc[j]) < self.n_shared]
+            R, piv = _rref(np.asarray(M, dtype=np.int64)[:, own + shr] % p, p)
+            mine = piv < len(own)
+            sh_s = [s_of[pos[int(wc[j])]] for j in shr]
+            Qi = np.zeros((int((~mine).sum()), len(shared)), dtype=np.int64)
+            Qi[:, sh_s] = R[~mine][:, len(own) :]
+            Q.append(Qi)
+            own_k = [pos[int(wc[j])] for j in own]
+            conds.append((own_k, sh_s, R[mine], piv[mine]))
+        Rq, pq = _rref(np.vstack(Q), p) if Q else (np.zeros((0, len(shared)), dtype=np.int64), np.zeros(0, int))
+        covered = set(shared) | {k for c in conds for k in c[0]}
+        vecs = [np.eye(1, m, k, dtype=np.int64)[0] for k in range(m) if k not in covered]
+        free_s = [j for j in range(len(shared)) if j not in set(pq.tolist())]
+        if free_s:
+            Z = np.zeros((len(shared), len(free_s)), dtype=np.int64)
+            Z[free_s, np.arange(len(free_s))] = 1
+            Z[pq] = (-Rq[:, free_s]) % p
+            Kz = np.zeros((m, len(free_s)), dtype=np.int64)
+            Kz[shared] = Z
+            for own_k, sh_s, P, piv in conds:
+                if len(piv):
+                    Kz[[own_k[i] for i in piv]] = (-_mulmod(P[:, len(own_k) :], Z[sh_s], p)) % p
+            vecs.extend(Kz.T)
+        for own_k, _, P, piv in conds:
+            pv = set(piv.tolist())
+            for f in range(len(own_k)):
+                if f in pv:
+                    continue
+                v = np.zeros(m, dtype=np.int64)
+                v[own_k[f]] = 1
+                v[[own_k[i] for i in piv]] = (-P[:, f]) % p
+                vecs.append(v)
+        # the kernel reduced from the last column down: one vector per free column, zero on the other free columns
+        if vecs:
+            E, fr = _rref(np.vstack(vecs)[:, ::-1] % p, p)
+            E, free = E[:, ::-1], (m - 1 - fr)
+        else:
+            E, free = np.zeros((0, m), dtype=np.int64), np.zeros(0, dtype=np.int64)
+        piv = np.array(sorted(set(range(m)) - set(free.tolist())), dtype=np.int64)
+        R = np.zeros((len(piv), m), dtype=np.int64)
+        R[np.arange(len(piv)), piv] = 1
+        if len(free):
+            R[:, free] = (-E[:, piv].T) % p
+        return {"ok": True, "R": R, "pivots": piv, "rank": len(piv), "dim": m}
+
+    def _reduced(self, locs, p, series, cols=None):
+        """block_reduce() of local rows `locs`, with series fields where `series` is set; None without series rows or
+        where their rank is insufficient."""
+        live = [loc for loc in locs if loc is not None]
+        res = self.block_reduce([None if loc is None else loc["M"] for loc in locs], p, cols)
+        if not series:
+            return res
+        N = int(live[0]["N"]) if live and live[0].get("N") is not None else 1
+        if N == 1:
+            res.update(rank_s=res["rank"], S=res["R"], N=1, at_one=False)
+            return res
+        if any(loc.get("S") is None for loc in live):
+            return None
+        keep = None if cols is None else {int(c) for c in cols}
+        masked = []
+        for mi, loc in enumerate(locs):
+            if loc is None:
+                continue
+            S = np.asarray(loc["S"], dtype=np.int64).reshape(-1, self.nz_local * N)
+            if keep is not None:
+                gone = [j for j in range(self.nz_local) if int(self.wide_cols[mi][j]) not in keep]
+                S = S.copy()
+                S[:, (np.asarray(gone, dtype=np.int64)[:, None] * N + np.arange(N)).ravel()] = 0
+            masked.append({"M": loc["M"], "S": S, "N": N})
+        _, _, r_ps, QS, prec, _ = self._project(masked, p, self.run.cores_call)
+        nsh = len(self.shared_idx)
+        QSm = np.vstack(QS) if QS else np.zeros((0, nsh * N), dtype=np.int64)
+        r_qs = (
+            int(_core.sym_series_rank(QSm, nsh, N, p, [], cores=int(self.run.cores_call), row_prec=prec)["rank"])
+            if QSm.shape[0]
+            else 0
+        )
+        if r_ps + r_qs != res["rank"]:
+            return None
+        res.update(rank_s=res["rank"], S=None, N=N, at_one=False)
         return res
 
     # ---- kernels --------------------------------------------------------------------
@@ -582,8 +696,8 @@ class JointSystem(RestingStates):
         return self.cond_obs_sel(scs, list(range(self.kc)), p, Nt, Mtot)
 
     def curve_order(self, Mtot):
-        """The gap order of a kernel: in curve mode that of the continuation, the most coefficients for the Pade
-        form at eps = 1."""
+        """The gap order of a kernel: in curve mode that of the continuation, the maximum number of coefficients for
+        the Pade form at eps = 1."""
         return max(int(Mtot), self.cont_t) if self.curve and self.run.has_gaps else int(Mtot)
 
     def kcall(self, point, p, Nt, Mtot=0, solve_fn=None, rank_only=False):
@@ -612,6 +726,13 @@ class JointSystem(RestingStates):
                     return {"ok": False}
                 locs.append(loc)
             return self.joint_rank(locs, p, run.cores_call)
+        if not self.curve and (not run.has_gaps or Mtot == 0 or not run.nuis_cols):
+            locs = [self.cond_local(mi, obs[mi], scs[mi], p) for mi in range(self.kc)]
+            if any(loc is None for loc in locs):
+                return {"ok": False}
+            red = self._reduced(locs, p, run.has_gaps)
+            if red is not None:
+                return run.modulo_nuisance(red, p)
         blocks, sblocks = [], []
         for mi in range(self.kc):
             b = self.wide_blocks(mi, obs[mi], scs[mi], p)
@@ -637,9 +758,9 @@ class JointSystem(RestingStates):
         return run.modulo_nuisance(res, p)
 
     def curve_kernel(self, sblocks, cols, N, p):
-        """The kernel in curve mode on the columns `cols` (wide indices): the state columns eliminated from the series
-        rows, the parameter part at eps = 1 by Pade, the state columns as unit rows. The parameter part determines a
-        kernel vector, the resting Jacobian being invertible on the curve."""
+        """The kernel in curve mode on the columns `cols` (wide indices): the state columns eliminated from the
+        series rows, the parameter part at eps = 1 by Pade, the state columns as unit rows. The parameter part
+        determines a kernel vector, since the resting Jacobian is invertible on the curve."""
         cols = list(cols)
         st = [j for j, c in enumerate(cols) if c >= self.n_shared]
         th = [j for j, c in enumerate(cols) if c < self.n_shared]
@@ -692,8 +813,8 @@ class JointSystem(RestingStates):
         }
 
     def raise_order(self):
-        """The series order of the curve samples doubled for the rest of the analysis; False at the top, with a
-        limit noted."""
+        """Double the series order of the curve samples for the rest of the analysis; False at the maximum order,
+        with an entry in the limits."""
         if self.cont_t < self.cont_top:
             self.cont_t *= 2
             return True
@@ -753,7 +874,8 @@ class JointSystem(RestingStates):
         return run.modulo_nuisance({"ok": True, "R": Rw, "pivots": piv, "rank": len(piv), "dim": self.nz_wide}, p)
 
     def fwd_select(self, point, p, Nt, solve_rates):
-        """The fewest conditions whose forward kernel has the full rank at the point."""
+        """The forward kernel of all conditions; `fwd_sel` is set to the shortest initial subsequence of the
+        conditions with the same rank."""
         self.fwd_sel = list(range(self.kc))
         full = self.kcall_fwd_shared(point, p, Nt, solve_rates)
         if not ok(full) or self.kc < 3:
@@ -783,7 +905,7 @@ class JointSystem(RestingStates):
         return [mk(mi) for mi in range(self.kc)]
 
     def stacked_profile(self):
-        """No stacked profile: the joint rows hold the resting constraints."""
+        """No stacked profile, since the joint rows contain the resting constraints."""
         return None
 
     def block_profiles(self):
@@ -814,7 +936,7 @@ class JointSystem(RestingStates):
         return [mk(mi) for mi in range(self.kc)]
 
     def chunk(self, point_list, prime_vec, Nt, cols=None, conds=None, touch=False):
-        """Coupled gap path: (point, condition) seeds solved, chain kernels batched, then reduced per point."""
+        """Coupled gap path: solve the (point, condition) seeds, batch the chain kernels, then reduce per point."""
         run = self.run
         nz_l = self.nz_local
         mis = list(range(self.kc)) if conds is None else [int(c) for c in conds]
@@ -886,6 +1008,16 @@ class JointSystem(RestingStates):
                 out[i] = {"ok": False}
                 continue
             blocks, sblocks, bad, hit = [], [], False, []
+            if not touch and not self.curve and (run.mtot == 0 or not run.nuis_cols):
+                locs, e0 = [None] * self.kc, e
+                for mi in mis:
+                    locs[mi] = self.cond_local(mi, embed(kr[e]), per_cond[i][mi], prime_vec[i])
+                    e += 1
+                    bad = bad or locs[mi] is None
+                out[i] = {"ok": False} if bad else self._reduced(locs, prime_vec[i], True, cols)
+                if out[i] is not None:
+                    continue
+                e = e0
             for mi in mis:
                 b = self.wide_blocks(mi, embed(kr[e]), per_cond[i][mi], prime_vec[i])
                 e += 1
@@ -956,12 +1088,39 @@ class JointSystem(RestingStates):
     hom_tries = 4
 
     def hom_prepare(self, point):
-        """Moves the parameters of the resting solve and the logarithms of the recast bases."""
+        """Vary the parameters of the resting solve and the logarithms of the recast bases."""
         self.hom_params = list(self.solve_param_names) + [nm for nm in self.l_names if nm not in self.solve_param_names]
 
+    def rest_point(self, point, q):
+        """The drawn `point` with every condition at rest modulo `q`, as for the saturation (sat_prep): the private
+        parameters of a condition without a resting state there are redrawn; None where no draw yields one."""
+        if self.curve:
+            return point
+        why = self.run.ss_why
+        try:
+            return self.sat_prep(point, q)
+        finally:
+            self.run.ss_why = why
+
+    def wide_scale(self, point, q):
+        """Per wide column the factor of the column in the kernel at `point` modulo `q` (cond_local): the resting
+        value of a state column in log form, else one; None where a condition cannot be solved."""
+        out = np.ones(self.nz_wide, dtype=np.int64)
+        for mi, ci in enumerate(self.equil_conds):
+            sc0 = self.solve_cond(point, q, ci)
+            if sc0 is None:
+                return None
+            if sc0.get("cont"):
+                continue
+            xv = np.asarray(sc0["ptc"], dtype=np.int64)[self.joint_state_slot] % q
+            zc = {self.z_index_local[z] for z in self.zero_of(ci) if z in self.z_index_local}
+            for m, lc in enumerate(self.log_cols):
+                out[self.wide_cols[mi][lc]] = 1 if lc in zc else int(xv[m])
+        return out
+
     def rest_env(self, point, q):
-        """The resting states of each condition at `point` modulo `q` as X_c<k>, and as X with one condition, from the
-        solves of the kernel there; None where a condition does not solve."""
+        """The resting states of each condition at `point` modulo `q` as X_c<k>, and as X with one condition, from
+        the solutions used by the kernel there; None where a condition cannot be solved."""
         run = self.run
         env = {}
         if self.curve:
@@ -980,7 +1139,7 @@ class JointSystem(RestingStates):
         return env
 
     def hom_env(self, point, q, mi_plain=None):
-        """Leaves at `point`, resting states as X_c<k> (X in `mi_plain`); None where a condition does not solve."""
+        """Leaves at `point`, resting states as X_c<k> (X in `mi_plain`); None where a condition cannot be solved."""
         env = {nm: int(point[i]) for i, nm in enumerate(self.run.leaf_names) if i < len(point)}
         for mi, ci in enumerate(self.equil_conds):
             # the resting state at the point itself, not a series continued to it
@@ -1023,7 +1182,7 @@ class JointSystem(RestingStates):
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 sol = None
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "homotopy continuation")
                 sol = None
             if sol is None or not sol.get("ok"):
@@ -1064,7 +1223,7 @@ class JointSystem(RestingStates):
                     ser % p,
                     int(T),
                 )
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "homotopy series")
                 obs = None
             if not ok(obs):
@@ -1076,6 +1235,6 @@ class JointSystem(RestingStates):
         return np.vstack(blocks)
 
     def pinned(self):
-        """Per-condition state columns a condition holds at zero."""
+        """The per-condition state columns that are zero in the condition."""
         base = set(self.state_base)
         return [f"{z}|c{mi + 1}" for mi in range(self.kc) for z in self.zero_of(self.equil_conds[mi]) if z in base]

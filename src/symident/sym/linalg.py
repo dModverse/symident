@@ -5,7 +5,7 @@ import math
 import numpy as np
 import sympy as spy
 
-from ..errors import swallow
+from ..errors import ROUTE_FAILS, swallow
 from .parse import _PRIMES
 
 
@@ -49,13 +49,14 @@ def _rational_reconstruct(a, m):
         q = r0 // r1
         r0, r1 = r1, r0 - q * r1
         s0, s1 = s1, s0 - q * s1
-    if s1 == 0 or abs(s1) > bound:
+    # a common factor holds a prime of m at which the fraction misses the residue
+    if s1 == 0 or abs(s1) > bound or math.gcd(r1, s1) != 1:
         return None
     return spy.Rational(r1, s1)
 
 
 def sym_rat_recon_big(residues, primes):
-    """Per-row CRT and rational reconstruction in arbitrary precision: {'num', 'den'}, den '0' where no lift."""
+    """Per-row CRT and rational reconstruction in arbitrary precision: {'num', 'den'}, den '0' if no lift exists."""
     from sympy.ntheory.modular import crt
 
     mods = [int(p) for p in primes]
@@ -79,7 +80,8 @@ def sym_rat_recon_big(residues, primes):
 
 
 def _crt_nullspace(reduce_mod_p, ncols):
-    """Nullspace basis by GF(p), CRT and rational reconstruction over agreeing primes, unvalidated; None if no lift."""
+    """Nullspace basis by GF(p), CRT and rational reconstruction over agreeing primes, not validated; None without a
+    lift."""
     ref_pivots = None
     free = None
     residues = {}
@@ -92,7 +94,7 @@ def _crt_nullspace(reduce_mod_p, ncols):
 
         with ThreadPoolExecutor(max_workers=len(first)) as ex:
             pre = dict(zip(first, ex.map(lambda q: _rref_mod_p(reduce_mod_p(q), q), first)))
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "threaded nullspace")
         pre = {}
     for p in _PRIMES:
@@ -133,7 +135,7 @@ def _crt_nullspace(reduce_mod_p, ncols):
 
 
 def _modular_nullspace(M):
-    """Exact nullspace of a sympy Matrix via _crt_nullspace, validated symbolically; None if that fails."""
+    """Exact nullspace of a sympy Matrix via _crt_nullspace, validated symbolically; None if the validation fails."""
     nrows, ncols = M.shape
     if nrows == 0:
         return [spy.Matrix([1 if j == c else 0 for j in range(ncols)]) for c in range(ncols)]
@@ -155,7 +157,7 @@ def _modular_nullspace(M):
 
 
 def _modular_nullspace_int(rows_int, ncols):
-    """Exact nullspace of an integer matrix via _crt_nullspace in numpy int, validated; None if that fails."""
+    """Exact nullspace of an integer matrix via _crt_nullspace in numpy int, validated; None if the validation fails."""
     A0 = np.asarray(rows_int, dtype=np.int64)
     basis = _crt_nullspace(lambda p: A0 % p, ncols)
     if basis is None:
@@ -195,7 +197,7 @@ def exact_int_kernel(rows, ncols):
 
 
 def exact_nullspace(rows, ncols):
-    """Nullspace basis of an integer matrix as sympy column vectors, by the modular path first."""
+    """Nullspace basis of an integer matrix as sympy column vectors; the modular method has priority."""
     if not rows:
         return [spy.Matrix([1 if j == c else 0 for j in range(ncols)]) for c in range(ncols)]
     basis = _modular_nullspace_int(rows, ncols)

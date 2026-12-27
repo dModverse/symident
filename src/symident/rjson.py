@@ -9,7 +9,9 @@ import warnings
 import numpy as np
 
 from .detection import pivot_choice, symmetry_detection
+from .detection.inputs import exact_inputs
 from .options import reconst_control
+from .publish import published
 from .reduction import symmetry_reduction
 from .reduction.core import check_levels, detection_positive, finish_reduction
 
@@ -67,8 +69,9 @@ DETECT_ARGS = (
 
 
 def kwargs_of(spec):
-    """symmetry_detection() arguments of a spec; ``"AUTO"`` gauge_preference and ``"Inf"`` in control as such."""
-    kw = {k: spec[k] for k in DETECT_ARGS if spec.get(k) is not None}
+    """symmetry_detection() arguments of a spec; ``"AUTO"`` in gauge_preference and ``"Inf"`` in control are
+    converted."""
+    kw = exact_inputs({k: spec[k] for k in DETECT_ARGS if spec.get(k) is not None})
     if "gauge_preference" in spec:
         gp = spec["gauge_preference"]
         kw["gauge_preference"] = None if gp == "AUTO" else gp
@@ -114,11 +117,11 @@ def detect_json(spec, env=None):
             lambda pivots, cq_pivots: symmetry_detection(**dict(kw, free_initial=pivots, cq_pivots=cq_pivots)),
             kw.get("free_initial"),
             bool(kw.get("reduce_cq")),
+            int(kw.get("cores") or 1),
         )
+        res = published(res)
         if mode == "global":
             res = _global(res, kw, sp.get("global_options"))
-    if res.get("info") and res["info"].get("kernel") is not None:
-        res["info"]["kernel"] = None
     res["warnings"] = list(dict.fromkeys(_messages(rec)))
     # the closed loop of reduce_json runs the detection again from it
     res["spec"] = json.loads(spec)
@@ -145,6 +148,7 @@ def _global(res, kw, options):
         regimes=kw.get("regimes"),
     )
     sym = Symmetries(res, model)
+    sym._free_initial = list(kw["free_initial"]) if kw.get("free_initial") else None
     global_step(sym, options, int(kw.get("cores") or 1))
     return sym._raw
 
@@ -179,8 +183,8 @@ def reduce_json(obj, args, env=None):
 
 
 def _loop(spec, red, gauge):
-    """The detection of `spec` with the trafo of the reduction applied: the directions found against the remaining
-    ones."""
+    """Repeat the detection of `spec` with the trafo of the reduction applied and compare the detected directions
+    with the remaining ones."""
     from .api import loop_outcome, reduced_model
 
     want = len(red.get("remaining") or [])
@@ -192,6 +196,7 @@ def _loop(spec, red, gauge):
         spec.get("events"),
         red["trafo"],
         bool(spec.get("equilibrate")),
+        list(spec.get("totals") or {}),
     )
     if rm["why"] is not None:
         return {"ok": None, "directions": None, "expected": want, "reason": "not run, " + rm["why"]}

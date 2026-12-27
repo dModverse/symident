@@ -4,7 +4,7 @@ import numpy as np
 import sympy as spy
 
 from ... import _core
-from ...errors import SYMPY_FAILS, swallow
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, swallow
 from ...gfp import PRIMES, exp_rows, invmod, tape_fn
 from ...sym.algebraic import radical_relation
 from ...sym.parse import model_sympify
@@ -120,18 +120,26 @@ class PlainSystem:
             caps = list(run.nt_cap)
             o = run.stacked_chain_kernel(pt, p, run.exact_nt(Nt, Mtot), int(Mtot), caps)
             if o is None:
-                o = _core.sym_obs_null_chain(
-                    [run.chain_tapes(idx) for idx in run.chain_groups],
-                    run.n_leaves,
-                    run.n_states,
-                    run.z_slots,
-                    pt,
-                    p,
-                    run.exact_nt(Nt, Mtot),
-                    int(Mtot),
-                    run.cores_call,
-                    caps,
-                )
+
+                def chain(cores):
+                    return _core.sym_obs_null_chain(
+                        [run.chain_tapes(idx) for idx in run.chain_groups],
+                        run.n_leaves,
+                        run.n_states,
+                        run.z_slots,
+                        pt,
+                        p,
+                        run.exact_nt(Nt, Mtot),
+                        int(Mtot),
+                        cores,
+                        caps,
+                    )
+
+                try:
+                    o = chain(run.cores_call)
+                except MemoryError:
+                    run.drop_kept()
+                    o = chain(1)
         else:
             o = _core.sym_obs_null_multi(
                 run.kernel_tapes(), run.n_leaves, run.n_states, run.z_slots, pt, p, run.exact_nt(Nt), run.cores_call
@@ -145,8 +153,8 @@ class PlainSystem:
     solve_held = ()
 
     def hom_prepare(self, point):
-        """Moves every leaf; fits the radical initial values, each with the factor of the leaf relation zero at
-        `point`."""
+        """Vary every leaf and determine the radical initial values, each with the factor of the leaf relation that
+        is zero at `point`."""
         run = self.run
         self.hom_params = list(run.leaf_names)
         self.nz_wide = self.n_shared = len(run.znames)
@@ -216,7 +224,7 @@ class PlainSystem:
                     ser,
                     int(T),
                 )
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "homotopy series")
                 return None
             if not ok(o):
@@ -247,7 +255,7 @@ class PlainSystem:
         return env
 
     def block_calls(self):
-        """The kernel per tape or chain, where the saturation decides the Lie order."""
+        """The kernel per tape or chain, where the saturation determines the Lie order."""
         return self.run.obs_block_calls()
 
     def block_profiles(self):

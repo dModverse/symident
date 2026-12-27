@@ -9,15 +9,23 @@ from . import session, state
 
 
 class RouteError(Exception):
-    """A route that does not apply or does not close; the message says why."""
+    """A route that does not apply or does not yield a result; the message states the reason."""
 
 
 class InputError(ValueError):
-    """An argument or a part of the model with a wrong form; the message names it."""
+    """An argument or a part of the model with an invalid form; the message names it."""
 
 
 class InapplicableError(TypeError, ValueError):
-    """An expression a helper does not handle; caught where TypeError or ValueError is."""
+    """An expression not supported by a helper; caught where TypeError or ValueError is."""
+
+
+class LimitError(Exception):
+    """A step beyond a cap on size, work or time; the message names the cap."""
+
+
+class BalanceSizeError(LimitError, ValueError):
+    """A balance of the model beyond the cap on the terms."""
 
 
 # failures of SymPy on a valid expression: no polynomial form, no solution method, a
@@ -32,6 +40,10 @@ SYMPY_FAILS = (
     SyntaxError,
     TokenError,
 )
+
+# failures a route meets on a valid model: SymPy, a route that does not apply, a cap, the memory; every other
+# exception is a fault of the code and propagates
+ROUTE_FAILS = SYMPY_FAILS + (RouteError, LimitError, MemoryError)
 
 
 def swallow(exc, where):

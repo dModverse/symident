@@ -10,12 +10,12 @@ from .. import state
 from ..errors import SYMPY_FAILS, InapplicableError, sympy_fail
 from .charts import _exp_atom, _hyp_to_exp
 from .linalg import exact_nullspace
-from .parse import _as_list, _clean, _make_local_parse
+from .parse import _as_list, _clean, _make_local_parse, numer_denom, term_count
 from .recast import _TRIG, _TRIG_RECIPROCAL
 
 
 def _ring_elem(x, R, gen):
-    """x as an element of the polynomial ring R, None when it is not a polynomial in the symbols it reads."""
+    """x as an element of the polynomial ring R, None if it is not a polynomial in the symbols it contains."""
     if x.is_Symbol:
         return gen[x]
     if x.is_Rational:
@@ -34,34 +34,87 @@ def _ring_elem(x, R, gen):
     return None
 
 
+def _opaque(x, atoms):
+    """x with every subexpression that is not a polynomial in symbols replaced by a new symbol, recorded in atoms."""
+    if x.is_Symbol or x.is_Rational:
+        return x
+    if x.is_Add or x.is_Mul:
+        return x.func(*[_opaque(a, atoms) for a in x.args])
+    if x.is_Pow and x.exp.is_Integer and x.exp >= 0:
+        return _opaque(x.base, atoms) ** x.exp
+    if x not in atoms:
+        atoms[x] = spy.Dummy("a")
+    return atoms[x]
+
+
 def _terms(x):
-    """The terms of the expanded polynomial x, each as a tuple of powers, by sparse arithmetic where x is a
-    polynomial."""
-    syms = sorted(x.free_symbols, key=spy.default_sort_key)
+    """The terms of the expanded polynomial x, each as a tuple of powers, computed in sparse arithmetic; a
+    subexpression that is not a polynomial is a single factor, and base**r is the power r of the base."""
+    atoms = {}
+    y = _opaque(x, atoms)
+    syms = sorted(y.free_symbols, key=spy.default_sort_key)
     if not syms:
-        return ((),) if x != 0 else ()
+        return ((),) if y != 0 else ()
+    back = {d: a.as_base_exp() for a, d in atoms.items()}
     R, *gens = spy.ring(syms, spy.QQ)
-    P = _ring_elem(x, R, dict(zip(syms, gens)))
-    if P is not None:
-        return tuple(tuple((g, spy.Integer(e)) for g, e in zip(syms, m) if e) for m in P.monoms())
-    return tuple(tuple(t.as_powers_dict().items()) for t in spy.Add.make_args(spy.expand(x)) if t != 0)
+    P = _ring_elem(y, R, dict(zip(syms, gens)))
+
+    def powers(m):
+        out = {}
+        for g, e in zip(syms, m):
+            b, r = back.get(g, (g, spy.Integer(1)))
+            if e:
+                out[b] = out.get(b, 0) + r * e
+        return tuple((b, r) for b, r in out.items() if r != 0)
+
+    return tuple(powers(m) for m in P.monoms())
+
+
+# terms of a numerator or denominator past which the weights are read off the expression tree
+_TERMS = 20000
 
 
 @functools.lru_cache(maxsize=4096)
 def _expanded(expr):
-    """The terms of the expanded numerator and denominator of expr, each as a tuple of powers."""
-    return tuple(_terms(x) for x in spy.fraction(spy.together(spy.sympify(expr))))
+    """The terms of the expanded numerator and denominator of expr, each as a tuple of powers; None if _TERMS is
+    exceeded."""
+    nd = numer_denom(spy.sympify(expr))
+    return None if any(term_count(x) > _TERMS for x in nd) else tuple(_terms(x) for x in nd)
+
+
+def _tree_weight(e, idx, rows):
+    """One monomial of e as {column: exponent}. The conditions under which every factor and term of e is
+    homogeneous are appended to `rows`: every scaling that satisfies them is a scaling of e, and conversely unless
+    terms of a sum cancel."""
+    if not any(s in idx for s in e.free_symbols):
+        return {}
+    if e.is_Symbol:
+        return {idx[e]: 1}
+    if e.is_Mul or e.is_Pow:
+        out = {}
+        for b, x in [(a, 1) for a in e.args] if e.is_Mul else [(e.base, _exponent(e.exp))]:
+            for j, v in _tree_weight(b, idx, rows).items():
+                out[j] = out.get(j, 0) + x * v
+        return {j: v for j, v in out.items() if v}
+    if not e.is_Add:
+        raise InapplicableError(f"not a monomial in the coordinates: {e}")
+    first, *rest = [_tree_weight(a, idx, rows) for a in e.args]
+    rows.extend(r for r in (_diff_row(a, first) for a in rest) if r is not None)
+    return first
 
 
 def _exponent(v):
+    if v.free_symbols:
+        raise InapplicableError(f"a symbolic exponent: {v}")
     r = spy.Rational(v)
     return int(r.p) if r.q == 1 else Fraction(int(r.p), int(r.q))
 
 
 def _poly_monomials(expr, zvars):
-    """Numerator and denominator monomials of expr over zvars as sparse {column: exponent}; raises for other forms."""
+    """Numerator and denominator monomials of expr over zvars as sparse {column: exponent}, and root weight rows."""
     idx = {z: i for i, z in enumerate(zvars)}
     zset = set(zvars)
+    rows = []
 
     def mons(terms):
         out = {}
@@ -71,16 +124,31 @@ def _poly_monomials(expr, zvars):
                 if k in idx:
                     e = _exponent(v)
                     if e:
-                        a[idx[k]] = e
-                elif k.free_symbols & zset:
+                        a[idx[k]] = a.get(idx[k], 0) + e
+                elif not k.free_symbols & zset:
+                    continue
+                elif k.is_Add or k.is_Mul or k.is_Pow:
+                    bp, bq, brows = _poly_monomials(k, zvars)
+                    if not bp:
+                        continue
+                    rows.extend(brows)
+                    rows.extend(r for r in (_diff_row(x, bp[0]) for x in bp[1:]) if r is not None)
+                    rows.extend(r for r in (_diff_row(x, bq[0]) for x in bq[1:]) if r is not None)
+                    e = _exponent(v)
+                    for j in set(bp[0]) | set(bq[0]):
+                        a[j] = a.get(j, 0) + e * (bp[0].get(j, 0) - bq[0].get(j, 0))
+                else:
                     raise InapplicableError(
                         "not a monomial in the coordinates: %s" % spy.Mul(*[b**e for b, e in powers])
                     )
+            a = {j: x for j, x in a.items() if x}
             out.setdefault(tuple(sorted(a.items())), a)
         return list(out.values())
 
-    p, q = _expanded(expr)
-    return mons(p), mons(q)
+    nd = _expanded(expr)
+    if nd is None:
+        return [_tree_weight(spy.sympify(expr), idx, rows)], [{}], rows
+    return mons(nd[0]), mons(nd[1]), rows
 
 
 def _diff_row(a, b, t=None):
@@ -102,16 +170,18 @@ def _diff_row(a, b, t=None):
 
 @functools.lru_cache(maxsize=4096)
 def _expr_rows(expr, target, zvars):
-    """The scaling rows equating the monomial weights of expr per side, the sides apart by the weight of `target`."""
-    pmon, qmon = _poly_monomials(expr, zvars)
-    cand = [_diff_row(a, pmon[0]) for a in pmon[1:]] + [_diff_row(b, qmon[0]) for b in qmon[1:]]
+    """The scaling rows that equate the monomial weights within the numerator and within the denominator of expr, the
+    two differing by the weight of `target`."""
+    pmon, qmon, rows = _poly_monomials(expr, zvars)
+    cand = rows + [_diff_row(a, pmon[0]) for a in pmon[1:]] + [_diff_row(b, qmon[0]) for b in qmon[1:]]
     if pmon and qmon:
         cand.append(_diff_row(pmon[0], qmon[0], target if target >= 0 else None))
     return tuple(tuple(r.items()) for r in cand if r is not None)
 
 
 def _exp_split(expr, logs=False):
-    """expr with exponentials, trig and, with `logs`, log atoms as fresh symbols, and their arguments."""
+    """expr with exponential, trigonometric and, if `logs` is set, logarithmic atoms replaced by new symbols, and the
+    arguments of the atoms."""
     exps = []
 
     def rec(e):
@@ -133,7 +203,7 @@ def _exp_split(expr, logs=False):
 
 
 def _power_atoms(exprs, states, frozen):
-    """{x**e: fresh symbol} for powers of a coordinate x with a non-numeric exponent e free of the states; under a
+    """{x**e: new symbol} for powers of a coordinate x with a non-numeric exponent e free of the states; under a
     scaling such a power has the weight e times the weight of x."""
     out = {}
     for e in exprs:
@@ -229,7 +299,8 @@ def _weighted_degree(e, w):
         return w.get(str(e), 0)
     if e.is_Add:
         ds = [_weighted_degree(a, w) for a in e.args]
-        return ds[0] if None not in ds and len({spy.expand(d) for d in ds}) == 1 else None
+        # cancel is a normal form of rational weights, expand only of polynomial ones
+        return ds[0] if None not in ds and len({spy.cancel(d) for d in ds}) == 1 else None
     if e.is_Mul:
         tot = 0
         for a in e.args:
@@ -250,38 +321,59 @@ def _weighted_degree(e, w):
     return None
 
 
+def _tape_key(t):
+    """The parts of a tape required by verify_scalings(), in hashable form."""
+    evs = tuple((str(e["value"]), str(e["method"]), str(e["var"])) for e in _as_list(t.get("ver_ev", [])))
+    t0 = tuple((str(e["value"]), str(e["method"]), str(e["var"])) for e in _as_list(t.get("ver_t0", [])))
+    return (
+        tuple(
+            map(
+                str,
+                _as_list(t.get("model_lines", [])) + _as_list(t.get("ver_ic", [])) + _as_list(t.get("ver_rest", [])),
+            )
+        ),
+        tuple(map(str, _as_list(t.get("obs_lines", [])))),
+        tuple("_ = %s" % v for v, _, _ in evs + t0),
+        (("_ = %s" % t["ver_time"],) if t.get("ver_time") else ()),
+        evs + t0,
+    )
+
+
+@functools.lru_cache(maxsize=65536)
+def _parsed(text):
+    """The right-hand side of the line `text` (or the expression itself without "=") as a sympy expression."""
+    rhs = _clean(text).split("=", 1)[-1] if "=" in text else text
+    _, parse = _make_local_parse(["_ = %s" % rhs])
+    return spy.sympify(parse(rhs))
+
+
+@functools.lru_cache(maxsize=1024)
+def _tape_checks(key):
+    """The checks of one tape as (expression, target), where the target is a state name, or None for zero."""
+    eqs, obs, _, time_line, evs = key
+    checks = []
+    for l in eqs:
+        if "=" in l:
+            checks.append((_parsed(l), _clean(l).split("=", 1)[0].strip()))
+    for l in obs:
+        if "=" in l:
+            checks.append((_parsed(l), None))
+    for v, method, var in evs:
+        checks.append((_parsed(v), None if method == "multiply" else var))
+    for l in time_line:
+        checks.append((_parsed(l), None))
+    return tuple(checks)
+
+
 def verify_scalings(scalings, tapes, shifts=()):
     """One bool per scaling: whether it leaves every tape's equations, observables, values and events invariant.
 
     Weights may be symbolic in coordinates the scaling leaves fixed. A coordinate in `shifts` (the logarithm of a
-    scaled coordinate) is translated, not scaled: it may occur only in the constant equation and value of itself."""
-    lines = []
-    for t in tapes:
-        lines += _as_list(t.get("model_lines", [])) + _as_list(t.get("obs_lines", []))
-        lines += _as_list(t.get("ver_ic", [])) + _as_list(t.get("ver_rest", []))
-        lines += ["_ = %s" % e["value"] for e in _as_list(t.get("ver_ev", [])) + _as_list(t.get("ver_t0", []))]
-        if t.get("ver_time"):
-            lines.append("_ = %s" % t["ver_time"])
-    _, parse = _make_local_parse(lines)
-
-    def split(line):
-        lhs, rhs = _clean(line).split("=", 1)
-        return lhs.strip(), spy.sympify(parse(rhs))
-
-    checks = []  # (expression, target: state name, None for 0)
-    for t in tapes:
-        for l in _as_list(t.get("model_lines", [])) + _as_list(t.get("ver_ic", [])) + _as_list(t.get("ver_rest", [])):
-            if "=" in l:
-                x, e = split(l)
-                checks.append((e, x))
-        for l in _as_list(t.get("obs_lines", [])):
-            if "=" in l:
-                checks.append((split(l)[1], None))
-        for ev in _as_list(t.get("ver_ev", [])) + _as_list(t.get("ver_t0", [])):
-            e = spy.sympify(parse(str(ev["value"])))
-            checks.append((e, None if str(ev["method"]) == "multiply" else str(ev["var"])))
-        if t.get("ver_time"):
-            checks.append((spy.sympify(parse(t["ver_time"])), None))
+    scaled coordinate) is translated, not scaled: it may occur only in the constant equation and the value of the
+    coordinate itself."""
+    keys = [_tape_key(t) for t in tapes]
+    _, parse = _make_local_parse([line for k in keys for part in k[:4] for line in part])
+    checks = [c for k in keys for c in _tape_checks(k)]
     # each distinct check once, with the symbols of the check; one free of the support has degree 0
     checks = list(dict.fromkeys(checks))
     syms = [{str(x) for x in e.free_symbols} for e, _ in checks]
@@ -303,7 +395,9 @@ def verify_scalings(scalings, tapes, shifts=()):
                 ok = False
                 break
             d = _weighted_degree(e, w) if es & sup else 0
-            if d is None or spy.expand(d - (w.get(target, 0) if target else 0)) != 0:
+            # a translated coordinate has an invariant right-hand side
+            goal = w.get(target, 0) if target and target not in moved else 0
+            if d is None or spy.cancel(d - goal) != 0:
                 ok = False
                 if state.env("LIEDIAG"):
                     print("[liediag] scaling fails at %s -> %s: degree %s" % (target, str(e)[:120], d), flush=True)
@@ -324,10 +418,9 @@ def _scaling_nonid(gens, znames, nz):
 
 
 def _scaling_gens_recast(gens, znames, nz, recast):
-    """Generators of span(gens) with c_E = exp * c_base imposed, weights possibly symbolic in exp."""
+    """Generators of the subspace of span(gens) that satisfies c_E = exp * c_base, weights possibly symbolic in exp."""
     if not gens:
         return []
-    G = spy.Matrix(gens)  # rows = basis vectors, cols = coords
     idx = {nm: j for j, nm in enumerate(znames)}
     rel_rows = []
     for rc in recast:
@@ -337,13 +430,20 @@ def _scaling_gens_recast(gens, znames, nz, recast):
         exp_sym = spy.sympify(exp)
         j_e, j_b = idx[E], idx[base]
         # (G[:,E] - exp*G[:,base]) . alpha = 0 over the basis coefficients alpha
-        rel_rows.append([G[i, j_e] - exp_sym * G[i, j_b] for i in range(G.rows)])
+        rel_rows.append([int(g[j_e]) - exp_sym * int(g[j_b]) for g in gens])
     if not rel_rows:
         return [[spy.Integer(x) for x in g] for g in gens]
     alphas = spy.Matrix(rel_rows).nullspace()  # over Q(exp)
+    support = [[(j, int(x)) for j, x in enumerate(g) if x != 0] for g in gens]
     out = []
     for a in alphas:
-        v = [spy.together(sum(a[i] * G[i, j] for i in range(G.rows))) for j in range(nz)]
+        acc = {}
+        for ai, row in zip(a, support):
+            if ai == 0:
+                continue
+            for j, x in row:
+                acc[j] = acc.get(j, spy.Integer(0)) + ai * x
+        v = [spy.together(acc[j]) if j in acc else spy.Integer(0) for j in range(nz)]
         # L = log(base) shifts by c_base*log(lam) under the scaling; the kernel above
         # leaves it at 0, the joint nullspace contains the shift
         for rc in recast:
@@ -369,8 +469,8 @@ def scaling_symmetries_per_condition(
 
     The rows of condition c over the states of c and the shared parameters are [A_c | B_c]. A parameter weight p
     extends to the states of condition c exactly when B_c p lies in the column space of A_c, i.e. when n B_c p = 0
-    for every n with n A_c = 0; the state weights s_c then solve A_c s_c = -B_c p. A condition whose states do not
-    move keeps weight 0 on them."""
+    for every n with n A_c = 0; the state weights s_c then solve A_c s_c = -B_c p. In a condition with invariant
+    states, the weights of the states are 0."""
     per_cond_model = [_as_list(m) for m in per_cond_model]
     per_cond_obs = [_as_list(o) for o in per_cond_obs]
     K = len(per_cond_model)
@@ -479,8 +579,8 @@ def scaling_symmetries_multi(
     extra_obs=None,
     powers=False,
 ):
-    """Scaling symmetries common to every condition; `inputs` and `fixed` do not scale. With `powers`, a power of a
-    coordinate with a free exponent has the weight of the exponent times that of the coordinate."""
+    """Scaling symmetries common to every condition; `inputs` and `fixed` are not scaled. With `powers`, the weight of a
+    power with a free exponent is the exponent times the weight of the coordinate."""
     per_cond_model = [_as_list(m) for m in per_cond_model]
     per_cond_obs = [_as_list(o) for o in per_cond_obs]
     extra_model = [_as_list(m) for m in (extra_model or [[] for _ in per_cond_model])]

@@ -2,7 +2,7 @@
 
 import sympy as spy
 
-from .modp import _eval_terms, _mono_nz, _poly_terms, _solve_mod
+from .modp import Tree, _eval_terms, _mono_nz, _poly_terms, _solve_mod
 from .parse import _as_list
 from .steady import _ss_compile
 
@@ -30,7 +30,7 @@ def _ser_inv(a, p, T):
 
 
 def _ser_terms(terms, gser, p, T, pw):
-    """Term list at series values of the generators, truncated at eps^T; `pw` caches generator powers."""
+    """Value of a term list at power series of the generators, truncated at eps^T; `pw` caches the generator powers."""
     out = [0] * (T + 1)
     for expo, (cn, cd) in terms:
         c = cn % p * pow(cd % p, p - 2, p) % p
@@ -50,6 +50,8 @@ def _ser_terms(terms, gser, p, T, pw):
 
 
 def _ser_value(numden, gser, p, T, pw):
+    if isinstance(numden, Tree):
+        return numden.series(gser, T + 1, p)
     num = _ser_terms(numden[0], gser, p, T, pw)
     den = _ser_terms(numden[1], gser, p, T, pw)
     if den == [1] + [0] * T:

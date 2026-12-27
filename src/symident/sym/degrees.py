@@ -1,11 +1,11 @@
-"""Degrees of the Taylor coefficients of the observables in the coordinates, from the recursion of the series run
+"""Degrees of the Taylor coefficients of the observables in the coordinates, from the recursion of the series evaluated
 on degree bounds instead of values (docs/method/global.rst, "The verified count")."""
 
 from fractions import Fraction
 
 
 class Atoms:
-    """The factors of the denominators, each with a degree bound; one factor per object divided by."""
+    """The factors of the denominators, each with a degree bound; every divisor object is one factor."""
 
     def __init__(self):
         self.deg, self._divisors = [], {}
@@ -22,8 +22,8 @@ class Atoms:
 
 
 class Deg:
-    """A rational function of the coordinates by degree bounds only: the degree of the numerator and the
-    denominator as a product of factors of Atoms; a number is kept exactly, zero only where exactly zero."""
+    """A rational function of the coordinates represented by degree bounds: the degree of the numerator and the
+    denominator as a product of factors of Atoms. Numbers are exact, and zero denotes an exact zero only."""
 
     __slots__ = ("A", "dn", "den", "c")
 

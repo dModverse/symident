@@ -1,15 +1,19 @@
 """Kernel entries as rational functions N/D of parameters and one condition's resting state, from series on lines."""
 
 import itertools
+import math
 import re
 
 import numpy as np
 import sympy as spy
 
-from ... import _core
-from ...errors import SYMPY_FAILS, swallow, sympy_fail
+from ... import _core, session
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, swallow, sympy_fail
 from ...gfp import PRIMES, invmod, mulmod, prime_run, random_point, verify_prime
+from ...sym.exact import bounded_cancel, linear_in, too_large
+from ...sym.factor import factor
 from ...sym.linalg import sym_rat_recon_big
+from ...sym.parse import CLEAR_TERMS, term_count
 from ..closedform import poly_string
 from ..fields import ser_mul
 from ..series import series_null
@@ -18,6 +22,8 @@ _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 _N_PRIMES = 12
 _MAX_UNKNOWNS = 1200
 _N_BASES = 32
+# products of the terms of linear resting balances up to which they are solved for the states
+_MAX_PRODUCTS = 10**6
 
 
 def _monomials(nv, deg, banned):
@@ -54,7 +60,8 @@ def _leading(lines, names):
 
 
 def reduce_relations(lines, states, zero=()):
-    """`lines` with `zero` at zero and states entering linearly eliminated unless all do: (core states, equations)."""
+    """`lines` with the states `zero` set to zero and linearly occurring states eliminated, unless all states occur
+    linearly: (core states, equations)."""
     zsub = {spy.Symbol(z): spy.Integer(0) for z in zero}
     syms = [spy.Symbol(x) for x in states]
     eqs = []
@@ -71,6 +78,8 @@ def reduce_relations(lines, states, zero=()):
             return list(states), [str(x) for x in lines]
 
     def degree(e, x):
+        if term_count(e) > CLEAR_TERMS:
+            return None
         try:
             return spy.Poly(e, x).degree()
         except SYMPY_FAILS as exc:
@@ -84,17 +93,21 @@ def reduce_relations(lines, states, zero=()):
         best = None
         for i, e in enumerate(eqs):
             for x in core:
-                if x in e.free_symbols and degree(e, x) == 1:
+                if x in e.free_symbols and linear_in(e, x):
                     uses = sum(x in f.free_symbols for f in eqs)
                     if best is None or (uses, -core.index(x)) < best[0]:
                         best = ((uses, -core.index(x)), i, x)
         if best is None:
             break
         _, i, x = best
-        c1, c0 = spy.Poly(eqs[i], x).all_coeffs()
-        sol = spy.cancel(-c0 / c1)
-        eqs = [spy.numer(spy.together(f.xreplace({x: sol}))) for j, f in enumerate(eqs) if j != i]
-        eqs = [f for f in eqs if f != 0]
+        c1, c0 = (e.xreplace({x: spy.Integer(0)}) for e in (spy.diff(eqs[i], x), eqs[i]))
+        sol = bounded_cancel(-c0 / c1)
+        rest = None if sol is None else [spy.numer(spy.together(f.xreplace({x: sol}))) for f in eqs[:i] + eqs[i + 1 :]]
+        # past the cap the states so far stay eliminated: the system is equivalent after each step
+        if rest is None or any(too_large(f) for f in rest):
+            session.note("limits", f"the resting balances keep {len(core)} states: {x} exceeds the cap on the size")
+            break
+        eqs = [f for f in rest if f != 0]
         core.remove(x)
     return [str(x) for x in core], [str(e) for e in eqs]
 
@@ -112,7 +125,8 @@ class StateFit:
         hom.rec.pool_next += _N_BASES * (n + 1)
 
     def use(self, mis):
-        """Resting states of one condition per resting model in `mis` as variables, _c<k> for several."""
+        """Use the resting states of one condition per resting model in `mis` as variables, _c<k> for several
+        conditions."""
         sys = self.sys
         self.states, self.var, self.relations = [], {}, {}
         used, seen = [], set()
@@ -171,6 +185,9 @@ class StateFit:
                     return {}
                 if P.total_degree() == 1:
                     eqs.append(P.as_expr())
+            # the terms of the determinant are at most the products of one term per balance
+            if math.prod(len(spy.Add.make_args(e)) for e in eqs) > _MAX_PRODUCTS:
+                return {}
             sol = spy.solve(eqs, list(syms.values()), dict=True)
             if len(sol) != 1 or set(sol[0]) != set(syms.values()):
                 return {}
@@ -184,7 +201,8 @@ class StateFit:
             return expr
         loc = {t: spy.Symbol(t) for t in _IDENT.findall(expr)}
         e = spy.sympify(expr.replace("^", "**"), locals=loc)
-        return str(spy.factor(spy.cancel(e.subs(subs)))).replace("**", "^")
+        out = bounded_cancel(e.subs(subs))
+        return expr if out is None else str(factor(out)).replace("**", "^")
 
     def banned(self, names):
         """Leading terms of the reduced resting equations of the used conditions, states renamed."""
@@ -208,7 +226,7 @@ class StateFit:
         return out
 
     def _rows(self, a, i, reli, mons, dg, p, T, n_rows, seed0):
-        """Rows [m(t)_k | -(e m)(t)_k] of the series identity, from lines until n_rows."""
+        """Rows [m(t)_k | -(e m)(t)_k] of the series identity, from as many lines as n_rows requires."""
         hom = self.hom
         names = self.names(reli)
         rows = []
@@ -251,7 +269,7 @@ class StateFit:
         return any(int(x) % p for x in M @ np.asarray(dv, dtype=object))
 
     def _line(self, d, T, p, seed):
-        """Series kernel along base + t d from the last base point that served at p, else from fresh resting points."""
+        """The series kernel along base + t d from the last valid base point at p, else from new resting points."""
         hom = self.hom
         key = ("tx", T, p, seed, tuple(sorted(d.items())))
         if key in self.lines:
@@ -355,7 +373,7 @@ class StateFit:
                 primes.append(p)
                 try:
                     rec = sym_rat_recon_big(np.stack(vecs, axis=1), primes)
-                except Exception as exc:
+                except ROUTE_FAILS as exc:
                     swallow(exc, "homotopy state lift")
                     rec = None
                 lifted = rec is not None and not any(dd == "0" for dd in rec["den"])
@@ -379,7 +397,7 @@ class StateFit:
         return num if den == "1" else f"({num})/({den})"
 
     def _verified(self, a, i, reli, rec, mons, T):
-        """The identity on fresh lines with a longer series, at a prime outside the lift."""
+        """Whether the identity is satisfied on new lines with a longer series, at a prime not used for the lift."""
         p = verify_prime()
         nm = len(mons)
         R = self._rows(a, i, reli, mons, 0, p, T, 2 * nm + 8, 424243)

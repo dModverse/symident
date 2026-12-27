@@ -68,7 +68,7 @@ def test_the_input_change_of_a_linear_input():
         ("-k*x + w*log(x)", "k*x/log(x)"),
     ],
 )
-def test_the_input_change_through_a_recast_or_a_log_chart(rhs, change):
+def test_the_input_change_through_a_recast_or_a_log_recast(rhs, change):
     r = si.detect(si.Model({"x": rhs}, {"y": "x"}, unknown_inputs=["w"]), reconstruct=True)
     assert {s.level for s in r.symmetries} == {"exact"} and r.info["rank_status"]["status"] == "proven"
     assert _same(_change(r, "k")["w"], change)
@@ -181,10 +181,10 @@ def test_full_rank_with_unknown_inputs_is_verified():
     r = si.detect(si.Model({"x": "-k*x + w1 + w2"}, {"y": "x", "yw": "w1 + w2"}, unknown_inputs=["w1", "w2"]))
     st = r.info["rank_status"]
     assert r.identifiable and r.info["projection"]["status"] == "verified"
-    assert st["status"] == "verified" and 0 < st["probability"] < 1e-6
+    assert st["status"] == "verified" and 0 < st["error_bound"] < 1e-6
 
 
-def test_an_unknown_input_under_a_log_chart_is_no_coordinate():
+def test_an_unknown_input_under_a_log_recast_is_no_coordinate():
     r = si.detect(si.Model({"x": "k0 + k/(1 + (x/(1 + w))^n) - x"}, {"y": "x"}, unknown_inputs=["w"]), reconstruct=True)
     assert "w" not in r.info["coordinates"] and r.info["rank_status"]["status"] == "proven"
     assert {s.level for s in r.symmetries} == {"exact"}
@@ -260,16 +260,30 @@ def test_the_count_takes_the_jets_of_an_unknown_input_as_unknowns():
     r = si.detect(si.Model({"x": "-k*x + w"}, {"y": "x^2"}, unknown_inputs=["w"]), reconstruct=True)
     out = r.discrete()
     info = out["info"]
-    assert info["count"] == 2 and info["certificate"]["complete"] == "verified" and 0 < info["count_bound"] < 1e-6
+    assert info["count"] == 2 and info["certificate"]["level"] == "verified" and 0 < info["count_bound"] < 1e-6
     (s,) = out["symmetries"]
     assert s["map"] == {"x": "-x"} and s["level"] == "exact" and s["state_maps"] == [{"x": "-x", "w": "-w"}]
+
+
+def test_a_map_keeps_the_output_where_the_jets_of_the_input_solve_the_equations_of_the_fiber():
+    from symident.detection import discrete, uinputs
+
+    odes = {"x1": "-k1*x1", "x2": "-k2*x2", "z": "w^2 + w - k3*z"}
+    m = si.Model(odes, {"y1": "x1 + x2", "y2": "z", "y3": "k3*z"}, unknown_inputs=["w"])
+    r = si.detect(m, reconstruct=True)
+    coords = r.info["coordinates"]
+    parts, _ = r._fiber_parts(6, "discrete()")
+    fib = discrete.Fiber(discrete.Series(parts, coords), [4, 1, 1])
+    k1, k2, x1, x2 = spy.symbols("k1 k2 x1 x2")
+    assert uinputs.preserved(fib, {k1: k2, k2: k1, x1: x2, x2: x1})
+    assert not uinputs.preserved(fib, {k1: k2, k2: k1})
 
 
 def test_the_count_leaves_out_the_jets_the_output_does_not_read():
     # the flux cancels in y1: the jets above the order the outputs read would leave a free direction
     r = si.detect(si.Model(*FLUX, unknown_inputs=["w"]), reconstruct=True)
     info = r.discrete()["info"]
-    assert info["count"] == 1 and info["certificate"]["complete"] == "verified"
+    assert info["count"] == 1 and info["certificate"]["level"] == "verified"
     assert info["reduced"]["coordinates"] and "w" not in info["reduced"]["coordinates"]
 
 
@@ -283,3 +297,9 @@ def test_a_direction_the_inputs_absorb_in_several_conditions_keeps_without_a_pro
     red = si.reduce(si.detect(m, reconstruct=True))
     (b,) = red.to_dict()["blocks"]
     assert red.remaining and b["status"] == "unresolved" and "one condition" in b["reason"]
+
+
+def test_an_observable_that_reads_no_input_needs_no_derivatives():
+    odes = {"y": "-Vm*y/(K + y) - c*y*z", "z": "p*y/(q + z) - Vz*z/(Kz + z + y)", "x": "w - y"}
+    r = si.detect(si.Model(odes, {"o1": "y", "o2": "z", "o3": "x"}, unknown_inputs=["w"]))
+    assert r.rank == r.dim and r.discrete(points=1)["info"]["count"] == 1

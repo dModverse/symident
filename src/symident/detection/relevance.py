@@ -1,4 +1,4 @@
-"""Leaves that move each kernel entry, and a sample bank shared by the dense fits."""
+"""Leaves on which each kernel entry depends, and a sample bank shared by the dense fits."""
 
 import math
 
@@ -14,7 +14,7 @@ def _optimistic(residue_fn):
 
 
 def direction_relevance(f, ref, pivots, z_slots, n_leaves, point0, rel_probe, residue_fn):
-    """Base nullspace vector, the support columns and the leaves moving each entry."""
+    """The nullspace vector at the base point, the support columns and the leaves on which each entry depends."""
     P = PRIMES[0]
     zvals0 = None if z_slots is None else np.asarray(point0)[z_slots]
 
@@ -49,7 +49,7 @@ def direction_relevance(f, ref, pivots, z_slots, n_leaves, point0, rel_probe, re
 
 
 def dense_need(rel_by_entry, ctrl, degrees=None):
-    """Sample count the dense interpolation needs, and whether any entry is dense."""
+    """The number of samples required by the dense interpolation, and whether any entry is dense."""
 
     def is_dense(r):
         return 1 <= len(r) <= ctrl["relevance_cap"]
@@ -63,7 +63,7 @@ def dense_need(rel_by_entry, ctrl, degrees=None):
     return {"max_need": int(max(needs, default=0)), "any_dense": bool(needs)}
 
 
-def build_shared_bank(union, need_pts, point0, pool, pool_next, kbatch, pivots, nt_used, n_p, ctrl=None):
+def build_shared_bank(union, need_pts, point0, pool, pool_next, kbatch, pivots, nt_used, n_p):
     """Pivot-consistent points over the union of relevant leaves, kernels per point and prime."""
     nu = len(union)
     U = np.zeros((0, nu), dtype=np.int64)

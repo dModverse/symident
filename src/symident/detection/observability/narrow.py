@@ -5,7 +5,7 @@ import re
 import numpy as np
 
 from ... import _core, session, state
-from ...errors import SYMPY_FAILS, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, swallow, sympy_fail
 from ...gfp import PRIMES, invmod, mulmod
 from ...rexpr import sym_sort
 from ...sym.shared import kernel_tapes
@@ -105,9 +105,9 @@ class Narrow:
         return [run.modulo_nuisance(o, q, nc) for o, q in zip(out, prime_vec)] if nc else out
 
     def _cover(self):
-        """The conditions whose rows on the support reach the rank of all of them at the base point (sym_obs_cover):
-        their kernel on the support is the kernel of all conditions there, so the fits read them alone; the
-        closed form is checked on every condition afterwards."""
+        """Determine the conditions whose rows on the support attain the rank of all conditions at the base point
+        (sym_obs_cover): their kernel on the support is the kernel of all conditions there, so the fits use these
+        conditions only; the closed form is subsequently checked on every condition."""
         an, run = self.an, self.an.run
         if an.joint or run.has_gaps or an.transient or run.nuis_cols or len(run.tapes) < 16:
             return
@@ -128,7 +128,7 @@ class Narrow:
         self.sub = (idx, kernel_tapes([run.tapes[i] for i in idx]))
 
     def lanes(self):
-        """Analysis.lanes on the conditions the kernels of the support read, at the Lie order of the support."""
+        """Analysis.lanes on the conditions used for the kernels of the support, at the Lie order of the support."""
         f = self.an.lanes()
         if f is None or self.an.joint:
             return None
@@ -159,11 +159,11 @@ class Narrow:
         return out
 
     def _touched(self):
-        """The conditions with a row on the support; False when there is none."""
+        """Set `conds` to the conditions with a row on the support; False when none exists or the kernel fails."""
         an, rec = self.an, self.rec
         try:
             tc = an.sys.chunk([an.sc["point0"]], [PRIMES[0]], self.nt, cols=self.cols, touch=True)
-        except Exception as e:
+        except ROUTE_FAILS as e:
             swallow(e, "narrow support check")
             tc = [{"ok": False, "why": str(e)}]
         if not ok(tc[0]):
@@ -176,7 +176,7 @@ class Narrow:
         return True
 
     def _jet(self, limit):
-        """A closed form from Taylor jets along the support; None if not found."""
+        """A closed form from Taylor jets along the support; None where none is obtained."""
         an, rec, run = self.an, self.rec, self.an.run
         if state.env("NOJET") or self.m > 6:
             return None
@@ -223,7 +223,7 @@ class Narrow:
             sympy_fail(err)
             rec.tlog(f"narrow: jet error: {err}")
             jg = None
-        except Exception as err:
+        except ROUTE_FAILS as err:
             swallow(err, "jets")
             rec.tlog(f"narrow: jet error: {err}")
             jg = None
@@ -248,8 +248,8 @@ class Narrow:
         }
 
     def _entries_fit(self, ref, rel):
-        """Whether, past the direction cap, every entry stays within the cap of the sparse fit, so that no
-        translation group is needed."""
+        """Whether, beyond the direction cap, every entry remains within the cap of the sparse fit, so that no
+        translation group is required."""
         if not self.wide:
             return False
         an = self.an
@@ -292,8 +292,8 @@ class Narrow:
 
     def _read_off(self, want):
         """The direction where the entries are constants, or constants times the coordinate (a scaling on the
-        support, the direction times the anchor coordinate): read at the base point, held at two fresh points and
-        lifted from the primes; None otherwise."""
+        support, the direction times the anchor coordinate): determined at the base point, confirmed at two fresh
+        points and lifted from the primes; None otherwise."""
         an, sc, P = self.an, self.an.sc, PRIMES[0]
         zs = an.z_slots
         if not len(zs):
@@ -347,8 +347,8 @@ class Narrow:
         }
 
     def _shorter_order(self, ref, want):
-        """The lowest Lie order among the powers of two from 4 below the order of the kernel that still gives the
-        direction."""
+        """The kernel at the lowest Lie order, among the powers of two from 4 below the current order `nt`, that still
+        yields the direction, with `nt` set to that order; `ref` if there is none."""
         k = 4
         while k < self.nt:
             rk = self.kc(self.an.sc["point0"], PRIMES[0], k)
@@ -378,7 +378,8 @@ class Narrow:
                     "type": "general",
                     "closed_form": True,
                     "route": "narrow (a column without rows)",
-                }
+                },
+                shared=True,
             )
         self.fpos = self.cols.index(self.anchor)
         if an.joint and not self._touched():
@@ -494,7 +495,7 @@ class Narrow:
             e["route"] = f"{e['route']}, {len(groups)} exchange group" + ("s" if len(groups) > 1 else "")
         return self._checked(e)
 
-    def _checked(self, e):
+    def _checked(self, e, shared=False):
         """The closed form `e` checked at fresh points, or marked for the joint check of the narrow route."""
         an, rec, sc = self.an, self.rec, self.an.sc
         if rec.dir_batch is not None and not an.joint:
@@ -507,11 +508,12 @@ class Narrow:
             an.leaf_names_aug,
             sc["point0"],
             sc["nt_used"],
-            an.kcall,
-            rec.pool_next,
+            rec.shared_kcall if shared else an.kcall,
+            0 if shared else rec.pool_next,
             an.nz,
             rec.dir_call,
-            env_fn=an.sys.rest_env if an.joint else None,
+            rest=an.sys if an.joint else None,
+            key="shared" if shared else None,
         ):
             return {
                 "support": e["support"],
@@ -523,7 +525,7 @@ class Narrow:
 
 
 def back_substituted(an, e):
-    """The closed form `e` in the coordinates of the model, the checked form kept."""
+    """The closed form `e` in the coordinates of the model, with the checked form retained."""
     eb = an.multi.get("exp_back") or {}
     if eb.get("names"):
         e.setdefault("checked", dict(e["vector"]))

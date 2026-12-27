@@ -144,12 +144,10 @@ def test_a_square_outside_the_domain_leaves_the_model_globally_identifiable():
 def _stage_toy(monkeypatch, d):
     """A block in x0, x1, x2 with the stage x0 + x1 = 0, 4 x0 x1 + d = 0 and x2 = x0, and the calls of
     _stage_points as (p, found)."""
-    import types
-
     from symident.detection import discrete
 
-    fib = types.SimpleNamespace(names=["x0", "x1", "x2"], allnames=["x0", "x1", "x2"], sep_mode={})
-    fib._ms_block = lambda idx, polys, sat, p: discrete.Fiber._ms_block(fib, idx, polys, sat, p)
+    fib = object.__new__(discrete.Fiber)
+    fib.names, fib.allnames, fib.sep_mode = ["x0", "x1", "x2"], ["x0", "x1", "x2"], {}
     polys = [{((0, 1),): 1, ((1, 1),): 1}, {((0, 1), (1, 1)): 4, (): d}, {((2, 1),): 1, ((0, 1),): -1}]
     calls, orig = [], discrete._stage_points
 
@@ -172,36 +170,28 @@ def test_a_block_past_an_eighth_of_the_cap_of_msolve_goes_by_stages(monkeypatch)
     from symident.detection import work
 
     discrete, fib, polys, calls = _stage_toy(monkeypatch, 4)
-    caps = []
-    orig = discrete._block_count
-
-    def record(*a):
-        caps.append(work.cap("msolve_work"))
-        return None if len(caps) == 1 else orig(*a)
-
-    monkeypatch.setattr(discrete, "_block_count", record)
-    with work.caps(msolve_work=800):
-        assert discrete._staged_count(fib, [0, 1, 2], polys, [], discrete.PRIMES[0]) == 2
-    # the block at once within an eighth of the cap, then the stage and the rest within the whole cap
-    assert caps[0] == 100 and calls == [(discrete.PRIMES[0], True)]
+    p = discrete.PRIMES[0]
+    with work.caps(msolve_work=50):
+        # within the whole cap the block at once has a count, within an eighth of it none
+        assert discrete._block_count(fib, [0, 1, 2], polys, [], p) == 2
+        with work.local_caps(msolve_work=50 / 8):
+            assert discrete._block_count(fib, [0, 1, 2], polys, [], p) is None
+        assert discrete._staged_count(fib, [0, 1, 2], polys, [], p) == 2
+    assert calls == [(p, True)]
 
 
 def test_a_stage_with_points_outside_gf_p_is_not_solved_over_q(monkeypatch):
+    from symident.detection import work
+
     discrete, fib, polys, calls = _stage_toy(monkeypatch, 0)
     p = discrete.PRIMES[0]
     # d a non-residue modulo p: the points of the stage, x0 = +-sqrt(d)/2, lie outside GF(p) and Q
     polys[1][()] = next(d for d in range(2, 100) if pow(d, (p - 1) // 2, p) == p - 1)
-    seen, orig = set(), discrete._block_count
-
-    def first_fails(fib_, idx, polys_, sat, p_):
-        # the first count at once of a block over Q fails, as on a block too large for it
-        if p_ == 0 and tuple(idx) not in seen:
-            seen.add(tuple(idx))
-            return None
-        return orig(fib_, idx, polys_, sat, p_)
-
-    monkeypatch.setattr(discrete, "_block_count", first_fails)
-    assert discrete._staged_count(fib, [0, 1, 2], polys, [], 0) == 2
+    with work.caps(msolve_work=60):
+        # over Q the block at once has a count within the cap, none within an eighth of it
+        with work.local_caps(msolve_work=60 / 8):
+            assert discrete._block_count(fib, [0, 1, 2], polys, [], 0) is None
+        assert discrete._staged_count(fib, [0, 1, 2], polys, [], 0) == 2
     assert calls == [(p, False)]
 
 
@@ -341,10 +331,40 @@ def test_a_switch_enters_with_copies_that_start_on_the_surface():
     r = si.detect(m, mode="global")
     (s,) = r.discrete_symmetries
     assert s["level"] == "exact" and same(s["map"]["k"], "-k") and s["preserves_domain"] is False
+    assert r.info["discrete"]["certificate"]["level"] == "verified"
     with pytest.warns(UserWarning, match="parameters alone"):
         si.detect(
             si.Model({"x": "piecewise(-k1*x, k1 > k2, -k2*x)"}, {"y": "x"}, regimes=["k1 - k2 > 0"]), mode="global"
         )
+
+
+def test_a_crossing_point_free_on_the_surface_is_verified_under_a_premise():
+    m = si.Model(
+        {"x": "piecewise(-k1*x + z, x + z > a, -k2*x)", "z": "-k3*z"},
+        {"y1": "x", "y2": "z"},
+        trafo={"x": "x0", "z": "z0"},
+    )
+    cert = si.detect(m, mode="global").info["discrete"]["certificate"]
+    assert cert["level"] == "verified"
+    assert [p["kind"] for p in cert["premises"]] == ["generic_crossing_point"]
+
+
+def test_a_switch_with_events_counts_from_the_start_and_keeps_the_events():
+    def run(value):
+        events = [{"var": "x", "time": "2", "value": value, "method": "add"}]
+        m = si.Model({"x": "piecewise(-k^2*x, x > a, -c*x)"}, {"y": "x"}, trafo={"x": "x0"}, events=events)
+        r = si.detect(m, mode="global")
+        return r.info["discrete"], r.discrete_symmetries
+
+    info, syms = run("a")
+    (s,) = syms
+    assert s["level"] == "exact" and same(s["map"]["k"], "-k")
+    assert info["count"] == 2
+    # an event that reads the parameter breaks the sign flip;
+    # the count from the start alone bounds the fiber from above only
+    info, syms = run("k")
+    assert all(s["level"] != "exact" for s in syms)
+    assert info["certificate"]["level"] == "open"
 
 
 def _swap_model(k01="k01", k12="k12", k21="k21"):
@@ -353,7 +373,7 @@ def _swap_model(k01="k01", k12="k12", k21="k21"):
     return si.Model(f, {"y": "x2", "y2": "z"}, known_inputs=["u"], trafo={"z": "1"})
 
 
-def test_each_side_of_a_discrete_symmetry_is_a_branch_chart():
+def test_each_side_of_a_discrete_symmetry_is_a_branch_reparametrization():
     import json
 
     from symident import rjson
@@ -366,7 +386,7 @@ def test_each_side_of_a_discrete_symmetry_is_a_branch_chart():
     b = bs["k12 > k01"]
     assert same(b["solved"]["k12"], "k01 + delta") and b["injective"] and b["reach"] and not b["unproven"]
     assert b["boundary"] == ["k01 - k12 = 0"] and b["trafo"]["c"] == "1"
-    # without a choice the branches are alternatives; with one, its chart is the trafo
+    # without a choice the branches are alternatives; with one, the reparametrization of that branch is the trafo
     assert {a["branch"] for a in red.alternatives if a.get("branch")} == set(bs)
     chosen = r.reduce(branch="k01 < k12")
     assert same(chosen.trafo["k12"], "k01 + delta") and chosen.checks["loop"]["ok"]
@@ -400,7 +420,7 @@ def test_a_chain_swaps_the_decay_rates_of_its_last_two_members():
     assert cert["orbit"] == 2 and cert["invariance"][0]["proven"]
     # the coefficients of the input-output relation of A and u lie in the field of the outputs; c, sh and the
     # symmetric functions of kR and kA follow from them
-    assert cert["complete"] == "exact" and cert["count_bound"] is None
+    assert cert["level"] == "exact" and cert["count_bound"] is None
     assert any(r.endswith("proven") for r in cert["exact"]["relations"])
 
 
@@ -471,7 +491,7 @@ def test_a_fiber_whose_invariants_are_output_functions_is_exact():
     r = si.detect(si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1)
     info = r.info["discrete"]
     cert = info["certificate"]
-    assert info["count"] == 2 and cert["orbit"] == 2 and cert["complete"] == "exact" and info["count_final"]
+    assert info["count"] == 2 and cert["orbit"] == 2 and cert["level"] == "exact" and info["count_final"]
     # x0 and k^2 generate the field fixed by k -> -k; both are rational in the Taylor coefficients
     assert {g["function"] for g in cert["exact"]["generators"]} == {"x0", "-k**2"}
     assert cert["count_bound"] is None and "unbounded" not in cert and "proven" in repr(r)
@@ -481,46 +501,44 @@ def test_a_known_constant_is_a_symbol_of_the_base_field_of_the_exact_count():
     m = si.Model({"x": "-k^2*D*x"}, {"y": "x"}, trafo={"x": "x0"}, fixed=["D"])
     cert = si.detect(m, mode="global", cores=1).info["discrete"]["certificate"]
     # k^2 D and D known give k^2
-    assert cert["complete"] == "exact" and cert["orbit"] == 2
+    assert cert["level"] == "exact" and cert["orbit"] == 2
 
 
 def test_a_count_of_one_without_a_count_over_q_is_taken_again_with_ten_times_the_cap(monkeypatch):
-    from symident.detection import discrete, fieldproof, work
+    from symident.detection import discrete, work
 
-    monkeypatch.setattr(
-        fieldproof, "exact_fiber", lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0}
-    )
-    orig, caps = discrete.q_count, []
+    orig, caps, cap = discrete.q_count, [], work.CAPS["msolve_work"]
 
-    def first_fails(fib, pt):
+    def fails_below_ten_times(fib, pt):
+        # the fault: msolve over Q gives no count within the cap
         caps.append(work.CAPS["msolve_work"])
-        return None if len(caps) == 1 else orig(fib, pt)
+        return orig(fib, pt) if caps[-1] >= 10 * cap else None
 
-    monkeypatch.setattr(discrete, "q_count", first_fails)
+    monkeypatch.setattr(discrete, "q_count", fails_below_ten_times)
     m = si.Model({"x": "-k*x"}, {"y": "x"}, trafo={"x": "x0"})
-    info = si.detect(m, mode="global", cores=1).info["discrete"]
-    assert info["count"] == 1 and info["certificate"]["complete"] == "verified"
-    assert caps[1] == 10 * caps[0]
+    # search_entries ends the exact search before the count over Q
+    info = si.detect(m, mode="global", cores=1, global_options={"search_entries": 1}).info["discrete"]
+    assert info["count"] == 1 and info["certificate"]["level"] == "verified"
+    assert caps[-1] == 10 * cap
 
 
 def test_a_point_where_the_fiber_leaves_the_domain_counts_none_and_is_not_verified(monkeypatch):
-    from symident.detection import discrete, fieldproof
+    from symident.detection import discrete, work
 
-    monkeypatch.setattr(
-        fieldproof, "exact_fiber", lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0}
-    )
     m = si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"})
-    cert = si.detect(m, mode="global", cores=1).info["discrete"]["certificate"]
-    assert cert["complete"] == "verified" and cert["count_bound"] * 2 ** cert["count_bits"] >= 1
+    off = {"search_entries": 1}
+    cert = si.detect(m, mode="global", cores=1, global_options=off).info["discrete"]["certificate"]
+    assert cert["level"] == "verified" and cert["count_bound"] * 2 ** cert["count_bits"] >= 1
     orig = discrete.q_count
 
     def at_zero(fib, point):
-        # at k = 0 both points k and -k meet the zero of the coordinate, which the saturation removes
+        # the fault: a random point where the fiber leaves the domain of the saturation
         return orig(fib, {**point, spy.Symbol("k"): spy.Integer(0)})
 
     monkeypatch.setattr(discrete, "q_count", at_zero)
-    cert = si.detect(m, mode="global", cores=1).info["discrete"]["certificate"]
-    assert cert["complete"] == "checked" and cert["count_bound"] is None and "unbounded" in cert
+    with work.caps(tower_work=1):
+        cert = si.detect(m, mode="global", cores=1, global_options=off).info["discrete"]["certificate"]
+    assert cert["level"] == "checked" and cert["count_bound"] is None and "unbounded" in cert
     assert "no finite count over Q at the random integer point" in cert["count_bound_why"]
 
 
@@ -551,17 +569,16 @@ def test_the_fixed_field_of_a_swap_is_generated_by_the_symmetric_functions():
 
 
 def test_a_bezout_number_past_the_bits_of_the_point_leaves_the_count_checked(monkeypatch):
-    from symident.detection import discrete, fieldproof
+    from symident.detection import discrete
 
-    monkeypatch.setattr(
-        fieldproof, "exact_fiber", lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0}
-    )
-    monkeypatch.setattr(discrete, "_fiber_degrees", lambda fib: [10**2000, 10**2000])
-    monkeypatch.setattr(discrete, "_x_bezout", lambda fib: None)
-    cert = si.detect(si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1).info["discrete"][
-        "certificate"
-    ]
-    assert cert["complete"] == "checked" and "bits" in cert["count_bound_why"]
+    monkeypatch.setattr(discrete, "_VERIFIED_BITS", discrete._MIN_BITS - 1)
+    cert = si.detect(
+        si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"}),
+        mode="global",
+        cores=1,
+        global_options={"search_entries": 1},
+    ).info["discrete"]["certificate"]
+    assert cert["level"] == "checked" and "bits" in cert["count_bound_why"]
 
 
 def test_msolve_output_over_q_is_read_exactly():
@@ -598,24 +615,24 @@ def test_a_polynomial_in_more_symbols_than_the_recursion_limit_is_read():
 
 
 def test_a_verified_count_at_a_point_of_thousands_of_digits(monkeypatch):
-    from symident.detection import discrete, fieldproof
+    from symident.detection import discrete
 
-    monkeypatch.setattr(
-        fieldproof, "exact_fiber", lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0}
-    )
     # the Taylor coefficients at the point pass the default limit of digits of int()
     monkeypatch.setattr(discrete, "_MIN_BITS", 4000)
-    cert = si.detect(si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1).info["discrete"][
-        "certificate"
-    ]
-    assert cert["complete"] == "verified" and cert["count_bits"] == 4000
+    cert = si.detect(
+        si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"}),
+        mode="global",
+        cores=1,
+        global_options={"search_entries": 1},
+    ).info["discrete"]["certificate"]
+    assert cert["level"] == "verified" and cert["count_bits"] == 4000
 
 
 def test_a_parameter_read_only_as_a_fourth_power_has_maps_over_q_of_i_from_monodromy():
     # k and -k are rational maps; i*k and -i*k have the output of k as well, over Q(i)
     r = si.detect(si.Model({"x": "-k^4*x"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1)
     info = r.info["discrete"]
-    assert info["count"] == 4 and info["certificate"]["orbit"] == 4 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 4 and info["certificate"]["orbit"] == 4 and info["certificate"]["level"] == "exact"
     assert not any(lim.startswith("k enters only as k^4") for lim in info["limits"])
     over_i = [s for s in r.discrete_symmetries if "monodromy" in s["found_by"]]
     assert sorted((spy.sympify(s["map"]["k"]) / spy.Symbol("k") for s in over_i), key=str) == sorted(
@@ -634,31 +651,61 @@ def test_an_exponential_of_a_state_is_counted_on_the_relaxed_model():
     info, _ = _relaxed({"x": "-k*exp(x/c)"}, {"y": "x"})
     (lf,) = info["relaxed"]["leaves"]
     assert lf["kind"] == "exp" and same(lf["start"], "exp(x/c)")
-    assert info["count"] == 1 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 1 and info["certificate"]["level"] == "exact"
 
 
 def test_a_free_power_drops_the_coordinate_its_constant_term_determines():
     info, _ = _relaxed({"x": "-k*x^n/(K^n + x^n)"}, {"y": "x"})
     assert list(info["relaxed"]["dropped"]) == ["K"]
-    assert info["count"] == 1 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 1 and info["certificate"]["level"] == "exact"
 
 
 def test_a_logarithm_of_a_state_is_an_independent_leaf():
     info, _ = _relaxed({"x": "-k*x + p*log(x)"}, {"y": "x"})
     assert info["relaxed"]["premise"] is None
-    assert info["count"] == 1 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 1 and info["certificate"]["level"] == "exact"
+
+
+def test_a_scaling_of_a_signed_coordinate_hides_no_second_value():
+    # y2 = x^2*exp(z): x and -x give one output, and the scaling x -> l*x, W -> W/l^2 joins them for complex l only
+    m = si.Model({"z": "-k*z"}, {"y1": "z", "y2": "x^2*exp(z)"}, positive=["k", "z"])
+    d = si.detect(m, mode="global").info["discrete"]
+    assert d["certificate"]["level"] == "open" and "not positive" in d["relaxed"]["why"]
+    m = si.Model({"z": "-k*z"}, {"y1": "z", "y2": "x^2*exp(z)"})
+    d = si.detect(m, mode="global").info["discrete"]
+    assert d["count_domain"] == 1
+
+
+def test_a_replaced_coordinate_that_another_start_reads_moves_with_the_new_one():
+    # (a, c) and (a*exp(2c - 3), 3 - c) give one output
+    m = si.Model({"z": "-k*z"}, {"y1": "z", "y2": "a*exp(c)", "y3": "exp(z)*exp(c^2 - 3*c)"})
+    d = si.detect(m, mode="global").info["discrete"]
+    assert d["certificate"]["level"] == "open"
+
+
+def test_a_rate_with_a_logarithm_has_no_sign_by_coefficients():
+    from symident.detection.relax import _sign_on_orthant
+
+    a, b = spy.symbols("a b")
+    assert _sign_on_orthant(a * spy.log(b) + a, {a, b}) == 0
+
+
+def test_the_start_of_a_logarithm_takes_both_signs():
+    # y1 = k*(log(x0) - a*t), y2 = a*x0: a*k and x0*log(x0) are fixed, two values of x0 below 1
+    info, _ = _relaxed({"x": "-a*x"}, {"y1": "k*log(x)", "y2": "x0*a"}, trafo={"x": "x0"})
+    assert info["certificate"]["level"] == "open"
 
 
 def test_a_map_of_the_relaxed_model_that_keeps_the_leaves_is_a_map_of_the_model():
     info, syms = _relaxed({"x1": "-(k1 + k2)*x1 - a*x1*exp(x1/c)", "x2": "k1*k2*x1"}, {"y1": "x1", "y2": "x2"})
-    assert info["count"] == 2 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 2 and info["certificate"]["level"] == "exact"
     (s,) = syms
     assert s["level"] == "exact" and same(s["map"]["k1"], "k2")
 
 
 def test_a_leaf_the_output_does_not_fix_leaves_the_count_open():
     info, _ = _relaxed({"x1": "-(k1 + k2)*x1*exp(x1/c)", "x2": "k1*k2*x1"}, {"y1": "x1", "y2": "x2"})
-    assert info["certificate"]["complete"] == "open" and "new coordinate" in info["relaxed"]["why"]
+    assert info["certificate"]["level"] == "open" and "new coordinate" in info["relaxed"]["why"]
 
 
 def _leaf(name, value):
@@ -709,7 +756,7 @@ def test_a_condition_without_one_sign_along_the_orbit_is_not_monotone():
 def test_a_known_input_inside_a_term_becomes_a_state_with_a_known_start():
     info, _ = _relaxed({"x": "-k*x*exp(u/c)"}, {"y": "x"}, known_inputs=["u"])
     assert info["relaxed"]["model"]["trafo"]["u"].startswith("si_u0")
-    assert info["count"] == 1 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 1 and info["certificate"]["level"] == "exact"
 
 
 def test_a_free_power_of_a_state_at_zero_is_counted_on_the_slice_of_its_leading_coefficient():
@@ -719,7 +766,7 @@ def test_a_free_power_of_a_state_at_zero_is_counted_on_the_slice_of_its_leading_
     assert lf["absorbs"] == "g" and same(lf["start"], "(g/p)^a")
     (sp,) = info["start_powers"]
     assert (sp["state"], sp["exponent"], sp["order"], sp["premises"]) == ("x", "a", 1, [])
-    assert info["count"] == 1 and info["certificate"]["complete"] == "verified"
+    assert info["count"] == 1 and info["certificate"]["level"] == "verified"
 
 
 def test_a_free_power_of_a_state_at_zero_in_the_dynamics_of_another_state():
@@ -727,14 +774,14 @@ def test_a_free_power_of_a_state_at_zero_in_the_dynamics_of_another_state():
     (sp,) = info["start_powers"]
     # z = t^(1 + a)/(1 + a) + ...: the lowest exponent other than an integer is at index 2
     assert sp["index"] == 2 and sp["premises"] == []
-    assert info["count"] == 1 and info["certificate"]["complete"] == "verified"
+    assert info["count"] == 1 and info["certificate"]["level"] == "verified"
 
 
 def test_a_leading_coefficient_without_a_scaling_is_a_leaf():
     info, _ = _relaxed({"x": "p - m*x"}, {"y": "q*x^a + x"}, trafo={"x": "0"})
     (lf,) = info["relaxed"]["leaves"]
     assert lf["kind"] == "power" and same(lf["start"], "p^a")
-    assert info["count"] == 1 and info["certificate"]["complete"] == "verified"
+    assert info["count"] == 1 and info["certificate"]["level"] == "verified"
 
 
 def _start_power_series(g, positive=True):
@@ -759,16 +806,16 @@ def test_a_premise_is_listed_once_and_leaves_the_level_of_the_count():
     from symident.api import _level_rank
     from symident.detection.discrete import add_premise
 
-    cert = {"complete": "verified"}
+    cert = {"level": "verified"}
     add_premise(cert, "generic_event_state", "the states at the event are generic")
     add_premise(cert, "generic_event_state", "the states at the event are generic")
-    assert cert["complete"] == "verified"
+    assert cert["level"] == "verified"
     assert cert["premises"] == [{"kind": "generic_event_state", "text": "the states at the event are generic"}]
 
     def rank(c):
         return _level_rank({"info": {"certificate": c}})
 
-    assert rank({"complete": "verified"}) > rank(cert) > rank({"complete": "checked"}) > rank({"complete": "open"})
+    assert rank({"level": "verified"}) > rank(cert) > rank({"level": "checked"}) > rank({"level": "open"})
 
 
 def test_the_series_of_a_start_power_has_the_layers_of_the_exponent():
@@ -794,23 +841,17 @@ def test_a_power_below_the_order_of_the_base_is_refused():
         r.discrete()
 
 
-def test_a_coordinate_proven_in_the_field_of_the_outputs_pins_the_count(monkeypatch):
-    from symident.detection import fieldproof
+def test_a_coordinate_proven_in_the_field_of_the_outputs_pins_the_count():
+    def run(entries):
+        m = si.Model({"x": "-k^2*x - c*x^3"}, {"y": "x"}, trafo={"x": "x0"})
+        return si.detect(m, mode="global", cores=1, global_options={"search_entries": entries}).info["discrete"]
 
-    def run(proven):
-        monkeypatch.setattr(
-            fieldproof,
-            "exact_fiber",
-            lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0, "proven": proven},
-        )
-        return si.detect(si.Model({"x": "-k^2*x - c*x^3"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1).info[
-            "discrete"
-        ]
-
-    free, pinned = run([]), run(["x0", "c"])
+    # the exact search ends at search_entries, with none or some of the coordinates proven
+    free, pinned = run(1), run(10**5)
+    assert free["certificate"]["exact"]["proven"] == [] and pinned["certificate"]["exact"]["proven"] == ["x0", "c"]
     assert free["count"] == pinned["count"] == 2
     # the pins are equations of degree one in place of output coefficients of higher degree
-    assert pinned["certificate"]["complete"] == "verified"
+    assert pinned["certificate"]["level"] == "verified"
     assert pinned["certificate"]["bezout"] < free["certificate"]["bezout"]
 
 
@@ -850,23 +891,20 @@ def test_an_equation_that_sets_a_variable_to_a_monomial_eliminates_it():
     assert gone == set()
 
 
-def test_the_count_after_the_elimination_of_monomial_pins_is_the_same(monkeypatch):
-    from symident.detection import fieldproof
-
-    def run(proven):
-        monkeypatch.setattr(
-            fieldproof,
-            "exact_fiber",
-            lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0, "proven": proven},
-        )
+def test_the_count_with_a_monomial_pin_is_the_count_without():
+    def run(entries):
         return si.detect(
             si.Model({"x1": "-a*b*x1", "x2": "-(a + c)*x2"}, {"y1": "x1 + x2"}, trafo={"x1": "1", "x2": "1"}),
             mode="global",
             cores=1,
+            global_options={"search_entries": entries},
         ).info["discrete"]
 
-    pinned = run(["a*b", "a + c", "b/c"])
-    assert pinned["count"] == 2 and pinned["certificate"]["complete"] == "verified"
+    free, pinned = run(1), run(10**4)
+    # the search ends with a monomial in the coordinates of the reduced model among the proven functions
+    assert "q_1**2*q_2" in pinned["certificate"]["exact"]["proven"]
+    assert free["count"] == pinned["count"] == 2 and pinned["certificate"]["level"] == "verified"
+    assert pinned["certificate"]["bezout"] < free["certificate"]["bezout"]
 
 
 def test_a_process_past_its_address_space_fails_and_not_the_one_that_waits():
@@ -993,9 +1031,9 @@ def test_a_product_within_the_term_limit_is_the_product_without_it():
 def test_resting_balances_past_the_bezout_cap_end_with_a_reason():
     m = si.Model(
         {
-            "x": "k1*(1 + u) - k2*x*y + k8*z - k3*x",
-            "y": "k2*x*y - k4*y*z - k5*y + k9*x*z",
-            "z": "k4*y*z - k6*z - k9*x*z - k8*z",
+            "x": "k1^2*(1 + u) - k2^2*x*y + k8^2*z - k3^2*x",
+            "y": "k2^2*x*y - k4^2*y*z - k5^2*y + k9^2*x*z + k7^2",
+            "z": "k4^2*y*z - k6^2*z - k9^2*x*z - k8^2*z + k10^2",
             "u": "0",
         },
         {"y1": "x", "y2": "y", "y3": "z"},
@@ -1007,7 +1045,7 @@ def test_resting_balances_past_the_bezout_cap_end_with_a_reason():
         r = si.detect(m, mode="global", cores=1)
     why = r.info["discrete"]["unsupported"]
     assert "Bezout number 8 in the states is past the cap rest_bezout of 4" in why
-    assert "no resting chart" in why
+    assert "no steady-state parametrization" in why
 
 
 def test_resting_balances_past_the_block_cap_exchange_coordinates_for_the_resting_values():
@@ -1026,7 +1064,7 @@ def test_a_start_with_a_square_root_is_a_coordinate_in_exchange_for_one_solved_f
     out = si.detect(m, reconstruct=True).discrete()
     rest = out["info"]["rest_exchange"]
     assert rest["kind"] == "root" and list(rest["rest"]) == ["x"] and list(rest["exchanged"]) == ["b"]
-    assert out["info"]["certificate"]["complete"] == "exact"
+    assert out["info"]["certificate"]["level"] == "exact"
 
 
 def test_starts_with_roots_of_two_polynomials_end_with_a_reason():
@@ -1070,7 +1108,7 @@ def test_resting_balances_without_a_linear_coordinate_end_with_a_reason():
 
     f = {"x1": "p^2 - k*x1^2 + x2", "x2": "k^2*x1^2 - x2^2", "u": "0"}
     with work.caps(rest_block=1), pytest.raises(ValueError, match="enter the balances of x1, x2 linearly"):
-        discrete.resting_exchange(f, {}, ["u"], {"p", "k"}, {})
+        discrete.resting_exchange([(f, {})], ["u"], {"p", "k"})
 
 
 def test_linear_resting_balances_are_solved_past_the_block_cap():
@@ -1165,7 +1203,26 @@ def test_a_system_past_the_caps_of_msolve_is_not_solved_and_the_cap_is_named():
     assert "a system past the caps of msolve (400 unknowns, 4 terms)" in why
     assert work.msolve_too_large(["x0", "x1"], ["x0*x1-2", "x0+x1-3"]) is None
     with work.caps(msolve_unknowns=1):
-        assert "past the cap of 1 unknowns of msolve" in work.msolve_too_large(["x0", "x1"], ["x0*x1-2"])
+        assert "past the cap msolve_unknowns of 1" in work.msolve_too_large(["x0", "x1"], ["x0*x1-2"])
+
+
+def test_a_saturation_past_the_cap_is_refused_before_the_product_and_the_cap_is_named():
+    from symident.detection import discrete, work
+    from symident.gfp import PRIMES
+
+    p = PRIMES[0]
+    fib = object.__new__(discrete.Fiber)
+    fib.names, fib.allnames, fib.sep_mode = ["x0", "x1"], ["x0", "x1"], {}
+    polys = [{((0, 1), (1, 1)): 1, (): p - 2}, {((0, 1),): 1, ((1, 1),): 1, (): p - 3}]
+    sat = [{((0, 1),): 1, (): 1}, {((1, 1),): 1, (): 1}, {((0, 1),): 1, ((1, 1),): 1, (): 5}]
+    discrete._FAILURES.clear()
+    assert discrete._block_count(fib, [0, 1], polys, sat, p) == 2
+    with work.caps(saturation_products=5):
+        with pytest.raises(discrete.FiberTooLargeError):
+            discrete._block_count(fib, [0, 1], polys, sat, p)
+        assert discrete._stage_points(fib, {0, 1}, polys, sat, p) is None
+        why = discrete.no_count_reason(3)
+    assert "past the cap saturation_products of 5 products of terms" in why
 
 
 def test_msolve_ends_at_the_cap_on_the_entries_of_its_matrices():
@@ -1210,55 +1267,50 @@ def test_the_memory_of_msolve_is_a_setting_of_the_global_analysis(monkeypatch):
     assert seen and set(seen) == {3 << 30} and work.MSOLVE_MEMORY == default
 
 
-def test_the_orders_of_the_count_rise_a_fixed_number_of_times(monkeypatch):
-    import types
-
+def _two_outputs(f):
     from symident.detection import discrete
 
-    given = []
-    monkeypatch.setattr(
-        discrete, "Fiber", lambda series, orders, positive, gap=0: types.SimpleNamespace(orders=orders, too_large=None)
-    )
-    monkeypatch.setattr(discrete, "complex_count", lambda fib, point, p: given.append(fib.orders))
-    series = types.SimpleNamespace(output_orders=lambda cap, p: [1, 3], coords=["a"], labels=["y", "z"])
-    discrete.choose_order(series, True, 1, 20)
-    # each observable starts one order above the order of the observable in the rank criterion; the orders rise together
-    assert given[:2] == [[2, 4], [3, 5]] and len(given) == discrete._ORDER_RAISES + 1
-    given.clear()
-    discrete.choose_order(series, True, 1, 20, lowest=False)
+    seg = {"f": f, "g": {"y": "x", "w": "z"}, "ic": {"x": "x0", "z": "0"}, "t": "0", "label": ""}
+    return discrete.Series([{"segments": [seg]}], ["k1", "k2", "k3", "x0"])
+
+
+def test_the_orders_of_the_count_rise_a_fixed_number_of_times():
+    from symident.detection import discrete
+    from symident.gfp import PRIMES
+
+    series = _two_outputs({"x": "-k1*k3*x", "z": "k1*k3*x - k2*z"})
+    assert series.output_orders(20, PRIMES[0]) is None
+    # without orders of the rank criterion, every observable starts at `start`; a fiber of positive dimension has
+    # no count, and the orders rise together
+    fib, stable, count = discrete.choose_order(series, True, 1, 20)
+    assert fib.orders == [1 + discrete._ORDER_RAISES] * 2 and not stable and count is None
+    series = _two_outputs({"x": "-(k1 + k3)*x", "z": "k1*x - k2*z"})
+    crit = series.output_orders(20, PRIMES[0])
+    assert crit[0] != crit[1]
+    # each observable starts one order above the order of the observable in the rank criterion
+    assert discrete.choose_order(series, True, 1, 20)[0].orders == [c + 1 for c in crit]
     # without lowest, one above the highest order of the rank criterion
-    assert given[:2] == [[4, 4], [5, 5]]
+    assert discrete.choose_order(series, True, 1, 20, lowest=False)[0].orders == [max(crit) + 1] * 2
 
 
-def test_a_count_past_the_caps_of_msolve_ends_the_rise_of_the_orders(monkeypatch):
-    import types
+def test_a_count_past_the_caps_of_msolve_ends_the_rise_of_the_orders():
+    from symident.detection import discrete, work
+    from symident.gfp import PRIMES
 
-    from symident.detection import discrete
-
-    given = []
-
-    def count(fib, point, p):
-        given.append(fib.orders)
-        discrete._failed(kind="size")
-
-    monkeypatch.setattr(
-        discrete, "Fiber", lambda series, orders, positive, gap=0: types.SimpleNamespace(orders=orders, too_large=None)
-    )
-    monkeypatch.setattr(discrete, "complex_count", count)
-    series = types.SimpleNamespace(output_orders=lambda cap, p: [1, 3], coords=["a"], labels=["y", "z"])
-    assert discrete.choose_order(series, True, 1, 20)[2] is None and given == [[2, 4]]
+    series = _pinned_series({"x": "-k1*x - k2*x^2"}, {"y": "x"}, {"x": "x0"}, ["k1", "k2", "x0"], [])
+    (crit,) = series.output_orders(20, PRIMES[0])
+    with work.caps(msolve_terms=1):
+        fib, stable, count = discrete.choose_order(series, True, 1, 20)
+    assert fib.orders == [crit + 1] and not stable and count is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the address space limit applies on Linux only")
-def test_a_count_that_msolve_ends_out_of_memory_is_named_so(monkeypatch):
-    from symident.detection import fieldproof
-
-    monkeypatch.setattr(fieldproof, "exact_fiber", lambda *a, **k: {"exact": False, "why": "off", "proven": []})
+def test_a_count_that_msolve_ends_out_of_memory_is_named_so():
     info = si.detect(
         si.Model({"x": "-k^2*x"}, {"y": "x"}, trafo={"x": "x0"}),
         mode="global",
         cores=1,
-        global_options={"memory": 0.05, "points": 1},
+        global_options={"memory": 0.05, "points": 1, "search_entries": 1},
     ).info["discrete"]
     assert info["count"] is None
     (lim,) = [w for w in info["limits"] if w.startswith("msolve found no finite count")]
@@ -1382,21 +1434,19 @@ def test_proven_functions_lower_the_orders_of_the_rank_criterion():
     assert sorted(pins[i] for i in first) == sorted(["k1", "k2", "k1*k2", "k1^2*k2"]) and every == list(range(6))
 
 
-def test_the_count_of_the_proven_functions_verifies_where_the_search_stops(monkeypatch):
-    from symident.detection import fieldproof
-
-    monkeypatch.setattr(
-        fieldproof,
-        "exact_fiber",
-        lambda *a, **k: {"exact": False, "why": "off", "generators": [], "seconds": 0.0, "proven": ["k1", "k2"]},
+def test_the_count_of_the_proven_functions_verifies_where_the_search_stops():
+    r = si.detect(
+        si.Model({"x": "-k1*x - k2*x^2"}, {"y": "x"}, trafo={"x": "x0"}),
+        mode="global",
+        cores=1,
+        global_options={"search_entries": 10**5},
     )
-    r = si.detect(si.Model({"x": "-k1*x - k2*x^2"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1)
     info = r.info["discrete"]
     cert = info["certificate"]
-    assert info["count"] == 1 and info["count_final"] and cert["complete"] == "verified"
+    assert info["count"] == 1 and info["count_final"] and cert["level"] == "verified"
     pin = cert["pinned"]
-    # one order above the criterion of the pins, below the order 2 of the outputs alone
-    assert pin["functions"] == ["k1", "k2"] and pin["orders"] == {"y": 1} and pin["count"] == 1
+    # the search ends at search_entries with two of the coordinates proven
+    assert cert["exact"]["exact"] is False and pin["functions"] == ["x0", "k1"] and pin["count"] == 1
     assert cert["count_bound"] == pin["count_bound"] and 0 < pin["count_bound"] < 1e-6
     assert "counted on 2 functions proven" in repr(r)
 
@@ -1477,7 +1527,7 @@ def test_a_verified_relation_enters_the_count_and_its_bound(monkeypatch):
     r = si.detect(si.Model({"x": "-k1*x - k2*x^2"}, {"y": "x"}, trafo={"x": "x0"}), mode="global", cores=1)
     cert = r.info["discrete"]["certificate"]
     pin = cert["pinned"]
-    assert cert["complete"] == "verified" and sorted(pin["functions"]) == ["k1", "k2"]
+    assert cert["level"] == "verified" and sorted(pin["functions"]) == ["k1", "k2"]
     assert sorted(pin["relation"]["functions"]) == ["k1", "k2"] and pin["relation_bound"] > 0
     assert cert["count_bound"] == pin["count_bound"] == pin["count_bound_q"] + pin["relation_bound"]
     assert "verified relation" in cert["bounded"]
@@ -1489,7 +1539,7 @@ def test_a_state_read_only_through_its_logarithm_is_a_log_coordinate():
     )
     assert info["relaxed"]["dropped"] == {"x1": "si_P1", "x2": "si_P2"}
     assert info["relaxed"]["model"]["observables"] == {"y1": "si_L1", "y2": "2*si_L2"}
-    assert info["count"] == 1 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 1 and info["certificate"]["level"] == "exact"
 
 
 def test_a_state_set_to_numbers_by_events_is_a_number_per_segment():
@@ -1504,10 +1554,10 @@ def test_a_state_set_to_numbers_by_events_is_a_number_per_segment():
     info = si.detect(m, mode="global", cores=1).info["discrete"]
     kinds = {rw["rewrite"]: rw for rw in info["rewrites"]}
     assert kinds["constant"]["state"] == "v" and kinds["coordinate"]["from"] == "exp(10/k)"
-    assert info["count"] == 1 and info["certificate"]["complete"] == "exact"
+    assert info["count"] == 1 and info["certificate"]["level"] == "exact"
 
 
-def test_the_resting_chart_starts_at_rest():
+def test_the_steady_state_parametrization_starts_at_rest():
     from symident.detection.restchart import rest_chart
 
     c = rest_chart(
@@ -1527,7 +1577,7 @@ def test_the_resting_chart_starts_at_rest():
     assert "E" not in c["positive"] and "si_V_rest1" in c["coordinates"]
 
 
-def test_a_resting_state_inside_an_exponential_is_counted_in_the_resting_chart():
+def test_a_resting_state_inside_an_exponential_is_counted_in_the_steady_state_parametrization():
     m = si.Model(
         {"V": "I - g*(V - E) - c*w*V", "w": "a*exp(V/k)*(1 - w) - b*w", "I": "0"},
         {"y": "V"},
@@ -1537,8 +1587,8 @@ def test_a_resting_state_inside_an_exponential_is_counted_in_the_resting_chart()
         positive=["a", "b", "k", "w", "g", "c"],
     )
     info = si.detect(m, mode="global", cores=1).info["discrete"]
-    assert info["relaxed"]["rest_chart"]["rest"] == {"V": "si_V_rest1"}
-    assert info["count"] == 1 and info["certificate"]["complete"] in ("exact", "verified")
+    assert info["relaxed"]["rest_exchange"]["rest"] == {"V": "si_V_rest1"}
+    assert info["count"] == 1 and info["certificate"]["level"] in ("exact", "verified")
 
 
 def test_the_term_bound_holds_the_terms_of_the_expansion():
@@ -1549,17 +1599,17 @@ def test_the_term_bound_holds_the_terms_of_the_expansion():
         assert _term_bound(e) >= len(spy.Add.make_args(spy.expand(spy.fraction(spy.together(e))[0])))
 
 
-def test_a_map_of_the_states_past_the_cap_on_terms_is_not_solved_and_the_cap_is_named(monkeypatch):
+def test_a_map_of_the_states_past_the_cap_on_terms_is_not_solved_and_the_cap_is_named():
     from symident.detection import discrete, work
 
-    monkeypatch.setattr(discrete, "_block_map", lambda *a: None)
-    f, g = {"x": "-a*x", "y": "-b*y"}, {"o": "x + y"}
-    a, b = spy.symbols("a b")
-    sig = {a: b, b: a}
-    assert discrete._state_map(f, g, None, sig, ["x", "y"]) is not None
+    # a map that moves a coordinate of the outputs only, outside the right-hand sides and the starts
+    f, g = {"x": "-k*x"}, {"o": "s*x"}
+    s = spy.Symbol("s")
+    sig = {s: -s}
+    assert discrete._state_map(f, g, None, sig, ["x"]) == {spy.Symbol("x"): -spy.Symbol("x")}
     discrete._CAPPED.clear()
     with work.caps(state_map_terms=1):
-        assert discrete._state_map(f, g, None, sig, ["x", "y"]) is None
+        assert discrete._state_map(f, g, None, sig, ["x"]) is None
     assert any("past the cap state_map_terms of 1" in n for n in discrete._CAPPED)
 
 
@@ -1570,7 +1620,7 @@ def test_a_result_of_reduce_cq_is_counted_on_the_level_sets_of_the_totals():
     (s,) = out["symmetries"]
     assert r.info["coordinates"] == ["B", "k1", "k2", "total1"] and out["info"]["eliminated"] == {"A": "(-B + total1)"}
     assert s["level"] == "exact" and s["map"] == {"k1": "-k1"} and out["info"]["count"] == 2
-    assert out["info"]["certificate"]["complete"] == "exact" and out["info"]["count_domain"] == 1
+    assert out["info"]["certificate"]["level"] == "exact" and out["info"]["count_domain"] == 1
     # at rest, with the total set by the trafo
     f = {"A": "-k1^2*u*A + k2*B", "B": "k1^2*u*A - k2*B", "u": "0"}
     m = si.Model(
@@ -1585,15 +1635,15 @@ def test_a_result_of_reduce_cq_is_counted_on_the_level_sets_of_the_totals():
     r = si.detect(m, mode="global")
     i = r.info["discrete"]
     assert r.info["coordinates"] == ["A0", "k1", "k2"] and [s["map"] for s in r.discrete_symmetries] == [{"k1": "-k1"}]
-    assert i["count"] == 2 and i["count_domain"] == 1 and i["certificate"]["complete"] == "exact"
+    assert i["count"] == 2 and i["count_domain"] == 1 and i["certificate"]["level"] == "exact"
 
 
-def test_the_global_analysis_of_a_model_without_shared_columns_ends_with_a_reason():
+def test_a_model_resting_on_the_zero_branch_of_a_state_has_no_coordinates_left():
     tc = {"x1": "p - k21*x1*x2 - k01*x1 + k12*x2", "x2": "k21*x1*x2 - k12*x2"}
     m = si.Model(tc, {"y": "x2"}, events=[{"var": "x1", "time": 1, "value": "D", "method": "add"}], fixed=["D"])
-    with pytest.warns(UserWarning, match="global analysis not done"):
-        r = si.detect(m, equilibrate=True, mode="global", cores=1)
-    assert "resting state" in r.info["discrete"]["unsupported"]
+    r = si.detect(m, equilibrate=True, mode="global", cores=1)
+    d = r.info["discrete"]
+    assert d["reduced"]["coordinates"] == [] and d["count"] == 1
 
 
 def test_the_calls_of_msolve_of_one_count_share_twice_the_cap_of_one_call(tmp_path):
@@ -1640,19 +1690,204 @@ def test_leaves_with_a_coordinate_of_their_own_are_independent():
     assert not private_leaves([{"value": b**n1}, {"value": c**n1}], ["b", "c", "n1"])
 
 
-def test_a_product_of_three_states_is_a_chain_of_product_jets_with_the_same_count(monkeypatch):
+def test_a_product_of_three_states_is_a_chain_of_product_jets_with_the_same_count():
     from symident.detection.discrete import PRIMES, Fiber, Series, complex_count
 
-    seg = {"f": {"x": "a - k*x^2*z", "z": "-c*z"}, "g": {"y1": "x", "y2": "z"}, "ic": {"x": "x0", "z": "z0"}, "t": "0"}
-
-    def fiber():
+    def fiber(f):
+        seg = {"f": f, "g": {"y1": "x", "y2": "z"}, "ic": {"x": "x0", "z": "z0"}, "t": "0"}
         return Fiber(Series([{"segments": [seg]}], ["a", "c", "k", "x0", "z0"], True), 4)
 
     point = {spy.Symbol(c): spy.Integer(v) for c, v in zip(["a", "c", "k", "x0", "z0"], (3, 5, 7, 2, 11))}
-    fib = fiber()
+    fib = fiber({"x": "a - k*x^2*z", "z": "-c*z"})
     assert any(n.startswith("si_q") for n in fib.allnames)
-    n = complex_count(fib, point, PRIMES[0])
-    monkeypatch.setattr(Series, "_product_nodes", lambda self, pi, orders, need: {})
-    plain = fiber()
-    assert not any(n_.startswith("si_q") for n_ in plain.allnames)
-    assert n is not None and complex_count(plain, point, PRIMES[0]) == n
+    plain = fiber({"x": "a - k*x*z", "z": "-c*z"})
+    assert not any(n.startswith("si_q") for n in plain.allnames)
+    assert complex_count(fib, point, PRIMES[0]) == complex_count(plain, point, PRIMES[0]) == 1
+
+
+def test_an_exponential_of_the_coordinates_in_a_start_is_a_new_coordinate():
+    r = si.detect(si.Model({"x": "-k*x"}, {"y": "x + exp(-k)"}), mode="global")
+    info = r.info["discrete"]
+    assert list(info["relaxed_coordinates"].values()) == ["exp(-k)"]
+    assert info["count"] == 1 and info["certificate"]["level"] in ("exact", "verified")
+
+
+def test_exponentials_of_dependent_arguments_are_not_relaxed():
+    from symident.detection.rationalize import _coordinate_exps
+
+    k, c = spy.symbols("k c")
+    assert _coordinate_exps([spy.exp(k) + spy.exp(2 * k)], {k}) is None
+    assert len(_coordinate_exps([spy.exp(k) + spy.exp(k * c)], {k, c})) == 2
+
+
+def test_the_incremental_series_equal_the_series_recomputed_per_order():
+    from symident.detection.discrete import _Dual, _Eps, _flow, _flow_bounds
+    from symident.gfp import PRIMES
+
+    p, m = PRIMES[0], 3
+    F = [
+        ({(0, 1, 0, 0, 0): 2, (2, 0, 0, 1, 0): -1}, {(0, 0, 0, 0, 0): 1, (1, 0, 1, 0, 0): 1}),
+        ({(1, 1, 0, 0, 1): 3, (0, 0, 0, 1, 1): 1}, {(0, 0, 0, 0, 0): 1}),
+        ({(0, 0, 3, 0, 0): -1, (1, 0, 0, 0, 0): Fraction(1, 2)}, {(0, 0, 0, 0, 0): 2}),
+    ]
+    params = [_Dual(5, [1, 0, 0], p), _Dual(7, [0, 1, 0], p)]
+    for one, zero in [
+        (_Dual(1, [0] * m, p), _Dual(0, [0] * m, p)),
+        (Fraction(1), Fraction(0)),
+        (_Eps([_Dual(1, [0] * m, p), _Dual(0, [0] * m, p)]), _Eps([_Dual(0, [0] * m, p)] * 2)),
+    ]:
+        starts = [one * 2, one * 3, one * Fraction(1, 3)]
+        if isinstance(one, _Dual):
+            starts[2] = _Dual(4, [0, 0, 1], p)
+        runs = []
+        for flow in (_flow, _flow_bounds):
+            xs = [[x] + [zero] * 9 for x in starts]
+            pars = params if isinstance(one, (_Dual, _Eps)) else [Fraction(5), Fraction(7)]
+            assert flow(F, xs, pars, 9, one, zero, (), None, 1, None)
+            runs.append(
+                [[(c.v, c.d) if isinstance(c, _Dual) else c.c if isinstance(c, _Eps) else c for c in x] for x in xs]
+            )
+        if isinstance(one, _Eps):
+            runs = [[[[(u.v, u.d) for u in c] for c in x] for x in r] for r in runs]
+        assert runs[0] == runs[1]
+
+
+def test_a_steady_state_parametrization_never_solves_a_coordinate_to_a_constant_of_it():
+    from symident.detection import discrete
+
+    f = {"x1": "q*(1 + u) - q*x1 - k12*x1 + k21*x2", "x2": "k12*x1 - k21*x2 - q*x2", "u": "0"}
+    (out,), chart = discrete.resting_exchange([(f, {})], ["u"], {"q", "k12", "k21"})
+    assert "q" not in map(str, chart["exchanged"]) and len(chart["rest"]) == 1
+    at = {spy.Symbol(k): spy.sympify(v) for k, v in out.items()}
+    at.update({p: v for p, v in chart["exchanged"].items()})
+    assert all(spy.cancel(spy.sympify(e).xreplace(at).xreplace(at)) == 0 for e in f.values())
+
+
+def test_a_steady_state_parametrization_keeps_forced_states_and_gives_each_class_of_conditions_its_resting_values():
+    from symident.detection import discrete
+
+    f = {"x": "p - a*x^2 - b*x*y + z + v", "y": "b*x*y - c*y^2", "z": "-e*z + u", "w": "0", "v": "w - d*v", "u": "0"}
+    coords = {"p", "a", "b", "c", "d", "e", "w1", "w2"}
+    outs, chart = discrete.resting_exchange([(f, {"w": "w1"}), (f, {"w": "w2"}), (f, {"w": "w1"})], ["u"], coords)
+    assert outs[0]["z"] == "0" and spy.sympify(outs[0]["v"]) == spy.sympify("w1/d")
+    assert not {"e", "d"} & set(map(str, chart["exchanged"]))
+    assert outs[0] == outs[2] and outs[0]["x"] != outs[1]["x"]
+    at = dict(chart["exchanged"])
+    for out in outs:
+        vals = {spy.Symbol(k): spy.sympify(v).xreplace(at) for k, v in out.items()}
+        assert all(spy.cancel(spy.sympify(e).xreplace(vals).xreplace(at)) == 0 for e in f.values() if e != "0")
+
+
+def test_a_joint_steady_state_parametrization_solves_an_exponential_of_a_coordinate_in_exchange():
+    from symident.detection import discrete
+
+    fs = [{"x": "p - a*x^2 - b*x*y", "y": "x - c*y", "u": "0"}]
+    fs.append({**fs[0], "x": "p*exp(d) - a*x^2 - b*x*y"})
+    texts = [v for f in fs for v in f.values()] + ["x", "y"]
+    outs, chart = discrete.resting_exchange([(f, {}) for f in fs], ["u"], {"p", "a", "b", "c", "d"}, texts=texts)
+    d = spy.Symbol("d")
+    assert chart["exchanged"][d].func == spy.log
+    at = dict(chart["exchanged"])
+    for f, out in zip(fs, outs):
+        vals = {spy.Symbol(k): spy.sympify(v) for k, v in out.items()}
+        assert all(spy.simplify(spy.sympify(e).xreplace(vals).xreplace(at)) == 0 for e in f.values())
+    # with the exponent also read outside the exponential, no coordinate is left that varies in the parametrization
+    with pytest.raises(ValueError, match="no coordinates enter"):
+        discrete.resting_exchange([(f, {}) for f in fs], ["u"], {"p", "a", "b", "c", "d"}, texts=texts + ["d"])
+
+
+def test_a_resting_start_takes_the_branch_the_positive_domain_holds():
+    from symident.detection import discrete
+
+    # a root negative on the positive domain is not taken;
+    # a state without a source whose balance vanishes with it rests at zero
+    rest = discrete.resting_start({"x": "-k*(x - p)*(x + q)", "u": "0"}, {}, ["u"], {"k", "p", "q"})
+    assert rest["x"] == "p"
+    f = {"x": "-x*(a + 2*k*x)", "y": "p - b*y + x", "u": "0"}
+    rest = discrete.resting_start(f, {}, ["u"], {"a", "b", "k", "p"})
+    assert rest["x"] == "0" and spy.sympify(rest["y"]) == spy.sympify("p/b")
+
+
+@pytest.mark.parametrize("events", [False, True])
+def test_a_batch_of_points_gives_the_coefficients_of_each_point(events):
+    from symident.detection import discrete
+    from symident.gfp import PRIMES
+
+    f, g = {"x": "k*x/(c - x)", "z": "x - k*z"}, {"y": "z/c", "w": "x"}
+    segs = [{"f": f, "g": g, "ic": {"x": "x0", "z": "0"}, "t": "0", "label": ""}]
+    if events:
+        segs.append({"f": f, "g": g, "events": [{"var": "x", "method": "add", "value": "d"}], "t": "2", "label": "b"})
+    series = discrete.Series([{"segments": segs}], ["k", "c", "x0", "d"])
+    p = PRIMES[0]
+    pts = [[3 + i, 50 + 7 * i, 11 + 2 * i, 5 + i] for i in range(6)]
+    poles = [[3, 9, 9, 5], [4, 0, 7, 2]]
+    for n in (1, 4):
+        for batch in (pts, pts[:2] + poles + pts[2:], poles):
+            one = [series.numeric(dict(zip(series.cs, v)), n, 2 if events else 0, p) for v in batch]
+            assert series.numeric_batch(batch, n, 2 if events else 0, p) == one
+    assert all(series.numeric(dict(zip(series.cs, v)), 1, 2 if events else 0, p) is None for v in poles)
+
+
+def test_the_candidates_are_the_swaps_of_the_states_and_their_rates():
+    from symident.detection import discrete
+    from symident.gfp import PRIMES
+
+    f = {"x1": "-k1*x1", "x2": "-k2*x2", "x3": "-k3*x3"}
+    seg = {"f": f, "g": {"y": "x1 + x2 + x3"}, "ic": {"x1": "a1", "x2": "a2", "x3": "a3"}, "t": "0", "label": ""}
+    series = discrete.Series([{"segments": [seg]}], ["k1", "k2", "k3", "a1", "a2", "a3"])
+    got = [{(str(k), str(v)) for k, v in m.items() if k != v} for m in discrete.candidates(series, 8, 0, PRIMES[0])]
+    swaps = [{(f"{c}{i}", f"{c}{j}") for c in "ka" for i, j in ((a, b), (b, a))} for a, b in ((1, 2), (1, 3), (2, 3))]
+    assert sorted(map(sorted, got)) == sorted(map(sorted, swaps))
+
+
+def test_the_series_after_an_event_in_arrays_equal_those_over_q_modulo_p():
+    from symident.detection import discrete
+    from symident.gfp import PRIMES
+
+    f = {"x": "p - m*x*z", "z": "x - r*z"}
+    first = {"f": f, "g": {"y": "x/(1 + z)"}, "ic": {"x": "q", "z": "m"}, "t": "0", "label": ""}
+    later = {"f": f, "g": {"y": "x/(1 + z)"}, "events": [{"var": "x", "method": "add", "value": "r"}], "t": "3"}
+    series = discrete.Series([{"segments": [first, later]}], ["m", "p", "q", "r"])
+    p, pt = PRIMES[0], {s: spy.Rational(i + 2, i + 5) for i, s in enumerate(series.cs)}
+    over_q = series.numeric(pt, 6, 2)
+
+    def mod(c):
+        return c.numerator % p * pow(c.denominator, -1, p) % p
+
+    assert len(over_q[1][3]) == 3
+    assert series.numeric(pt, 6, 2, p) == [[[mod(c) for c in v] for v in y] for y in over_q]
+    vals = [[mod(Fraction(int(pt[s].p), int(pt[s].q))) for s in series.cs]]
+    assert series.numeric_batch(vals * 3, 6, 2, p) == [series.numeric(pt, 6, 2, p)] * 3
+
+
+def test_the_bound_on_a_sum_of_quotients_holds_the_terms_over_the_common_denominator():
+    from symident.detection.discrete import _fraction_bound
+
+    a, b, c, d = spy.symbols("a b c d")
+    for e in [
+        a / (b + c) + b / (c + d) + 1,
+        (a + b) / (a + c) ** 2 + d / (a + c),
+        ((a + b) / (c + 1)) ** 2 - a / b,
+        d / (a / (b + c) + 1),
+    ]:
+        assert _fraction_bound(e)[0] >= len(spy.Add.make_args(spy.expand(spy.fraction(spy.together(e))[0])))
+
+
+def test_an_affine_map_of_the_states_of_a_linear_block_is_found_and_none_through_a_quotient():
+    from symident.detection.discrete import _state_map
+
+    # the decay rates of a chain exchanged: x1 moves by a multiple of x2
+    f = {"x1": "p - k1*x1", "x2": "x1 - k2*x2"}
+    k1, k2, x1, x2 = spy.symbols("k1 k2 x1 x2")
+    sig = {k1: k2, k2: k1}
+    phi = _state_map(f, {"y": "x2"}, {"x1": "0", "x2": "0"}, sig, ["x1", "x2"])
+    assert spy.expand(phi[x1] - x1 - (k1 - k2) * x2) == 0 and phi[x2] == x2
+
+
+def test_a_lift_to_q_past_its_cap_is_no_count():
+    from symident.detection import discrete, work
+
+    eqs = ["x^2+3*x*y-7", "y^2-5*x+1", "si_w-1"]
+    assert discrete._msolve(["x", "y"], 0, eqs, ["-P", "1"])[1][2] == 4 and not discrete.lift_capped()
+    with work.caps(msolve_primes=1):
+        assert discrete._msolve(["x", "y"], 0, eqs, ["-P", "1"]) is None and discrete.lift_capped()

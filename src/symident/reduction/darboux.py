@@ -7,21 +7,30 @@ import numpy as np
 import sympy as spy
 
 from .. import _core
-from ..errors import SYMPY_FAILS, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, LimitError, swallow, sympy_fail
 from ..gfp import Pool, mulmod
 from ..rexpr import sym_sort
+from ..sym.factor import cancel, factor_list
 from ..sym.invariants import (
+    Products,
+    _Frac,
+    _NotRationalError,
     darboux_cofactors,
-    integrating_factor_integral,
+    determinant,
+    expression,
     verify_invariants,
 )
 from ..sym.modp import eval_rational_batch
+from ..sym.quadrature import common_integral, integrating_factor_integral, rational_terms
 from .expr import eval_batch, free_syms, red_locals, red_sympify
 from .invariants import eta_rows, modular_nullspace, poly_string
 from .scaling import int_kernel, mono_string
 from .sign import positive_set, sgn
 
 EXTACTIC_CAP = 12
+# term products of the entries and the determinant of one extactic matrix, and the terms of the determinant factored
+EXTACTIC_WORK = 10**7
+EXTACTIC_TERMS = 5000
 
 
 def apply_x(xi_exprs, f, loc):
@@ -32,10 +41,29 @@ def apply_x(xi_exprs, f, loc):
     return spy.expand(out)
 
 
-def subs_rational(e, pt):
-    """`e` at the integer point `pt`, canceled, as a string."""
-    pairs = [(spy.Symbol(n), spy.Integer(int(v))) for n, v in pt.items()]
-    return str(spy.cancel(e.subs(pairs)))
+def extactic(xi, basis, names):
+    """The determinant of the Lie derivatives of order 0 to N - 1 of the N polynomials `basis` along the polynomial
+    field `xi` by name, expanded; None for coefficients that are no rational numbers, LimitError past the caps."""
+    F, meter = _Frac(names), Products(EXTACTIC_WORK, "extactic")
+    try:
+        X = [(F.idx[v], F.of(e)[0]) for v, e in xi.items()]
+        rows = [[F.of(b)[0] for b in basis]]
+    except _NotRationalError:
+        return None
+    for _ in range(len(basis) - 1):
+        new = []
+        for f in rows[-1]:
+            acc = F.zero
+            for i, c in X:
+                d = f.derivative(i)
+                meter.spend(len(c) * len(d))
+                acc += c * d
+            new.append(acc)
+        rows.append(new)
+    D = determinant(rows, meter)
+    if len(D) > EXTACTIC_TERMS:
+        raise LimitError(f"extactic past the cap of {EXTACTIC_TERMS} terms")
+    return expression(D, [spy.Symbol(n) for n in names])
 
 
 def cofactor_rows(cols, vars_, n_gen, n_mon):
@@ -87,7 +115,7 @@ def darboux(preps, d_darboux, extactic_ok=True):
     for xs in xi_of:
         for xi in xs.values():
             try:
-                fl = spy.factor_list(xi)
+                fl = factor_list(xi)
                 cands += [pair[0] for pair in fl[1]]
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
@@ -95,38 +123,27 @@ def darboux(preps, d_darboux, extactic_ok=True):
     Nbasis = math.comb(len(moved) + d_darboux, d_darboux)
     Dmax = max([1] + [3 if pr["degree"] is None else int(pr["degree"]) for pr in preps])
     entry_deg = d_darboux + (Nbasis - 1) * (Dmax - 1)
-    extactic = extactic_ok and d_darboux >= 1 and Nbasis <= EXTACTIC_CAP and entry_deg <= EXTACTIC_CAP
-    degenerate = False
-    if extactic:
+    built = extactic_ok and d_darboux >= 1 and Nbasis <= EXTACTIC_CAP and entry_deg <= EXTACTIC_CAP
+    degenerate, limit = False, None
+    if built:
         expts = mono_table(len(moved), int(d_darboux))
         basis = [red_sympify(mono_string(expts[k], moved), loc) for k in range(expts.shape[0])]
-        N = len(basis)
-        rws = [basis]
-        for j in range(N - 1):
-            rws.append([apply_x(xi_of[0], f, loc) for f in rws[j]])
-        D = spy.Matrix(rws).det(method="berkowitz")
-        nonzero = False
-        for t in (1, 2):
-            pt = dict(zip(vars_, [int(x) for x in Pool()(np.arange(1, len(vars_) + 1) + 11 * t)]))
-            try:
-                v = subs_rational(D, pt)
-            except SYMPY_FAILS as exc:
-                sympy_fail(exc)
-                v = None
-            if v is not None and v != "0":
-                nonzero = True
-                break
-        if not nonzero:
-            degenerate = True
-        else:
-            fl = spy.factor_list(D)
-            cands += [pair[0] for pair in fl[1]]
+        try:
+            D = extactic(xi_of[0], basis, vars_)
+            limit = "coefficients that are no rational numbers" if D is None else None
+        except LimitError as exc:
+            D, limit = None, str(exc)
+        degenerate = D == 0
+        if limit is None and not degenerate:
+            cands += [f for f, _ in factor_list(D)[1]]
     dc = darboux_cofactors([str(c) for c in cands], [dict(pr["comps"]) for pr in preps])
     Ps = [red_sympify(s, loc) for s in dc["Ps"]]
     lams = [[red_sympify(s, loc) for s in lr] for lr in dc["lams"]]
     if degenerate:
         coverage = "extactic degenerate (E identically 0): coordinate and xi factors only"
-    elif extactic:
+    elif limit is not None:
+        coverage = f"extactic skipped ({limit}): coordinate and xi factors only"
+    elif built:
         coverage = f"extactic complete for factor degree <= {d_darboux} in the moved coordinates"
     elif not extactic_ok:
         coverage = "extactic skipped (invariant count already met): coordinate and xi factors only"
@@ -196,25 +213,33 @@ def exp_factors(preps, darb, d_exp):
         h_c2.append({"h": spy.expand(P * P), "cof": [spy.Integer(2) * l for l in darb["lams"][j]], "deg": 2 * dj})
     h_c = h_c + h_c2
     m_idx = [vars_.index(m) for m in moved]
-    expts_gs = []
-    for dg in range(1, max(1, int(d_exp)) + 1):
-        e = mono_table(len(vars_), dg)
-        expts_gs.append(e[(e[:, m_idx].sum(axis=1) > 0) | (e.sum(axis=1) == 0)])
+    nv, nu = len(vars_), len(vars_) - len(moved)
+    n_dg = max(1, int(d_exp))
+    # the sizes of the ansatz from the counts of monomials, the tables built only within the cap
+    sizes_g = [math.comb(nv + dg, dg) - math.comb(nu + dg, dg) + 1 for dg in range(1, n_dg + 1)]
+    tables = {}
+
+    def table(dg):
+        if dg not in tables:
+            e = mono_table(nv, dg)
+            tables[dg] = e[(e[:, m_idx].sum(axis=1) > 0) | (e.sum(axis=1) == 0)]
+        return tables[dg]
+
     factors, seen = [], set()
     size_skipped, capped, work = 0, False, 0
     for hc in h_c:
-        for dg in reversed(range(len(expts_gs))):
-            expts_g = expts_gs[dg]
-            Ng = expts_g.shape[0]
+        for dg in reversed(range(n_dg)):
+            Ng = sizes_g[dg]
             deg_mu = min(D - 1, (dg + 1) + D - 1 - hc["deg"])
-            expts_mu = mono_table(len(vars_), deg_mu) if deg_mu >= 0 else np.zeros((0, len(vars_)), dtype=np.int64)
-            Nmu = expts_mu.shape[0]
+            Nmu = math.comb(nv + deg_mu, deg_mu) if deg_mu >= 0 else 0
             n = Ng + K * Nmu
             if n <= EXP_SIZE_CAP:
                 break
         if n > EXP_SIZE_CAP:
             size_skipped += 1
             continue
+        expts_g = table(dg + 1)
+        expts_mu = mono_table(nv, deg_mu) if deg_mu >= 0 else np.zeros((0, nv), dtype=np.int64)
         if work + n > EXP_WORK_CAP:
             capped = True
             break
@@ -251,7 +276,7 @@ def exp_factors(preps, darb, d_exp):
             if not np.any(gvec):
                 continue
             g_expr = red_sympify(poly_string(gvec, expts_g, vars_), loc)
-            q = spy.cancel(g_expr / hc["h"])
+            q = cancel(g_expr / hc["h"])
             if q.is_number:
                 continue
             if hc["deg"] > 0:
@@ -271,7 +296,7 @@ def exp_factors(preps, darb, d_exp):
             ok_all = True
             for g in range(K):
                 Xg = apply_x(xi_of[g], g_expr, loc)
-                if str(spy.cancel(spy.together(Xg - g_expr * hc["cof"][g] - mu[g] * hc["h"]))) != "0":
+                if cancel(Xg - g_expr * hc["cof"][g] - mu[g] * hc["h"]) != 0:
                     ok_all = False
                     break
             if not ok_all:
@@ -326,14 +351,14 @@ def exp_factors(preps, darb, d_exp):
         arg = spy.Integer(0)
         for e2 in np.nonzero(w[J : J + len(factors)])[0]:
             arg = arg + spy.Integer(int(w[J + e2])) * factors[e2]["g"] / factors[e2]["h"]
-        arg = spy.cancel(spy.together(arg))
+        arg = cancel(arg)
         arg_str = str(arg).replace("**", "^")
         s_arg = sgn(arg) if not parts else 0
         real_arg = not parts and pos is not None and bool(set(free_syms(arg)) - set(pos))
         if s_arg == 1 or (s_arg == 0 and real_arg):
             inv.append(arg_str)
         elif s_arg == -1:
-            inv.append(str(spy.cancel(-arg)).replace("**", "^"))
+            inv.append(str(cancel(-arg)).replace("**", "^"))
         else:
             inv.append("*".join(parts + [f"exp({arg_str})"]))
     return {"ok": True, "invariants": inv, "cert": cert_base, "factors": factors}
@@ -368,14 +393,14 @@ def int_factor(preps, darb, ex_factors):
             arg = spy.Integer(0)
             for e2 in np.nonzero(w[J : J + E])[0]:
                 arg = arg + spy.Rational(int(w[J + e2]), w_l) * ex_factors[e2]["g"] / ex_factors[e2]["h"]
-            exp_part = [f"exp({spy.cancel(spy.together(arg))})"]
+            exp_part = [f"exp({cancel(arg)})"]
         Mstr = "*".join(parts + exp_part) or "1"
         try:
             Iv = integrating_factor_integral(
                 Mstr.replace("^", "**"), str(xi[moved[0]]), str(xi[moved[1]]), moved[0], moved[1]
             )
-        except SYMPY_FAILS as exc:
-            sympy_fail(exc)
+        except LimitError as exc:
+            cert_base += f"; {exc}"
             Iv = None
         if Iv is not None:
             inv.append(str(Iv).replace("**", "^"))
@@ -398,31 +423,32 @@ def separable(preps):
             sep_idx.append(g)
     if not sep_idx:
         return {"ok": False, "invariants": [], "cert": "no generator has a separable characteristic system"}
-    cand = []
+    cand, left = [], []
     for g in sep_idx:
-        nm = list(preps[g]["comps"])
-        G = {}
+        nm, G = list(preps[g]["comps"]), []
         for v in nm:
+            x = red_sympify(v, loc)
             try:
-                G[v] = spy.integrate(spy.Integer(1) / xi_of[g][v], red_sympify(v, loc))
+                got = rational_terms(1 / xi_of[g][v], x)
+            except LimitError as exc:
+                left.append(f"{v}: {exc}")
+                continue
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
-                G[v] = None
-        nm = [v for v in nm if G[v] is not None]
-        if len(nm) < 2:
-            continue
-        for j in range(1, len(nm)):
-            Dd = G[nm[0]] - G[nm[j]]
+                continue
+            if got is None:
+                left.append(f"{v}: a factor of degree above 2")
+            else:
+                G.append((x, got))
+        for b in G[1:]:
             try:
-                e = spy.simplify(spy.exp(Dd)) if Dd.atoms(spy.log) else spy.cancel(spy.together(Dd))
-                cand.append(str(e).replace("**", "^"))
+                cand.append(str(common_integral(G[0], b)).replace("**", "^"))
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
-                pass
     cand = list(dict.fromkeys(c for c in cand if c and c != "1"))
     cert = (
         f"separable-characteristics stage ({len(sep_idx)} of {len(preps)} generator(s) separable, "
-        f"{len(cand)} quadrature candidate(s))"
+        f"{len(cand)} quadrature candidate(s)" + "".join(f"; {x}" for x in left) + ")"
     )
     if not cand:
         return {"ok": False, "invariants": [], "cert": f"no closed-form quadrature; {cert}"}
@@ -431,7 +457,7 @@ def separable(preps):
             bool(x)
             for x in verify_invariants([c.replace("^", "**") for c in cand], [dict(pr["comps"]) for pr in preps])
         ]
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "invariant verification")
         keep = None
     if keep is None or not any(keep):

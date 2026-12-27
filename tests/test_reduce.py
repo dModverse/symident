@@ -117,7 +117,7 @@ def compose(tr, trafo):
 
 
 def blocks_of(r, type):
-    return [b for b in r.blocks if b["type"] == type]
+    return [b for b in r.blocks if (b["kind"] == "scaling") == (type == "scaling")]
 
 
 def lines(text):
@@ -141,12 +141,12 @@ def test_one_scaling_pin_family_identifiable():
     res = det(F_MRNA, {"y": "p"}, reconstruct=True)
     r = red(res)
     b = r.blocks[0]
-    assert b["type"] == "scaling"
+    assert b["kind"] == "scaling"
     assert b["status"] == "reduced"
     # the invariant lattice is spanned by ktx*ktl and ktx/m
     assert any(expr_equal(iv, "ktx*ktl") or expr_equal(iv, "1/(ktx*ktl)") for iv in b["invariants"])
     # every listed transversal is one coordinate of the support
-    adm = r.to_dict()["family"][0]["choices"]
+    adm = r.blocks[0]["choices"]
     assert all(t in b["support"] for T in adm for t in T)
     assert identifiable(F_MRNA, {"y": "p"}, trafo=r.trafo)
 
@@ -159,8 +159,8 @@ def test_fixed_rank_verdict_redundancy_unknown_names():
     r = red(obj, fixed=["x", "y"])
     b = r.blocks[0]
     assert b["status"] == "fixed"
-    assert b["removed_by_fixed"] == 1
-    assert b["redundant_fixed"] == ["y"]
+    assert b["internal"]["removed_by_fixed"] == 1
+    assert b["internal"]["redundant_fixed"] == ["y"]
     # fixed coordinates are the user's: the trafo is the identity
     assert all(v == k for k, v in r.trafo.items())
 
@@ -170,7 +170,7 @@ def test_scaling_overlapping_curved_direction_gauged_outside_support():
     res = det(F_AB, g, reconstruct=True)
     # with the search caps off the curved block stays open; the grouping is the same
     split = red(res, d_poly=0, d_darboux=0, d_exp=0)
-    types = [b["type"] for b in split.blocks]
+    types = [b["kind"] for b in split.blocks]
     assert sorted(types) == ["curved", "scaling"]
     sb = blocks_of(split, "scaling")[0]
     cb = blocks_of(split, "curved")[0]
@@ -225,7 +225,7 @@ def test_module_reduction_collapses_pair():
     obj = mkobj([mkdir(X12), mkdir(X13)], ["C", "Ci", "k2", "k2i", "r1", "r2", "rr"])
     b = red(obj).blocks[0]
     # the combination (-r2)*X1 + X2 lives on 3 coordinates
-    assert any("support 3" in c for c in b["module_combos"])
+    assert any("support 3" in c for c in b["internal"]["module_combos"])
 
 
 def test_multi_generator_block_common_invariants_only():
@@ -389,7 +389,7 @@ def test_egf_mek_erk_cascade_reduced_end_to_end():
     egf = det(None, obs, reactions=reactions, reduce_cq=False, reconstruct=True)
     r = red(egf)
     # three unit scalings and the rational confounder alone in a curved block
-    assert sorted(b["type"] for b in r.blocks) == ["curved", "scaling", "scaling", "scaling"]
+    assert sorted(b["kind"] for b in r.blocks) == ["curved", "scaling", "scaling", "scaling"]
     cb = blocks_of(r, "curved")[0]
     assert len(cb["labels"]) == 1
     assert len(cb["invariants"]) == 2
@@ -452,7 +452,7 @@ def test_section_from_product_of_two_summand_balances():
     assert not r.remaining
     curved = blocks_of(r, "curved")[0]
     assert curved["status"] == "reduced"
-    assert "certified positive" in curved["gauge_note"]
+    assert "certified positive" in curved["internal"]["gauge_note"]
     # the pinned scaling coordinate is out of the ansatz and of the block report
     assert not any("ktx" in s for s in curved["invariants"] + (curved.get("section") or []))
     z = {nm: ev(e, {"q_1": 2.3, "q_2": 0.7, "pP": 1.4, "s": 0.9, "dm": 1.1, "m": 0.5}) for nm, e in r.trafo.items()}
@@ -495,7 +495,7 @@ def test_positive_declares_certificate_domain():
     res = det(f, g, reconstruct=True)
 
     def curved(r):
-        return next(b for b in r.blocks if b["type"] == "curved" and b.get("invariants"))
+        return next(b for b in r.blocks if b["kind"] != "scaling" and b.get("invariants"))
 
     full = red(res, fixed=["s"])
     assert not full.remaining
@@ -522,8 +522,8 @@ def test_root_carrier_quadratic_invariant():
     r = red(obj)
     b = r.blocks[0]
     assert b["status"] == "reduced"
-    assert b["gauge_note"].startswith(", ".join(b["section"]))
-    assert "certified positive" in b["gauge_note"]
+    assert b["internal"]["gauge_note"].startswith(", ".join(b["section"]))
+    assert "certified positive" in b["internal"]["gauge_note"]
     assert all(re.search(r"sqrt|\^\(1/2\)", e) for e in r.trafo.values())
     z = {nm: ev(e, {"a": 1, "b": 1, "q_1": 9}) for nm, e in r.trafo.items()}
     assert z["a"] ** 2 + z["b"] ** 2 == pytest.approx(9, rel=1e-8)
@@ -715,7 +715,7 @@ def test_surplus_gauge_pinned_before_balance_search():
     assert identifiable(F_OHM, {"y": "V"}, trafo=r.trafo, positive=pos)
 
 
-def test_exp10_translation_reduced_in_chart():
+def test_exp10_translation_reduced_after_the_exp_recast():
     tr = {"C": "exp10(lC)", "gL": "exp10(lgL)", "gt": "exp10(lgt)"}
     res = det(F_OHM, {"y": "V"}, trafo=tr, positive=False, reconstruct=True)
     assert len(res.symmetries) == 3
@@ -836,7 +836,7 @@ def test_unmoved_monomial_searched_as_one_symbol():
 def test_section_search_stops_at_its_work_cap():
     f = {"c": "k0 - kd*c", "x": "w*(q + b*c) - x"}
     pos = ["c", "k0", "kd", "w", "b", "x"]
-    res = det(f, {"y": "x"}, gauge=None, reconstruct=True, positive=pos)
+    res = det(f, {"y": "x"}, gauge="auto", reconstruct=True, positive=pos)
     r = red(res, positive=pos, work_cap=0)
     assert any(
         b["status"] == "invariant_only" and "work_cap" in (b.get("reason") or "") for b in blocks_of(r, "curved")
@@ -850,7 +850,7 @@ def test_square_root_of_a_perfect_square_is_taken():
     assert _tidy_root("sqrt(4*kb2 + q_1^2)") == "sqrt(4*kb2 + q_1^2)"
 
 
-def test_partial_chart_is_named_in_the_verdict():
+def test_partial_reparametrization_is_named_in_the_verdict():
     red = si.detect(si.Model({"x": "-k*x"}, {"y": "s*x"}), positive=["k"], reconstruct=True).reduce()
     assert red.partial == ["X₁"]
     assert "covers only part of the declared domain" in str(red).splitlines()[0]
@@ -900,7 +900,7 @@ def test_dependent_scaling_is_named_not_reduced():
     assert (r["removed"], r["remaining"], r["dependent"]) == (["X₁", "X₂"], [], ["X₃"])
 
 
-def test_alternative_charts_are_valid_and_ranked():
+def test_alternative_reparametrizations_are_valid_and_ranked():
     from symident.reduction.core import _chart_valid
 
     m = si.Model(
@@ -919,15 +919,15 @@ def test_alternative_charts_are_valid_and_ranked():
     assert simple.reduce().alternatives == []
 
 
-def test_an_error_in_the_chart_is_raised_not_hidden(monkeypatch):
+def test_an_error_in_a_reparametrization_is_raised_not_hidden(monkeypatch):
     from symident.reduction import core
 
     def broken(*a, **k):
-        raise KeyError("broken chart")
+        raise KeyError("broken reparametrization")
 
     res = det({"x": "-k*x"}, {"y": "s*x"}, reconstruct=True)
     monkeypatch.setattr(core, "red_coordinates", broken)
-    with pytest.raises(KeyError, match="broken chart"):
+    with pytest.raises(KeyError, match="broken reparametrization"):
         red(res)
 
 
@@ -1018,7 +1018,7 @@ def test_roots_are_taken_only_of_positive_symbols():
 
 def test_invariants_are_checked_against_the_generators_as_detected():
     r = red(det(F_AB, {"y": "s*A"}, reconstruct=True))
-    curved = [b for b in r.blocks if b["type"] != "scaling"]
+    curved = [b for b in r.blocks if b["kind"] != "scaling"]
     assert curved and all(
         "verified: X(I) = 0 exactly for every generator as detected" in b["certificates"] for b in curved
     )
@@ -1032,7 +1032,7 @@ def test_independence_of_invariants_with_exp_is_certified():
 
 def test_the_invariant_count_says_whether_it_is_exact():
     r = red(det(F_AB, {"y": "s*A"}, reconstruct=True))
-    curved = [b for b in r.blocks if b["type"] != "scaling"]
+    curved = [b for b in r.blocks if b["kind"] != "scaling"]
     assert curved and all(b["count"] == "exact" for b in curved)
 
 
@@ -1101,7 +1101,7 @@ def test_continuity_up_to_a_face_is_checked_on_the_model():
 def test_section_search_stops_at_its_work_cap_and_says_so():
     f = {"c": "k0 - kd*c", "x": "w*(q + b*c) - x"}
     pos = ["c", "k0", "kd", "w", "b", "x"]
-    res = det(f, {"y": "x"}, gauge=None, reconstruct=True, positive=pos)
+    res = det(f, {"y": "x"}, gauge="auto", reconstruct=True, positive=pos)
     r = red(res, positive=pos, work_cap=0)
     assert any(
         b["status"] == "invariant_only" and "work_cap" in (b.get("reason") or "") for b in blocks_of(r, "curved")
@@ -1148,7 +1148,7 @@ def test_real_coordinates_are_not_claimed_positive():
     r = red(det({"x": "-k*x"}, {"y": "s*x"}, positive=["k"], reconstruct=True), positive=["k"])
     sc = blocks_of(r, "scaling")[0]
     pin = list(sc["pins"])[0]
-    assert sc["coverage"] == "partial" and f"{pin} < 0" in sc["gauge_note"]
+    assert sc["coverage"] == "partial" and f"{pin} < 0" in sc["internal"]["gauge_note"]
     assert "covers only part" in repr(r)
 
 
@@ -1228,7 +1228,7 @@ def test_the_work_cap_of_a_reduction_ends_with_the_call():
 
     f = {"c": "k0 - kd*c", "x": "w*(q + b*c) - x"}
     pos = ["c", "k0", "kd", "w", "b", "x"]
-    red(det(f, {"y": "x"}, gauge=None, reconstruct=True, positive=pos), positive=pos, work_cap=0)
+    red(det(f, {"y": "x"}, gauge="auto", reconstruct=True, positive=pos), positive=pos, work_cap=0)
     assert DOMAIN.get("work_cap") is None
     x, y = spy.symbols("x y")
     info = {"complete": True}
@@ -1248,6 +1248,16 @@ def test_a_triangular_solve_says_when_a_branch_may_be_missing():
     assert tri_solve([spy.Integer(1)], ["x"], info) == [] and info["complete"]
 
 
+def test_a_branch_inside_the_domain_on_which_the_pivot_vanishes_leaves_the_solve_incomplete():
+    from symident.reduction.expr import tri_solve
+
+    v, w, u = spy.symbols("v w u")
+    info = {"complete": True}
+    sols = tri_solve([(w - 1) * v + u - 1, w - 1, u - 1], ["v", "w", "u"], info)
+    assert all(s["w"] == 1 and s["u"] == 1 for s in sols)
+    assert not info["complete"]
+
+
 def test_a_triangular_solve_drops_a_large_branch_over_a_radical(monkeypatch):
     from symident.reduction import expr
     from symident.reduction.expr import tri_solve
@@ -1259,6 +1269,34 @@ def test_a_triangular_solve_drops_a_large_branch_over_a_radical(monkeypatch):
     assert tri_solve([x**2 - a, y - big], ["x", "y"], info) == [] and not info["complete"]
     info = {"complete": True}
     assert len(tri_solve([x**2 - a, y - x - a], ["x", "y"], info)) == 2 and info["complete"]
+
+
+def test_an_invariant_check_decides_rational_power_and_log_forms_exactly():
+    from symident.sym.invariants import verify_invariants
+
+    gens = [{"x": "x", "y": "-y", "z": "x*y"}]
+    invs = [
+        "x*y",
+        "z - x*y*log(x)",
+        "(x*y)^(1/3)*exp(x*y)",
+        "log(x) + log(y)",
+        "x*y/(1 + x*y)",
+        "x/y",
+        "z",
+        "atan(x*y)",
+    ]
+    assert verify_invariants(invs, gens) == [True, True, True, True, True, False, False, True]
+
+
+def test_a_triangular_solve_in_flint_takes_the_branches_of_sympy():
+    from symident.reduction.expr import _tri_solve_sympy, tri_solve
+
+    x, y, z, a = spy.symbols("x y z a")
+    eqs = [(x - a) * (x**2 - a) * (x**3 + a), x * y - 1, z - y / (1 + x)]
+    info, info_s = {"complete": True}, {"complete": True}
+    got, ref = tri_solve(eqs, ["x", "y", "z"], info), _tri_solve_sympy(eqs, ["x", "y", "z"], info_s)
+    assert info == info_s == {"complete": False} and len(got) == len(ref) == 3
+    assert all(any(all(spy.simplify(g[k] - r[k]) == 0 for k in g) for r in ref) for g in got)
 
 
 def test_a_rank_of_exact_numbers_is_certified():
@@ -1407,6 +1445,14 @@ def test_a_resting_value_pinned_to_an_expression_is_no_model():
     assert rm["why"] is None and rm["fixed"] == ["z"] and rm["trafo"] == {}
 
 
+def test_a_total_pinned_to_a_number_is_known_in_the_reduced_model():
+    from symident.api import reduced_model
+
+    f = {"A": "-k1*(1 + u)*A + k2*C", "C": "k1*(1 + u)*A - k2*C", "u": "0"}
+    rm = reduced_model(f, {"y": "C/(A + C)"}, None, None, None, {"total1": "1", "k1": "k1"}, True, ["total1"])
+    assert rm["why"] is None and rm["fixed"] == ["total1"] and rm["trafo"] == {}
+
+
 def test_a_result_keeps_the_model_it_detected_and_its_reduction():
     m = si.Model({"x": "-k*x"}, {"y": "s*x"})
     r = si.detect(m, reconstruct=True)
@@ -1417,22 +1463,22 @@ def test_a_result_keeps_the_model_it_detected_and_its_reduction():
     assert r.reduce() is not red and r.reduce().trafo["s"] == "1"
 
 
-def test_a_direction_at_rest_is_verified_unless_a_resting_branch_is_undecided(monkeypatch):
-    from symident.detection.observability.joint import JointSystem
-
+def test_a_direction_at_rest_is_verified_unless_a_resting_branch_is_undecided():
     ev = [{"var": "u", "time": 0, "value": "1", "method": "replace"}]
-    m = si.Model({"z": "-k*u*z", "w": "-j*u*w", "u": "0"}, {"y": "z*w"}, inputs=["u"], events=ev)
+    f = {"z": "-k*u*z", "w": "-j*u*w", "u": "0"}
+    m = si.Model(f, {"y": "z*w"}, inputs=["u"], events=ev)
     # without field routes the direction comes from a route checked at random points
     with si.switches(NOFIELDS=True):
         r = si.detect(m, equilibrate=True, reconstruct=True)
-    assert "verified" in [s.level for s in r.symmetries] and 0 < r.info["bound"]["probability"] < 1e-6
+    assert "verified" in [s.level for s in r.symmetries] and 0 < r.info["closed_form_bound"]["probability"] < 1e-6
     with pytest.warns(UserWarning, match="verified, not proven"):
         r.reduce()
-    why = "the resting states of condition 1 have branches that are not decided over Q(theta)"
-    monkeypatch.setattr(JointSystem, "rest_degree", lambda self, ci, point: {"why": why})
+    # resting states not proven conjugate over Q(theta) leave the bound out
+    m = si.Model(dict(f, v="b*(a - v^2)*(v - c)"), {"y": "z*w", "y2": "v"}, inputs=["u"], events=ev)
     with si.switches(NOFIELDS=True):
         r = si.detect(m, equilibrate=True, reconstruct=True)
-    assert "checked" in [s.level for s in r.symmetries] and r.info["bound"]["why"] == why
+    assert "checked" in [s.level for s in r.symmetries] and not r.info["closed_form_bound"]["applies"]
+    assert r.info["closed_form_bound"]["why"].startswith("the resting states of condition 1 ")
     with pytest.warns(UserWarning, match="random points only, since the resting states of condition 1"):
         r.reduce()
     with pytest.raises(ValueError, match="random points only, since the resting states of condition 1"):
@@ -1503,9 +1549,9 @@ def test_a_section_whose_entries_take_both_signs_covers_the_orbits_where_they_ar
     gen = {"a": "kn - kp", "f": "f - 1", "kn": "kp - kn"}
     r = red(mkobj([mkdir(gen, "general")], ["N0", "a", "f", "kn", "kp"]))
     b = r.blocks[0]
-    assert b["status"] == "reduced" and b["coverage"] == "partial" and b["unproven_entries"] == []
+    assert b["status"] == "reduced" and b["coverage"] == "partial" and b["internal"]["unproven_entries"] == []
     assert b["sign_conditions"] and all(c.endswith(" > 0") for c in b["sign_conditions"])
-    assert "a sampled orbit" in b["gauge_note"]
+    assert "a sampled orbit" in b["internal"]["gauge_note"]
     # the conditions hold on part of the new parameters and fail on another part
     q = sorted({s for c in b["sign_conditions"] for s in spy.sympify(c.replace("^", "**")).free_symbols}, key=str)
     conds = [spy.sympify(c.replace("^", "**")) for c in b["sign_conditions"]]
@@ -1560,7 +1606,7 @@ def test_translations_of_log_coordinates_are_scalings():
     r = red(det({"x": "-a*b*c*x", "z": "-d*c*z"}, {"y": "x", "y2": "z"}, trafo=tr, reconstruct=True))
     assert not r.remaining and r.level == "exact" and r.checks["pins"] and r.checks["invariants"]
     assert sorted(v for v in r.trafo.values() if v == "0") == ["0", "0"]
-    assert all(b["type"] == "scaling" for b in r.blocks)
+    assert all(b["internal"]["weighted"] for b in r.blocks)
 
 
 @pytest.fixture
@@ -1648,7 +1694,7 @@ def test_a_section_under_a_square_root_is_injective_where_the_radicand_is_a_squa
         sign.DOMAIN["real_carriers"] = old
 
 
-def test_charts_with_total_coverage_rank_before_rational_ones():
+def test_reparametrizations_with_total_coverage_rank_before_rational_ones():
     from symident.reduction.core import _chart_rank
 
     total = {"level": "exact", "removed": ["X1"], "trafo": {"a": "sqrt(q_1)"}, "blocks": [{"coverage": "total"}]}
@@ -1672,7 +1718,7 @@ def test_the_carriers_are_solved_without_the_unbounded_solver(monkeypatch):
         assert spy.simplify((a1 * b - a2 - q1).subs(sub)) == 0 and spy.simplify((a1 + a2**2 - q2).subs(sub)) == 0
 
 
-def test_a_section_met_once_is_its_own_rational_chart(positive_domain):
+def test_a_section_met_once_is_a_rational_reparametrization(positive_domain):
     from symident.reduction.solve import _section_chart
 
     positive_domain(["a1", "a2", "b11", "b22"])
@@ -1681,7 +1727,6 @@ def test_a_section_met_once_is_its_own_rational_chart(positive_domain):
     r = spy.sqrt(t2**2 + 4 * t1)
     es = {"a1": (t2 + r) / t1, "a2": (r - t2) / 2, "b11": t1 / 2, "b22": t1 / 2}
     sc = _section_chart(
-        ["a1", "a2", "b11", "b22"],
         ["a1", "a2", "b11", "b22"],
         es,
         [(a1 * a2, 1), (b11, b22)],
@@ -1705,3 +1750,271 @@ def test_the_reduced_model_declares_the_domains_of_the_new_parameters():
     }
     assert _reduced_positive(True, red, ["x"]) == ["c", "q_1", "q_3", "x"]
     assert _reduced_positive(["a", "c"], red, ["x"]) == ["c", "q_1", "q_3"]
+
+
+def test_modular_evaluation_is_exact_for_rational_coefficients():
+    from symident.sym.modp import eval_rational_batch, eval_rational_mod_batch
+
+    p = 2147483629
+    exprs = ["3*x^2/5 + y", "x/(7*y) - 2/3", "(x - 1/9)/(y + 1/7)"]
+    pts = [[7, 5]]
+    values = [spy.Rational(str(spy.sympify(e.replace("^", "**")).subs({"x": 7, "y": 5}))) for e in exprs]
+    residues = [int(v.p) * pow(int(v.q), -1, p) % p for v in values]
+    assert eval_rational_mod_batch(exprs, ["x", "y"], pts, p)[0] == residues
+    exact = eval_rational_batch(exprs, ["x", "y"], pts)
+    assert [spy.Rational(int(n), int(d)) for n, d in zip(exact["num"][0], exact["den"][0])] == values
+
+
+def test_a_rational_invariant_with_a_coefficient_of_odd_denominator():
+    from symident.reduction.invariants import rational_invariants
+
+    # X(k/m - 3 m/5) = 0 for X = (k + 3 m^2/5) d/dk + m d/dm
+    gen = {"comps": {"k": "k + 3*m**2/5", "m": "m"}, "support": ["k", "m"], "vars": ["k", "m"]}
+    inv = [spy.sympify(x.replace("^", "**")) for x in rational_invariants([gen], 2)["invariants"]]
+    k, m = spy.symbols("k m")
+    assert inv and all(
+        spy.simplify((k + spy.Rational(3, 5) * m**2) * i.diff(k) + m * i.diff(m)) == 0 and i.has(k) for i in inv
+    )
+
+
+def test_an_integer_transversal_is_found_past_a_greedy_choice():
+    from symident.reduction.scaling import certify_transversal, integer_transversal
+
+    # neither the first independent pair nor a single unit column is enough: (2, 1), (1, 1) span the lattice
+    W = np.array([[2, 0, 1, 2], [0, 3, 1, 1]], dtype=np.int64)
+    cols = ["a", "b", "c", "d"]
+    T = integer_transversal(W, cols, cols)
+    assert T is not None and certify_transversal(W, cols, T) is not None
+    # the lattice of (2, 0), (0, 3) and (1, 1) is Z^2, which no two of them span
+    W = W[:, :3]
+    assert integer_transversal(W, cols[:3], cols[:3]) is None
+
+
+def test_scalings_of_many_coordinates_are_pinned():
+    terms = ["2*A/(Ms*dx^2)", "D/(Ms*dx)*x", "tDL/(Ms*tF)*x^2", "tFL/(Ms*tF)*x^3"]
+    terms += [f"K{i}/Ms*x^{i + 4}" for i in range(28)]
+    f = {"x": " + ".join(terms)}
+    positive = ["A", "Ms", "dx", "tF"] + [f"K{i}" for i in range(28)]
+    red = det(f, {"y": "x"}, trafo={"x": "1"}).reduce(positive=positive)
+    assert len(red.removed) == 3 and not red.remaining
+
+
+def test_the_rates_of_a_model_at_rest_are_reduced_by_balanced_fluxes():
+    # a cycle of three states with a common rate back; every resting value is observed
+    f = {"x": "-a*x - b*x + d*y + d*z", "y": "a*x - d*y - c*y + d*z", "z": "b*x + c*y - 2*d*z"}
+    g = {"oy": "y", "oz": "z"}
+    model = si.Model(f, g, totals={"T": "x + y + z"}, trafo={"T": "1"}, equilibrate=True, reduce_cq=True)
+    red = si.detect(model, reconstruct=True).reduce(check=True)
+    assert not red.remaining and red.to_dict()["checks"]["loop"]["ok"]
+    # the trafo gives a resting state of the model at the resting values the new parameters stand for
+    (block,) = red.to_dict()["blocks"]
+    x, y, z = spy.symbols("x y z", positive=True)
+    q = {
+        spy.Symbol(k): spy.sympify(v.replace("^", "**"), {"x": x, "y": y, "z": z})
+        for k, v in block["new_parameters"].items()
+    }
+    at = {spy.Symbol(k): spy.sympify(v.replace("^", "**")).xreplace(q) for k, v in red.trafo.items()}
+    named = {"x": x, "y": y, "z": z}
+    assert all(spy.simplify(spy.sympify(e, named).xreplace(at)) == 0 for e in f.values())
+
+
+def test_the_mean_of_balanced_fluxes_solves_the_balances():
+    from symident.reduction.resting import _fluxes
+
+    # one constant inflow and two parallel outflows: no smallest solution has flux in both
+    flux = _fluxes({"a": {(("x", 1),): [-1]}, "b": {(("x", 1),): [-1]}}, [], {(): [1]})
+    shares = {p: sum(l for l, _, _ in terms) for p, terms in flux.items()}
+    assert sum(shares.values()) == 1 and all(v > 0 for v in shares.values())
+
+
+def test_ratios_and_their_sums_get_a_section_on_the_whole_orthant():
+    # x' = p1 + p2 + p3 - (s1 + s2 + s3) x, with every ratio p_i/s_i observed
+    f = {"x": "-(s1 + s2 + s3)*x + p1 + p2 + p3"}
+    model = si.Model(f, {"y": "x", **{f"r{i}": f"p{i}/s{i}" for i in (1, 2, 3)}}, trafo={"x": "0"})
+    r = si.detect(model, reconstruct=True)
+    red = r.reduce().to_dict()
+    assert red["remaining"] == []
+    (block,) = red["blocks"]
+    assert block["coverage"] == "total" and not block["unproven"]
+    # the ratios are invariants, and the entries give them back
+    (gen,) = [{k: spy.sympify(v.replace("^", "**")) for k, v in s.generator.items()} for s in r.symmetries]
+    at = {spy.Symbol(k): spy.sympify(v.replace("^", "**")) for k, v in red["trafo"].items()}
+    for q, e in block["new_parameters"].items():
+        e = spy.sympify(e.replace("^", "**"))
+        assert spy.simplify(sum(e.diff(spy.Symbol(k)) * v for k, v in gen.items())) == 0
+        assert spy.simplify(e.subs(at, simultaneous=True) - spy.Symbol(q)) == 0
+    # each p_i is a product of powers with the coefficients (r_i, 1) of the two sums as exponents
+    logs = [spy.expand_log(spy.log(at[spy.Symbol(f"p{i}")]), force=True) for i in (1, 2, 3)]
+    free = [spy.Symbol(q) for q in block["implicit_parameters"]]
+    assert spy.Matrix([[e.coeff(spy.log(q)) for q in free] for e in map(spy.expand, logs)]).rank() == 2
+
+
+def test_invariant_beside_monomials_found_on_the_quotient():
+    # two curved directions: four monomials and one rational invariant that takes both signs
+    g = {
+        "y1": "p*u^2*x",
+        "y2": "a*c*x",
+        "y3": "b*d*x",
+        "y4": "u*e*x",
+        "y5": "(p*(a - 1)*(b - 1) - r*(1 + u))/(p*u*(1 + u))*x",
+        "y6": "r*x",
+    }
+    res = si.detect(si.Model({"x": "-x"}, g, trafo={"x": "1"}), reconstruct=True)
+    # the level sets with (a - 1)*(b - 1) > 0 have two parts, so a claim stays open
+    with pytest.warns(UserWarning, match="not proven"):
+        red = res.reduce(check=True)
+    d = red.to_dict()
+    assert len(red.removed) == 2 and not red.remaining and red.partial == []
+    assert d["checks"]["invariants"] and d["checks"]["loop"]["ok"]
+
+
+def test_a_weighted_sum_claims_the_section_only_where_the_sums_stay_independent():
+    # at p = q = 1 the two sums agree and the direction vanishes
+    m = si.Model(
+        {"x": "-d*x"},
+        {"y1": "(a+b+c)*x", "y2": "(a+q*b+p*c)*x", "y3": "q*x", "y4": "p*x"},
+        trafo={"x": "1"},
+    )
+    (b,) = si.detect(m, reconstruct=True).reduce().blocks
+    assert b["excluded"].startswith("rank ") and b["excluded"].endswith(" < 2")
+    # 2 q - q > 0 is a minor of one sign
+    m = si.Model(
+        {"x": "-d*x"},
+        {"y1": "(a+b+c)*x", "y2": "(a+q*b+2*q*c)*x", "y3": "q*x"},
+        trafo={"x": "1"},
+    )
+    (b,) = si.detect(m, reconstruct=True).reduce().blocks
+    assert b["injective"] and b["reach"] and "excluded" not in b
+
+
+def test_the_zero_test_is_exact_with_one_square_root():
+    from symident.reduction.zero import is_zero
+
+    a, b = spy.symbols("a b")
+    r = spy.sqrt(a**2 + 4 * b)
+    x = (r - a) / 2
+    assert is_zero(x**2 + a * x - b) and is_zero(1 / (r - a) - (r + a) / (4 * b))
+    assert not is_zero(x**2 + a * x) and not is_zero(r + a)
+    # a square under the root, where a + b*sqrt(D) can vanish with b nonzero
+    assert not is_zero(spy.sqrt(a**2 + 2 * a * b + b**2) + a + b)
+    assert is_zero((a**2 - b**2) / (a - b) - a - b) and is_zero(spy.exp(a) * spy.exp(-a) - 1)
+
+
+def test_a_published_result_reduces_like_the_raw_one():
+    from symident.publish import published, unpacked
+
+    r = det({"A": "-k1*A + k2*B", "B": "k1*A - k2*B"}, {"y": "s*A"}, reconstruct=True).to_dict()
+    assert all("type" not in d for d in r["symmetries"]) and "model_rhs" in r["info"]["internal"]
+    assert published(unpacked(r)) == r
+    trafo = si.reduce(r).trafo
+    assert trafo == si.reduce(unpacked(r)).trafo and trafo["A"] == "1"
+
+
+def test_the_extactic_is_the_determinant_of_the_lie_derivatives():
+    from symident.reduction.darboux import apply_x, extactic
+
+    x, y, a, b, c, d = spy.symbols("x y a b c d")
+    xi = {"x": a * x + b * y, "y": c * x + d * y}
+    basis = [x, y, x * y]
+    rows = [basis]
+    for _ in range(2):
+        rows.append([apply_x(xi, f, {"x": x, "y": y}) for f in rows[-1]])
+    D = extactic(xi, basis, ["a", "b", "c", "d", "x", "y"])
+    assert D != 0 and spy.expand(D - spy.Matrix(rows).det(method="berkowitz")) == 0
+
+
+@pytest.mark.parametrize(
+    "e",
+    [
+        "1/(v*(v**4 + a**4))",
+        "1/(a*v**2 + b*v + c)",
+        "1/(v**2*(v + a)**2)",
+        "(v**3 + a)/(v**2 + b)",
+        "1/(v*(v + a)*(v**2 + b*v + c))",
+        "1/(v**2 + v + 1)",
+    ],
+)
+def test_an_integral_by_partial_fractions_has_the_integrand_as_derivative(e):
+    from symident.sym.quadrature import integral
+
+    v = spy.Symbol("v")
+    e = spy.sympify(e)
+    gap = spy.diff(integral(e, v), v) - e
+    at = {s: spy.Rational(k, 7) for s, k in zip(sorted(e.free_symbols, key=str), (23, 9, 5, 11))}
+    assert abs(gap.xreplace(at).evalf(30)) < 1e-25
+
+
+def test_a_factor_of_higher_degree_has_no_closed_integral():
+    from symident.sym.quadrature import integral
+
+    a, v = spy.symbols("a v")
+    assert integral(1 / (v**3 + a), v) is None and integral(v**2 / (v**3 + a), v) == spy.log(a + v**3) / 3
+
+
+def test_two_quadratics_with_one_discriminant_have_a_rational_invariant():
+    from symident.reduction.darboux import separable
+    from symident.reduction.expr import gen_prep
+
+    gen = {"p": "a*p - b*c - b*p - c*p - p^2", "q": "a*c + a*q - b*q + c*q + q^2"}
+    got = separable([gen_prep({"generator": gen})])["invariants"]
+    p, q = spy.symbols("p q")
+    I, xi, eta = (spy.sympify(s.replace("^", "**")) for s in (got[0], gen["p"], gen["q"]))
+    assert len(got) == 1 and I.is_rational_function(p, q) and I.has(p) and I.has(q)
+    assert spy.cancel(xi * spy.diff(I, p) + eta * spy.diff(I, q)) == 0
+
+
+def test_the_zero_test_decides_square_roots_exactly():
+    from symident.reduction.sign import is_zero
+
+    a, b = spy.symbols("a b")
+    r = spy.sqrt(a**2 + b)
+    assert is_zero((r - a) * (r + a) - b) is True and is_zero(1 / (r - a) - (r + a) / b) is True
+    assert is_zero(r - a) is False
+    # beyond the size of the simplification a sum with two dependent roots stays undecided
+    big = sum(spy.sqrt(a + k) * spy.sqrt(b + k) - spy.sqrt((a + k) * (b + k)) for k in range(1, 40))
+    assert is_zero(big) is not True
+
+
+def test_a_zero_limit_of_a_scaling_is_a_nonnegative_weight_or_a_nonnegative_invariant():
+    from symident.reduction.zero import weight_limit
+
+    # a t, b t, c/t with the invariants a/b and a^2 c/b
+    b = {
+        "support": ["a", "b", "c"],
+        "Wcols": ["a", "b", "c"],
+        "Wres": np.array([[1, 1, -1]]),
+        "inv_exps": np.array([[1, -1, 0], [2, -1, 1]]).T,
+    }
+    assert [weight_limit(b, v) for v in "abc"] == [(["a"], "no"), (["b"], "no"), (["c"], "no")]
+    # a t, b t u, c/u with the invariant a/(b c): b and c vanish only together with a
+    b.update(Wres=np.array([[1, 1, 0], [0, 1, -1]]), inv_exps=np.array([[1, -1, -1]]).T)
+    assert [weight_limit(b, v) for v in "bc"] == [(["a", "b"], "yes"), (["a", "c"], "yes")]
+    assert weight_limit(b, "a")[1] == "yes"
+
+
+def test_a_reduction_with_an_irreducible_quadratic_flow_returns():
+    known = {"u1": "-a*u1", "u2": "-b*u2", "u3": "-c*u3"}
+    obs = {"o": "x", "y1": "u1", "y2": "u2", "y3": "u3"}
+    r = red(det({"x": "-(p*q + a*p + b*q + c^2)/(c*p + q + b + a)*x", **known}, obs, reconstruct=True), check=False)
+    b = r.blocks[0]
+    assert b["stage"] == "separable" and len(b["invariants"]) == 1 and "exp" not in b["invariants"][0]
+
+
+def test_a_darboux_invariant_with_symbolic_coefficients_returns():
+    known = {"u1": "-a*u1", "u2": "-b*u2", "u3": "-c*u3"}
+    obs = {"o": "x", "y1": "u1", "y2": "u2", "y3": "u3"}
+    r = red(det({"x": "-(p + a*q + b)^2*(q + c*p)*x", **known}, obs, reconstruct=True), check=False)
+    b = r.blocks[0]
+    p, q, a, bb, c = spy.symbols("p q a b c")
+    I = spy.sympify(b["invariants"][0].replace("^", "**"))
+    h = (p + a * q + bb) ** 2 * (q + c * p)
+    assert b["stage"] == "darboux"
+    assert spy.cancel(spy.diff(I, p) * spy.diff(h, q) - spy.diff(I, q) * spy.diff(h, p)) == 0
+
+
+@pytest.mark.parametrize("cap", [5, 30, 4000])
+def test_the_zero_limits_leave_the_reparametrization_unchanged(cap):
+    r = det({"A": "-k1*A + k2*B", "B": "k1*A - k2*B"}, {"y": "s*A"}, reconstruct=True)
+    kw = {"work_cap": cap, "alternatives": True, "check": False}
+    plain, limits = si.reduce(r, **kw), si.reduce(r, zero_limits=True, **kw)
+    assert plain.trafo == limits.trafo and plain.removed == limits.removed

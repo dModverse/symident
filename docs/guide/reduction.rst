@@ -1,14 +1,13 @@
 Reduction
 =========
 
-A non-identifiable model can be reduced to identifiable parameters. :func:`symident.reduce`,
-or ``res.reduce()``, describes the model in the invariants of the directions of a detection
-result, i.e., the combinations of the coordinates that are constant along them, which become
-new parameters ``q_1, q_2, ...``. The invariants are coordinates on the quotient of the
-parameter space by the orbits, a *chart*. A scaling (``Symmetry.kind``, :doc:`detection`) is
-removed by fixing one coordinate it moves to one, a translation by the linear invariants with a
-coordinate fixed to zero on a face of the positive orthant, and a curved direction by the
-invariants. For the result of the running example in :doc:`detection`:
+The reduction reparametrizes a non-identifiable model in terms of the invariants of the
+non-identifiable directions, i.e., the combinations of the coordinates that are constant along these
+directions. :func:`symident.reduce`, or ``res.reduce()``, is applied to the result of a detection.
+The invariants become new parameters ``q_1, q_2, ...``, the identifiable combinations. The
+expressions of the coordinates in the new parameters are the *reparametrization*.
+
+For the result of the running example in :doc:`detection`:
 
 .. code-block:: python
 
@@ -36,106 +35,149 @@ invariants. For the result of the running example in :doc:`detection`:
      {X₂}  kl = 0
      summary(detailed=True) explains each section.
 
+``q_1`` is the outflow rate of ``x1``. ``q_2`` and ``q_3`` are the basal and the stimulated flux
+into ``x2`` in units of the signal. ``k2`` is unchanged.
+
+How directions are removed
+--------------------------
+
+The method by which a direction is removed depends on ``Symmetry.kind`` (:doc:`detection`):
+
+- For a scaling, one of the coordinates it changes is fixed to one.
+- For a translation, the linear invariants become new parameters, and a coordinate is fixed to zero
+  on a face of the positive orthant.
+- For a curved direction, the invariants become new parameters.
+
 .. index:: block, section
 
-``q_1`` is the outflow rate of ``x1``, and ``q_2`` and ``q_3`` are the basal and the
-stimulated flux into ``x2`` in units of the signal; ``k2`` stays. Each line under
-``Sections`` is one *block* of jointly reduced directions. Along a direction, the coordinates
-move on a curve of equal prediction, the *orbit*; a *section* picks one point per orbit, here by
-fixing ``s = 1`` and ``kl = 0``, and the trafo is this section in the coordinates of the chart.
-``red.summary(detailed=True)`` says why each section meets every orbit once. A chart is
-returned only where it is valid on the declared domain, by default the positive orthant. ``kl = 0`` lies on the boundary of the parameter
-space, which the orbits reach only in a limit; the model is continuous there, so the limit
-gives the output of the orbit.
+Along a direction, the coordinates move on a curve of constant prediction, the *orbit*. A *section*
+selects one point of each orbit, in the example by ``s = 1`` and ``kl = 0``. The trafo is this
+section, expressed in the new parameters. Directions that have to be reduced jointly form a *block*,
+and each line under ``Sections`` corresponds to one block. ``red.summary(detailed=True)`` states the
+reason why each section meets every orbit once.
 
-A direction that shifts some coordinates and rescales positive ones at rates that depend only on
-coordinates it does not move, such as an unknown offset of a measurement that also shifts other
-coordinates, is a *linear flow* (:ref:`red-linear`). It is removed by fixing as
-many moved coordinates as the block has directions, a coordinate that enters only the observables
-first: a linear one to 0, a positive one to 1. The other moved coordinates keep their names and
-stand for the invariants listed under ``Invariants``.
+A reparametrization is returned only if it is valid on the declared domain, by default the positive
+orthant. The value ``kl = 0`` lies on the boundary of the domain and is attained by the orbits only
+in a limit. Since the model is continuous at this boundary, the limit yields the output of the
+orbit.
 
-``red.trafo`` is the transformation as a dict of strings:
+Two types of directions are treated separately:
+
+- A *linear flow* shifts some coordinates and rescales positive ones, at rates that depend only on
+  coordinates that the flow leaves unchanged (:ref:`red-linear`). An example is an unknown offset of
+  a measurement that also shifts other coordinates. The number of fixed coordinates equals the
+  number of directions of the block, and linear coordinates are fixed to 0 and positive ones to 1.
+  Coordinates that enter only the observables are fixed first. The other affected coordinates become
+  new parameters ``q_<k>``, listed under ``Invariants``.
+- If a model is observed only at rest, the rate constants are reduced by balanced fluxes
+  (:ref:`red-resting`). The new parameters are ratios of resting values.
+
+Using the transformation
+------------------------
+
+``red.trafo`` contains the transformation as a dict of strings:
 
 .. code-block:: python
 
    red.trafo
    # {'k1': 'q_1', 'k2': 'k2', 'kb': 'q_2', 'kin': 'q_3', 'kl': '0', 's': '1'}
 
-An entry for a symbol of the condition grid goes into the grid cells. Under ``equilibrate``
-an entry named like a state pins the resting value, and a numeric one goes into ``fixed``.
-``check=True`` applies the trafo this way and runs the detection again on the reduced model.
+The transformation is applied to a model according to the following rules:
+
+- An entry for a symbol of the condition grid is written into the cells of the grid.
+- Under ``equilibrate``, an entry named like a state specifies the resting value of the state, and
+  the state is added to ``fixed`` if the entry is a number.
+
+With ``check=True``, the default, the trafo is applied in this way and the detection is repeated on
+the reduced model.
 
 Levels and unproven directions
 ------------------------------
 
-``red.level`` is ``exact`` when every claim is proven, ``verified`` or ``checked`` when a
-direction rests on a closed form of that level, and ``open`` when a claim of a section is not
-proven (named in the printout). Unproven directions are handled as follows:
+``red.level`` specifies the degree of certainty of the reduction:
 
-- ``open``: a warning; the direction stays in place as an unresolved block;
-- ``checked``, or a saturation guard that saw the rank still grow: a warning; the reduction uses
-  the closed form;
-- ``verified``: a warning.
+- ``exact``: every step is proven.
+- ``verified`` or ``checked``: a direction was reduced with a closed form of this level.
+- ``open``: a property of a section is not proven. The property is named in the printed result.
 
-``allow_open=False`` and ``allow_checked=False`` make the first two an error.
+Directions that are not proven are treated as follows:
+
+- ``open``: the direction remains in the model as an unresolved block, with a warning.
+- ``checked``: the reduction uses the closed form, with a warning. The same applies if the check of
+  the detection established that the rank still increases (``verify`` in :doc:`detection`).
+- ``verified``: the reduction uses the closed form, with a warning.
+
+With ``allow_open=False`` the first case raises an error, with ``allow_checked=False`` the second.
 
 Options
 -------
 
 ``fixed``
-   coordinates to keep fixed, by default the ``gauge`` of the detection; a scaling that moves a
-   fixed coordinate is removed by it.
+   coordinates that remain fixed, by default the ``gauge`` of the detection. A scaling that changes
+   a fixed coordinate is thereby removed.
 ``positive``
    the domain of the sections, by default that of the detection.
-``d_poly``, ``d_darboux``, ``d_exp``, ``separable``
-   the degree caps of the polynomial, Darboux and exponential invariants (3, 2, 2), and the
-   search for invariants by separable quadrature; ``d_exp=0`` skips the exponential factors
-   and integrating factors.
-``alternatives``
-   also returns, in ``red.alternatives``, the charts of the other valid choices of the
-   coordinates to fix, and returns the best; the search for them runs anyway when the first
-   chart has a square root or a fractional power outside blocks with sign conditions.
-``zero_limits``
-   checks for each block whether coordinates can be set to zero in a limit, printed under
-   ``Zero limits`` and returned in ``to_dict()["zero_compatibility"]``.
-``work_cap``
-   the work per block of the search for a section; reaching it is named in ``red.limits``.
 ``check``
-   runs the detection again on the reduced model (``red.checks["loop"]``).
+   repeats the detection on the reduced model (``red.checks["loop"]``). This is the default.
+``alternatives``
+   additionally returns the reparametrizations of the other valid choices of the fixed coordinates
+   in ``red.alternatives``, with the best one as the result. The option is intended for cases in
+   which other parameters are to be retained in the model. This search is always performed if the
+   first reparametrization contains a square root or a fractional power outside blocks with sign
+   conditions.
 ``branch``
-   with a discrete symmetry of a detection with ``mode="global"`` (:doc:`global`), the side of
-   the fixed set of the symmetry, such as ``"k01 > k12"``, whose chart becomes the trafo: free
-   values in the positive orthant map one to one onto that side, e.g. ``k01 = delta + k12`` with
-   ``delta > 0``, chained with the section of the continuous symmetries. Without it every branch is
-   listed in ``red.alternatives`` and the trafo is the section alone.
+   selects one of several values with the same output, for a detection with ``mode="global"`` that
+   yielded a discrete symmetry (:doc:`global`). The option specifies a side of the fixed set of the
+   symmetry, such as ``"k01 > k12"``. The trafo then maps free values in the positive orthant one to
+   one onto this side, e.g. ``k01 = delta + k12`` with ``delta > 0``. It is combined with the
+   section of the continuous symmetries. Without ``branch`` the trafo consists of the section alone,
+   and ``red.alternatives`` lists every branch.
+``zero_limits``
+   determines for each block whether coordinates can be set to zero in a limit. The result is
+   printed under ``Zero limits`` and returned in ``to_dict()["zero_compatibility"]``.
+``d_poly``, ``d_darboux``, ``d_exp``, ``separable``
+   the search for invariants: the highest degrees of the polynomial, Darboux and exponential
+   invariants (3, 2, 2), and whether invariants are computed by separable quadrature. ``d_exp=0``
+   omits the exponential factors and integrating factors.
+``work_cap``
+   the limit on the work of the searches for a section in one call, for all blocks and alternative
+   reparametrizations together, and separately on the work of the zero limits. If the limit is
+   reached, it is named in ``red.limits``, and the blocks without a section remain unreduced.
 
 The result
 ----------
 
-A :class:`~symident.Reduction` holds the transformation and what is known about it:
+:class:`~symident.Reduction` contains the transformation and the properties established for it:
 
 ``trafo``
-   the transformation, the identity on every coordinate it leaves.
-``remaining``, ``partial``
-   the directions left unreduced, and the removed directions whose chart covers the domain only
-   in part, on the orbits where the ``sign_conditions``, inequalities in the new parameters,
-   hold.
+   the transformation, which is the identity on every unchanged coordinate.
+``remaining``
+   the directions that were not reduced.
+``partial``
+   the removed directions whose reparametrization covers only part of the domain. It covers the
+   orbits on which the ``sign_conditions``, inequalities in the new parameters, hold.
 ``blocks``
-   one entry per block of jointly reduced directions, with ``status`` (``reduced``,
-   ``fixed``, ``invariant_only``, ``unresolved``), ``level``, the section and the
-   certificates of the section: ``reach`` (every set of equal invariants is one orbit),
-   ``injective`` (every orbit meets the section at most once), ``coverage`` (``total`` when every
-   orbit meets it) and ``unproven`` (the claims not proven).
+   one entry per block, with the ``status`` (``reduced``, ``fixed``, ``invariant_only``,
+   ``unresolved``), the ``level``, the section and the properties of the section:
+
+   - ``reach``: every set of equal invariants is one orbit,
+   - ``injective``: every orbit meets the section at most once,
+   - ``coverage``: ``total`` if every orbit meets the section,
+   - ``unproven``: the properties that are not proven.
 ``checks``
-   the check of the transformation over Q (``pins``, ``invariants``) and, with
-   ``check=True``, the detection on the reduced model (``loop``), whose ``ok`` is None where it
-   could not run.
+   the verification of the transformation over Q (``pins``, ``invariants``) and, with
+   ``check=True``, the detection on the reduced model (``loop``). ``ok`` of ``loop`` is None if this
+   detection could not be performed.
 ``discrete``
-   the discrete symmetries of the detection, the fundamental domain and, under ``branches``, per
-   side of the fixed set the name of the side, the ``trafo``, the coordinate it ``solved``, the new
-   parameter, the ``boundary``, ``injective``, ``reach`` and ``unproven``; ``branch`` is the chosen
-   one.
-``alternatives``, ``limits``, ``assumptions``
-   the charts of the other valid choices of the fixed coordinates, what stopped part of the
-   search, and the assumptions of the detection with the domain of the reduction.
+   the discrete symmetries of the detection and the fundamental domain. ``branches`` describes each
+   side of the fixed set by the name of the side, the ``trafo``, the coordinate it ``solved``, the
+   new parameter, the ``boundary``, ``injective``, ``reach`` and ``unproven``. ``branch`` is the
+   chosen side.
+``alternatives``
+   the reparametrizations of the other valid choices of the fixed coordinates.
+``status``, ``message``
+   the status of the reduction and the reason for it (:ref:`status`).
+``limits``
+   the limits that stopped part of the search.
+``assumptions``
+   the assumptions of the detection with the domain of the reduction.

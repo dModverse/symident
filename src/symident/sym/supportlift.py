@@ -1,8 +1,8 @@
-"""State components of a parameter direction on the states it reaches, solved modulo a prime.
+"""State components of a parameter direction on the states affected by it, computed modulo a prime.
 
 The identities [Y, F] = 0, Y(h) = 0 and xi(x0) = Y(x0) of a field Y are linear in the state components.
-An ansatz of components on a support of states, grown along the readers of the states, is solved at a
-random point modulo a prime; the components are then read over Q and proven by the identities."""
+An ansatz of components on a support of states, extended by the states whose equations depend on it, is solved at a
+random point modulo a prime; the components are then reconstructed over Q and proven by the identities."""
 
 import random
 
@@ -10,9 +10,9 @@ import numpy as np
 import sympy as spy
 from sympy.polys.matrices import DomainMatrix
 
-from ..errors import SYMPY_FAILS, InapplicableError, sympy_fail
+from ..errors import SYMPY_FAILS, sympy_fail
 from ..gfp import PRIMES, rref_modp
-from .exact import _expr, _rhs, _rhs_of
+from .exact import _expr, _rhs, _rhs_of, bounded_cancel
 from .linalg import _rational_reconstruct
 
 # steps of growth of the support along the readers of the states in it, and the states past which no lift is
@@ -43,16 +43,20 @@ def _inverse(a, p):
 
 
 class _Residues:
-    """Values modulo p of rational expressions at n points; states vary per point, other symbols hold one value."""
+    """Values modulo p of rational expressions at n points; states vary per point, other symbols have one value."""
 
-    def __init__(self, states, n, p, seed, high=None):
+    def __init__(self, states, n, p, seed, high=None, fixed=None):
         self.states, self.n, self.p = states, n, p
+        # states set by others: the points lie on the set where the totals vanish
+        self.fixed = fixed or {}
         self.rng = random.Random(seed)
         self.high = high or p
         self.vals, self.memo = {}, {}
 
     def symbol(self, s):
         v = self.vals.get(s)
+        if v is None and s in self.fixed:
+            v = self.vals[s] = self(self.fixed[s])
         if v is None:
             k = self.n if s in self.states else 1
             draw = [self.rng.randrange(2, self.high) for _ in range(k)]
@@ -86,17 +90,25 @@ class _Residues:
                 b = b * b % p
                 k >>= 1
         else:
-            raise InapplicableError(f"not rational: {e}")
+            # a power or function that is not rational takes a separate random value: the values only propose
+            # the components, which the identities over Q then decide
+            k = self.n if e.free_symbols & self.states else 1
+            draw = [self.rng.randrange(2, self.high) for _ in range(k)]
+            r = np.array(draw * (self.n if k == 1 else 1), dtype=np.int64) % p
         self.memo[e] = r
         return r
 
 
-def _ansatz(S, reads, readers, level):
+def _ansatz(S, reads, readers, level, twins=None):
     """Monomials, as tuples of (state, exponent), of the component of each state of the support: a constant and
-    the state itself, at level 1 the states of the support next to it, at level 2 their products."""
+    the state itself, at level 1 the states of the support next to it or with an equation of the same form
+    (`twins`), at level 2 their products."""
     out = {}
+    twins = twins or {}
     for i in sorted(S, key=str):
         near = sorted(((reads[i] | readers.get(i, set())) & S) - {i}, key=str)
+        if level >= 1:
+            near += sorted((twins.get(i, set()) & S) - {i} - set(near), key=str)
         ms = [(), ((i, 1),)]
         if level >= 1:
             ms += [((j, 1),) for j in near]
@@ -114,8 +126,8 @@ def _ansatz(S, reads, readers, level):
 class _Problem:
     """The identities of a lift with parameter components `theta` on the states of the regime `F`."""
 
-    def __init__(self, theta, F, obs, x0):
-        self.theta, self.F, self.obs, self.x0 = theta, F, obs, x0
+    def __init__(self, theta, F, obs, x0, fixed=None):
+        self.theta, self.F, self.obs, self.x0, self.fixed = theta, F, obs, x0, fixed or {}
         self.moved = set(theta)
         self.reads = {x: f.free_symbols for x, f in F.items()}
         self.readers = {}
@@ -123,6 +135,12 @@ class _Problem:
             for s in r & F.keys():
                 self.readers.setdefault(s, set()).add(x)
         self.diffs = {}
+        # states whose equations agree once every state is one symbol: a transfer between copies of a subnetwork
+        # moves each state along the copy of it
+        one, shapes = spy.Dummy("x"), {}
+        for x, f in F.items():
+            shapes.setdefault(f.xreplace({s: one for s in F}), set()).add(x)
+        self.twins = {x: g - {x} for g in shapes.values() if len(g) > 1 for x in g}
 
     def d(self, e, s):
         key = (e, s)
@@ -131,8 +149,9 @@ class _Problem:
         return self.diffs[key]
 
     def identities(self, S):
-        """(kind, state, expression, the states of S it reads): [Y, F] per state of S or reading S or a parameter
-        moved, Y(h) per output reading them, and the start of each state of S with an initial value."""
+        """(kind, state, expression, the states of S it contains): [Y, F] per state that is in S or has an equation with
+        a state of S or a moved parameter, Y(h) per output that contains one, and the initial value of each state of S
+        that has one."""
         out, touched = [], S | self.moved
         for l, f in self.F.items():
             if l in S or self.reads[l] & touched:
@@ -146,7 +165,7 @@ class _Problem:
         return out
 
     def _at_x0(self, m):
-        """The monomial m at the start, None where a state of m has no initial value."""
+        """The monomial m at the initial values, None if a state of m has none."""
         if any(j not in self.x0 for j, _ in m):
             return None
         return spy.Mul(*[self.x0[j] ** e for j, e in m])
@@ -206,8 +225,8 @@ class _Problem:
         return out
 
     def solve(self, S, mons, p, seed):
-        """The solution with free unknowns 0 as {(state, monomial): residue} and the point of the samples; None
-        where no solution exists."""
+        """The solution with free unknowns set to 0 as {(state, monomial): residue} and the sample points; None
+        if no solution exists."""
         unknowns = [(i, m) for i in sorted(S, key=str) for m in mons[i]]
         cols = {u: k for k, u in enumerate(unknowns)}
         U = len(unknowns)
@@ -218,7 +237,7 @@ class _Problem:
             ),
             default=0,
         )
-        V = _Residues(set(self.F), width + _EXTRA_POINTS, p, seed)
+        V = _Residues(set(self.F), width + _EXTRA_POINTS, p, seed, fixed=self.fixed)
         blocks = []
         for ident, block, b in self.rows(S, mons, cols, V):
             if not block:
@@ -243,7 +262,8 @@ class _Problem:
         return {unknowns[c]: int(rr["R"][r, U]) % p for r, c in enumerate(piv) if int(rr["R"][r, U]) % p}, V
 
     def factors(self):
-        """Functions of the parameters by which the lift may change: the lift of c Y is c times the lift of Y."""
+        """Candidate factors of the lift, functions of the parameters, since the lift of c Y is c times the lift of
+        Y."""
         out = [spy.Integer(1)]
         den = spy.Integer(1)
         for s, e in self.theta.items():
@@ -252,8 +272,8 @@ class _Problem:
         return list(dict.fromkeys(out + [1 / den]))
 
     def exact(self, S, mons, sol, V1):
-        """The solution over Q: a number times one of the factors where the quotient does not change with the
-        parameters, read from two primes, else an exact solve of the unknowns found; None where neither reads it."""
+        """The solution over Q: a number times one of the factors if the quotient is independent of the
+        parameters, reconstructed from two primes, else an exact solve for the unknowns found; None if both fail."""
         keys = sorted(sol, key=str)
         p1, p2 = PRIMES[0], PRIMES[1]
         other, V2 = self.solve(S, mons, p1, 2)
@@ -286,7 +306,7 @@ class _Problem:
         K = len(keys)
         cols = {u: k for k, u in enumerate(keys)}
         p = PRIMES[0]
-        V = _Residues(set(self.F), K + _EXTRA_POINTS, p, 5, high=1000)
+        V = _Residues(set(self.F), K + _EXTRA_POINTS, p, 5, high=1000, fixed=self.fixed)
         rows = []
         for ident, block, b in self.rows(S, mons, cols, V):
             for t in range(1 if ident[0] == "x0" else V.n):
@@ -312,7 +332,8 @@ class _Problem:
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return None
-        return {u: spy.cancel(sol[k]) for k, u in enumerate(keys)}
+        out = {u: bounded_cancel(sol[k]) for k, u in enumerate(keys)}
+        return None if None in out.values() else out
 
     def _entry(self, ident, u, sub):
         """The coefficient of the unknown u = (state, monomial) in the identity, at the states `sub`."""
@@ -333,12 +354,13 @@ class _Problem:
         return y if kind == "x0" else -y.xreplace(sub)
 
 
-def support_lift(field, regime, ic_lines, states):
-    """`field` with state components on the states the direction reaches, or None.
+def support_lift(field, regime, ic_lines, states, integrals=None):
+    """`field` with state components on the states affected by the direction, or None.
 
-    The support starts at the states whose equation, start or output reads a parameter moved and grows by
-    the states reading it; the components are polynomials of degree at most two in the states of the support.
-    The identities of the lift decide it."""
+    The support initially consists of the states whose equation, initial value or output contains a moved parameter
+    and is extended by the states whose equations depend on it; the components are polynomials of degree at most two
+    in the states of the support. With `integrals` (first_integrals()) the identities are solved on the set where the
+    totals vanish, and Y is tangent to it. The result is verified by the identities of the lift."""
     sts = {spy.Symbol(str(x)) for x in states}
     try:
         F = {x: f for x, f in _rhs_of(tuple(str(line) for line in regime["f"])).items() if x in sts}
@@ -357,15 +379,16 @@ def support_lift(field, regime, ic_lines, states):
         or any(e.free_symbols & set(F) for e in x0.values())
     ):
         return None
-    pb = _Problem(theta, F, obs, x0)
+    sub, totals = integrals or ({}, [])
+    pb = _Problem(theta, F, obs + list(totals), x0, {x: e for x, e in sub.items() if x not in e.free_symbols})
     S = {x for x in F if pb.reads[x] & pb.moved or (x in x0 and x0[x].free_symbols & pb.moved)}
-    S |= {x for h in obs if h.free_symbols & pb.moved for x in h.free_symbols & set(F)}
+    S |= {x for h in pb.obs if h.free_symbols & pb.moved for x in h.free_symbols & set(F)}
     try:
         for _ in range(_GROWTH):
             for level in (0, 1, 2):
                 if level == 2 and len(S) > _QUADRATIC_STATES:
                     break
-                mons = _ansatz(S, pb.reads, pb.readers, level)
+                mons = _ansatz(S, pb.reads, pb.readers, level, pb.twins)
                 if sum(len(v) for v in mons.values()) > _UNKNOWN_CAP:
                     break
                 sol, V = pb.solve(S, mons, PRIMES[0], 1)

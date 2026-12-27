@@ -1,16 +1,20 @@
 """Observability over GF(p) for all conditions: saturated kernel, certified Lie order, scalings, residual directions."""
 
+import functools
 import re
 import time
 import warnings
+from fractions import Fraction
 
 import numpy as np
 
 from ... import _core, session, state
-from ...errors import SYMPY_FAILS, InapplicableError, RouteError, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, InapplicableError, LimitError, RouteError, swallow, sympy_fail
 from ...gfp import PRIMES, SpanTest, in_span, null_residues, random_point, uniform_point, verify_prime
 from ...par import thread_map
 from ...rexpr import sym_sort
+from ...sym.exact import Canceler, bounded_lcm
+from ...sym.factor import factor
 from ...sym.msolve import MsolveMissingError
 from ...sym.parse import model_sympify
 from ...sym.shared import kernel_tapes
@@ -31,6 +35,7 @@ from ..fields import (
     scaling_tapes,
     static_fields,
 )
+from ..interp import exp_backsub
 from ..rank import nullspace_basis, saturate_certify
 from ..verify import verify_in_nullspace
 from . import select
@@ -39,7 +44,9 @@ from .guard import saturation_guard
 from .joint import JointSystem
 from .plain import PlainSystem
 
-# regimes beyond which the exact proof does not run a separate field setup
+SINGULAR_REST = "the resting states, whose Jacobian is singular at the base point"
+
+# the suffix of a resting-state column of one condition
 _CSUFFIX = re.compile(r"\|c[0-9]+$")
 
 
@@ -52,7 +59,7 @@ def _margin():
 
 
 def _rational_forms(exprs):
-    """Whether every expression is rational in the symbols it reads, model names read as symbols."""
+    """Whether every expression is rational in the symbols it contains, with model names parsed as symbols."""
     from ...sym.parse import _is_rational_expr, _make_local_parse
 
     try:
@@ -68,7 +75,8 @@ _REWRITE_STEPS = 64
 
 
 def _int_weight(w, p):
-    """An integer weight modulo p; 0 for a weight symbolic in a coordinate, which leaves the rank a lower bound."""
+    """An integer weight modulo p; 0 for a weight that is symbolic in a coordinate, so that the rank remains a lower
+    bound."""
     try:
         return int(str(w)) % p
     except ValueError:
@@ -76,22 +84,26 @@ def _int_weight(w, p):
 
 
 def _in_rational_span(w, ws):
-    """Whether the integer weights `w` are a rational combination of the weight vectors `ws`."""
-    names = sorted({k for v in [w, *ws] for k in v})
+    """Whether the rational weights `w` are a rational combination of the weight vectors `ws`."""
     if not ws:
         return False
-    try:
-        import sympy as spy
+    import flint
 
-        E = spy.Matrix([[spy.Rational(str(v.get(k, 0))) for k in names] for v in ws])
-        return E.rank() == E.col_join(spy.Matrix([[spy.Rational(str(w.get(k, 0))) for k in names]])).rank()
-    except SYMPY_FAILS as exc:
-        sympy_fail(exc)
+    try:
+        vals = [{k: Fraction(str(x)) for k, x in v.items()} for v in [w, *ws]]
+    except (ValueError, ZeroDivisionError):
+        # a weight that is no number leaves the question open
         return False
+    names = sorted({k for v in vals for k, x in v.items() if x})
+    if not names:
+        return True
+    rows = [[flint.fmpq(v.get(k, 0).numerator, v.get(k, 0).denominator) for k in names] for v in vals]
+    return flint.fmpq_mat(rows[1:]).rank() == flint.fmpq_mat(rows[1:] + rows[:1]).rank()
 
 
 class Analysis:
-    """Observability analysis of all conditions; joint mode has shared columns, then state columns per resting one."""
+    """Observability analysis of all conditions; in joint mode the shared columns precede the state columns of each
+    resting condition."""
 
     def __init__(
         self,
@@ -210,18 +222,28 @@ class Analysis:
             emulated = run.stacked_chain_batch(point_list, prime_vec, int(Nt), int(run.mtot), list(run.nt_cap))
             if emulated is not None:
                 return emulated
-            return _core.sym_obs_null_chain_point_batch(
-                [run.chain_tapes(idx) for idx in run.chain_groups],
-                run.n_leaves,
-                run.n_states,
-                run.z_slots,
-                leaves(),
-                list(prime_vec),
-                int(Nt),
-                int(run.mtot),
-                run.cores,
-                list(run.nt_cap),
-            )
+
+            def batch(pts, primes, cores):
+                return _core.sym_obs_null_chain_point_batch(
+                    [run.chain_tapes(idx) for idx in run.chain_groups],
+                    run.n_leaves,
+                    run.n_states,
+                    run.z_slots,
+                    pts,
+                    primes,
+                    int(Nt),
+                    int(run.mtot),
+                    cores,
+                    list(run.nt_cap),
+                )
+
+            pts = leaves()
+            try:
+                return batch(pts, list(prime_vec), run.cores)
+            except MemoryError:
+                # past the memory: the kept jets and rows are dropped and the points taken one at a time
+                run.drop_kept()
+                return [batch(pts[i : i + 1], [prime_vec[i]], 1)[0] for i in range(n)]
         if self.transient and not self.joint and not run.has_gaps and not run.nuis_cols and n > 0:
             os_ = _core.sym_obs_null_batch(
                 run.kernel_tapes(),
@@ -258,9 +280,9 @@ class Analysis:
                 self.sys.warm_off = warm_saved
 
     def cover_tapes(self):
-        """The tapes of the conditions whose rows reach the rank of all of them at the base point (sym_obs_cover),
-        formed once; None where the path has no cover or every condition is needed. Kernels on them propose
-        values only: every closed form is checked on all conditions."""
+        """The tapes of the conditions whose rows attain the rank of all conditions at the base point
+        (sym_obs_cover), computed once; None where the path has no cover or every condition is required. Kernels on
+        these tapes yield candidate values only: every closed form is checked on all conditions."""
         run, sc = self.run, self.sc
         if "_cover" in self.__dict__:
             return self._cover
@@ -289,7 +311,7 @@ class Analysis:
         return self._cover
 
     def kbatch_cover(self, point_list, prime_vec, Nt):
-        """kbatch() on the cover of the conditions where there is one."""
+        """kbatch() on the cover of the conditions, where one exists."""
         tapes = self.cover_tapes()
         if tapes is None or not point_list:
             return self.kbatch(point_list, prime_vec, Nt)
@@ -300,9 +322,9 @@ class Analysis:
         )
 
     def lanes(self):
-        """Whether each column of V annihilates the rows of the cover at each of many points, from jets seeded
-        along the columns (sym_obs_annihilates_batch): per point a boolean array, None at a point without
-        the rows; None without the path."""
+        """Whether each column of V annihilates the rows of the cover at each of many points, from jets seeded along
+        the columns (sym_obs_annihilates_batch): per point a boolean array, None at a point where the rows are not
+        available; None where the path does not apply."""
         if not self.can_batch:
             return None
         run = self.run
@@ -329,7 +351,8 @@ class Analysis:
         return f
 
     def dir_batch(self):
-        """Whether each column of V annihilates all rows, in one pass over the conditions; None without the path."""
+        """Whether each column of V annihilates all rows, in one pass over the conditions; None where the path does
+        not apply."""
         run = self.run
         if run.has_gaps or run.ss_constraint or self.recast or run.nuis_cols or self.transient:
             return None
@@ -351,7 +374,8 @@ class Analysis:
         return f
 
     def dir_call(self):
-        """Whether a direction annihilates all rows, from jets along it; None without the path."""
+        """Whether a direction annihilates all rows, from jets along the direction; None where the path does not
+        apply."""
         run = self.run
         if run.has_gaps or run.ss_constraint or self.recast or run.nuis_cols:
             return None
@@ -381,17 +405,19 @@ class Analysis:
 
         return f
 
-    def exact_scalings(self, fixed):
-        """The exact scalings with `fixed` held, memoized."""
-        key = "k:" + ",".join(sorted(fixed))
+    def exact_scalings(self, fixed, symbolic=False):
+        """The exact scalings with the coordinates `fixed` held constant, memoized; `symbolic` as in
+        exact_scaling_set."""
+        key = ("s:" if symbolic else "k:") + ",".join(sorted(fixed))
         if key not in self.scal_memo:
-            self.scal_memo[key] = exact_scaling_set(self.multi, fixed)
+            self.scal_memo[key] = exact_scaling_set(self.multi, fixed, symbolic)
         return self.scal_memo[key]
 
     # ---- saturation and the proven Lie order -----------------------------------------
 
     def _lower_caps(self, cap0, cap_rank):
-        """Lower the deepest chain caps by bisection while the rank score stays; False with nothing to lower."""
+        """Lower the largest chain caps by bisection as long as the rank score is unchanged; False when no cap can be
+        lowered."""
         run = self.run
         ref = cap_rank()
         levels = sorted(set(cap0), reverse=True)
@@ -413,7 +439,7 @@ class Analysis:
         return True
 
     def _sat_caps(self, orders, point, Mtot, first):
-        """Each chain at the order of the chain plus the plateau during the saturation."""
+        """Cap the Lie order of each chain at the order of the chain plus the plateau during the saturation."""
         run = self.run
         nb = self.sys.kc if self.joint else (len(run.chain_groups) if run.chain_groups else 0)
         if not (run.has_gaps and len(orders) == nb and (self.joint or not run.ss_constraint)):
@@ -427,7 +453,7 @@ class Analysis:
         def cap_rank():
             try:
                 r = self.kcall_sat(point, PRIMES[0], Nt, Mtot)
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "joint cap")
                 r = None
             return rank_score(r) if ok(r) else None
@@ -456,7 +482,7 @@ class Analysis:
         return None
 
     def _scaling_cap(self):
-        """Under a steady state the exact scalings bound the rank from above."""
+        """Set the upper bound of the rank that follows from the exact scalings under a steady state."""
         run, sys = self.run, self.sys
         if not self.joint:
             return
@@ -545,7 +571,8 @@ class Analysis:
         return sc
 
     def _gap_proof(self, sc):
-        """Gap order raised until the truncated rank reaches the gapcert bound; False without a bound or at the cap."""
+        """Raise the gap order until the truncated rank attains the gapcert bound; False without a bound or at the
+        cap."""
         from ..gapcert import gap_bound
 
         run = self.run
@@ -569,7 +596,7 @@ class Analysis:
                 return False
             try:
                 r = self.kcall4(sc["point0"], PRIMES[0], sc["nt_used"], m)
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "gap order past the plateau")
                 return False
             if not ok(r):
@@ -581,7 +608,8 @@ class Analysis:
         return False
 
     def _gap_reached(self, rank, b):
-        """Whether the truncated `rank` reaches the bound of `b`; a rank above it marks the bound inconsistent."""
+        """Whether the truncated `rank` attains the bound of `b`; a rank above the bound marks the bound as
+        inconsistent."""
         if rank > b["bound"]:
             session.note(
                 "limits",
@@ -593,7 +621,8 @@ class Analysis:
 
     @staticmethod
     def _order_bound(sc, gap_used):
-        """(bound, why): the chance that the certified Lie and gap orders are not sufficient, or why there is none."""
+        """(bound, why): the probability that the certified Lie and gap orders are not sufficient, or the reason why
+        no bound is available."""
         if not sc.get("certified"):
             return None, None
         ob = sc.get("order_bound")
@@ -605,7 +634,8 @@ class Analysis:
         return (None, "the gap-order bound has no degree bound") if t is None else (float(ob + t), None)
 
     def _gap_why(self, sc):
-        """None when the rank bound proves the gap order sufficient, else why it stopped."""
+        """None when the rank bound proves the gap order sufficient, else the reason why the increase of the order
+        ended."""
         run = self.run
         stop = sc.get("gap_stop") or "cap"
         if rank_of(sc["ref"]) >= self.rank_cap or stop == "full":
@@ -637,7 +667,7 @@ class Analysis:
         return segs, [np.asarray(sc["point0"][: run.n_leaves], dtype=np.int64)] * len(segs), None, 1
 
     def certify(self, sc):
-        """The proven Lie order per block, then the per-chain caps lowered."""
+        """Determine the proven Lie order per block, then lower the per-chain caps."""
         run = self.run
         run.nt_cap = []
         # a full rank, or a rank at the cap set by the exact scalings, cannot rise with the order
@@ -678,21 +708,28 @@ class Analysis:
         if run.nt_cap:
             mt = int(sc.get("mtot_used") or 0)
 
+            known = rank_score(sc["ref"]) if sc.get("ref_caps") == list(run.nt_cap) and ok(sc.get("ref")) else None
+
             def cap_rank():
+                # the reference at the caps of the certified kernel is that kernel
+                if known is not None and list(run.nt_cap) == sc["ref_caps"]:
+                    return known
                 try:
                     r = self.kcall4(sc["point0"], PRIMES[0], sc["nt_used"], mt)
-                except Exception as exc:
+                except ROUTE_FAILS as exc:
                     swallow(exc, "joint block caps")
                     r = None
                 return rank_score(r) if ok(r) else None
 
-            self._lower_caps(list(run.nt_cap), cap_rank)
+            # at full rank no later kernel needs lower caps
+            if rank_of(sc["ref"]) < self.rank_cap:
+                self._lower_caps(list(run.nt_cap), cap_rank)
             if state.env("LIEDIAG"):
                 print(f"[liediag] joint block Lie orders: {','.join(map(str, run.nt_cap))}")
 
     def _cert_degrees(self, sc):
         """(degrees, why): per certificate block the total degrees of each segment and of the initial values, at rest
-        the Bezout number of the resting balances; None where a block has none."""
+        the Bezout number of the resting balances; None where no degree is available for a block."""
         from ..bound import _vector_degree, no_degree, total_degrees
 
         run, tapes = self.run, self.multi["tapes"]
@@ -733,12 +770,14 @@ class Analysis:
                 sympy_fail(exc)
                 d0s = None
             if self.joint and d0s is not None:
-                r = self.sys.rest_degree(idx[0], sc["point0"])
+                # the certificate draws resting points at the verification prime once it has the degree; the
+                # conjugacy test with linear states solved serves the error bound of the closed forms only
+                r = self.sys.rest_degree(idx[0], sc["point0"], eliminate=False)
                 if "why" in r:
                     why = why or r["why"]
                     out.append(None)
                     continue
-                out.append({"mds": mds, "d0s": d0s, "bezout": r["bezout"], "extra": r["bezout"]})
+                out.append({"mds": mds, "d0s": d0s, "bezout": r["bezout"], "extra": r.get("extra", r["bezout"])})
                 continue
             if d0s is None:
                 why = why or "the initial values have no degree"
@@ -756,14 +795,14 @@ class Analysis:
         return _vector_degree(vals) if vals else 0
 
     def _cert_start(self, sc, n):
-        """Per block the saturated order plus the plateau, where the saturation knows it."""
+        """Per block one order past the saturated order plus the plateau, where the saturation determined that order."""
         bo = sc.get("block_orders")
         if bo is None or len(bo) != n:
             return None
         return [int(o) + _plateau() + 1 for o in bo]
 
     def _certificate(self, sc):
-        """The Lie order per block past which the rank provably stays."""
+        """The Lie order per block beyond which the rank provably does not increase."""
         run = self.run
         P1, q = PRIMES[0], verify_prime()
         bases, drawn = None, False
@@ -818,7 +857,7 @@ class Analysis:
                     drop_states=run.known_states if not (self.joint or run.has_gaps) else (),
                     cores=run.cores,
                 )
-            except Exception as e:
+            except ROUTE_FAILS as e:
                 swallow(e, "Lie order certificate")
                 if state.env("LIEDIAG"):
                     print(f"[liediag] certificate failed: {e}")
@@ -832,12 +871,13 @@ class Analysis:
             ordv = [bo[i] + _plateau() if o is None else int(o) for i, o in enumerate(orders)]
             need = max([1, *ordv])
             caps = run.nt_cap
-            if self.joint and run.has_gaps and len(ordv) == self.sys.kc:
+            nb = self.sys.kc if self.joint else len(run.chain_groups or [])
+            if run.has_gaps and (self.joint or not run.ss_constraint) and len(ordv) == nb:
                 # each block at the certified order of the block
                 run.nt_cap = list(ordv)
             try:
                 rc = self.kcall4(sc["point0"], P1, need, sc.get("mtot_used") or 0)
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "certified kernel")
                 rc = None
             if not ok(rc) or rank_of(rc) < rank_of(sc["ref"]):
@@ -855,6 +895,7 @@ class Analysis:
                 cert = all(o is not None for o in orders)
                 sc.update(
                     ref=rc,
+                    ref_caps=list(run.nt_cap),
                     nt_used=need,
                     rank=rc["rank"],
                     rank_s=rank_of(rc),
@@ -891,15 +932,29 @@ class Analysis:
     # ---- the analysis -----------------------------------------------------------------
 
     def _mark_states(self):
-        """The base point with every state column at one."""
+        """Set every state column of the base point to one, except the leaves used by the resting solve."""
         self.sc["point0"] = np.array(self.point0_solved, dtype=np.int64)
         if self.joint:
+            sys = self.sys
+            # recast powers and logarithms keep their values, so that every condition still solves at the base point
+            read = set(sys.solve_param_names) | set(sys.l_names) | set(sys.held_param_of.values())
             for col, z in enumerate(self.znames):
-                if z in self.zsn:
+                if z in self.zsn and z.split("|")[0] not in read:
                     self.sc["point0"][self.z_slots[col]] = 1
+        # residues in log coordinates read every state column at one
+        self.z_unit = np.array([z in self.zsn for z in self.znames], dtype=bool)
+
+    def unit_z(self, zvals):
+        """`zvals` with the state columns set to one."""
+        if zvals is None or not self.z_unit.any():
+            return zvals
+        zvals = np.array(zvals, dtype=np.int64)
+        zvals[self.z_unit] = 1
+        return zvals
 
     def execute(self):
-        """Observability result: rank, saturation details, non-identifiable directions; None when saturation fails."""
+        """The observability result: rank, saturation details, non-identifiable directions; None when the saturation
+        fails, {"rerun_blocks": True} where the stacked pass must be repeated block by block."""
         run = self.run
         sc = self.saturate()
         if sc is None:
@@ -909,6 +964,11 @@ class Analysis:
         self.point0_solved = np.array(sc["point0"], dtype=np.int64)
         self._mark_states()
         run.mtot = int(sc.get("mtot_used") or 0)
+        seen = state.get("gap_seen")
+        if seen is not None and run.mtot and not state.get("inner"):
+            # a gap order raised for the series rank without reaching the rank is no start for more conditions
+            short = rank_of(sc["ref"]) < min(int(sc["ref"]["rank"]), self.rank_cap)
+            seen.append(min(run.mtot, int(sc.get("mtot_rank", run.mtot))) if short else run.mtot)
         gap_why = self._gap_why(sc) if run.has_gaps else None
         gap_used = None
         if gap_why is not None and self._gap_proof(sc):
@@ -977,7 +1037,7 @@ class Analysis:
         elif self.joint and not self._jx_regular(sc):
             result["projection"] = {
                 "status": "unchecked",
-                "of": "the resting states, whose Jacobian is singular at the base point",
+                "of": SINGULAR_REST,
             }
         if run.nuis_order is not None and not run.nuis_cols:
             # the chains of known inputs: exact up to their order, a polynomial stand-in past it
@@ -1000,7 +1060,7 @@ class Analysis:
         return self._residual(result)
 
     def _gap_dirs(self):
-        """Directions that depend on the time between events, by their support."""
+        """The directions that depend on the time between events, given by their support."""
         sc = self.sc
         if sc["rank_s"] >= sc["rank"]:
             return []
@@ -1025,7 +1085,7 @@ class Analysis:
         ]
 
     def _modulo_nuisance(self, result):
-        """The report without the nuisance coordinates, their components moved to "input_vector"."""
+        """The report without the nuisance coordinates, whose components are moved to "input_vector"."""
         if not self.run.nuis_cols:
             return result
         aux = (
@@ -1036,8 +1096,8 @@ class Analysis:
         return report_physical(result, self.znames, aux, self.sc, self.nz, PRIMES[0], "input_vector")
 
     def _physical(self, result):
-        """Joint mode reported in parameter space, a transient recast without the recast atoms, no nuisance
-        coordinates."""
+        """The result in the reported coordinates: parameter space in joint mode, no recast atoms for a transient
+        recast, no nuisance coordinates."""
         if self.joint:
             # the atoms of exponential leaves leave the joint report with the state columns
             result = report_physical(
@@ -1070,7 +1130,8 @@ class Analysis:
         )
 
     def _continued(self, result):
-        """Kernel directions of continued conditions by scalings, static fields or a direct point; None to go on."""
+        """The kernel directions of continued conditions from scalings, static fields or a direct point; None where
+        the analysis continues."""
         sc = self.sc
         ker_dim = int(self.nz - sc["rank_s"])
         rank0, coords0 = result["rank"], result["coordinates"]
@@ -1153,13 +1214,13 @@ class Analysis:
         return chosen
 
     def _direct_kernel(self, ker_dim):
-        """The kernel at a point where all conditions solve without continuation, or in curve mode the series kernel
-        at eps = 1, the kernel at the parameters of the point."""
+        """Whether the kernel at a point where all conditions solve without continuation, in curve mode the series
+        kernel at eps = 1, has dimension `ker_dim`; it then replaces the reference kernel."""
         sc, sys, nz = self.sc, self.sys, self.nz
         if sys.curve_mode():
             try:
                 rc = self.kcall4(sc["point0"], PRIMES[0], sc["nt_used"], sc.get("mtot_used") or 0)
-            except Exception as e:
+            except ROUTE_FAILS as e:
                 swallow(e, "curve kernel")
                 rc = {"ok": False}
             if not (ok(rc) and nz - rank_of(rc) == ker_dim):
@@ -1180,7 +1241,7 @@ class Analysis:
         for base in bases:
             try:
                 pt_d = sys.sat_prep(base, rounds=2)
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "direct kernel point")
                 pt_d = None
             if pt_d is not None:
@@ -1189,7 +1250,7 @@ class Analysis:
             pt_d = self.point0_solved
         try:
             rc = self.kcall4(pt_d, PRIMES[0], sc["nt_used"], sc.get("mtot_used") or 0)
-        except Exception as e:
+        except ROUTE_FAILS as e:
             swallow(e, "direct kernel")
             rc = {"ok": False, "why": str(e)}
         direct = ok(rc) and nz - rank_of(rc) == ker_dim
@@ -1214,7 +1275,8 @@ class Analysis:
         return True
 
     def _peel(self):
-        """The exact scalings of the model as tangents in the nullspace."""
+        """(directions, tangents) of the scalings of the model in the nullspace; exact where the scaling also applies
+        to the initial values and events."""
         from ...sym.scaling import scaling_symmetries_multi
 
         tapes = self.multi["tapes"] if self.joint else scaling_tapes(self.multi)
@@ -1230,7 +1292,7 @@ class Analysis:
                 fixed=self.scal_fixed or None,
                 recast=self.recast or None,
             )
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "scalings of the model")
             res = None
         # a scaling is exact where initial values and events are checked too: those of the whole model come first
@@ -1261,7 +1323,7 @@ class Analysis:
             res,
             self.znames,
             self.nz,
-            np.asarray(self.sc["point0"])[self.z_slots],
+            self.unit_z(np.asarray(self.sc["point0"])[self.z_slots]),
             PRIMES[0],
             self.N,
             modulo=(self.free_cols, self.run.nuis_cols) if self.run.nuis_cols else None,
@@ -1278,7 +1340,7 @@ class Analysis:
 
     def _condition_scalings(self, model_lines, obs_lines, keys, keep, known):
         """Exact scalings whose state weights differ between the resting conditions, each checked on every tape with
-        the state weights of the condition of the tape; those in the span of `known` are left out."""
+        the state weights of the condition of the tape; those in the span of `known` are omitted."""
         from ...sym.scaling import scaling_symmetries_per_condition, verify_scalings
 
         sys = self.sys
@@ -1292,7 +1354,7 @@ class Analysis:
                 fixed=self.scal_fixed or None,
                 extra_model=rest,
             )
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "scalings per condition")
             return []
         pinned = set(sys.pinned())
@@ -1308,7 +1370,7 @@ class Analysis:
                 w = dict(sc["params"], **sc["states"][keep.index(keys.index(keys[i]))])
                 try:
                     ok = bool(verify_scalings([w], [tapes[i]])[0])
-                except Exception as exc:
+                except ROUTE_FAILS as exc:
                     swallow(exc, "scaling per condition check")
                     ok = False
                 if not ok:
@@ -1330,8 +1392,27 @@ class Analysis:
             out.append({"vector": vec, "support": list(vec), "type": "scaling", "exact": True})
         return out
 
+    def _early_guard(self, result):
+        """The result restricted to the scalings and gap directions where the rank increases beyond an unproven Lie
+        order, else None."""
+        sc = self.sc
+        self.guard_done = None
+        if not self.verify or sc.get("certified") or state.get("inner") or _settled(result):
+            return None
+        try:
+            self.guard_done = saturation_guard(self._guard_call, self.point0_solved, sc["nt_used"])
+        except ROUTE_FAILS as e:
+            swallow(e, "saturation guard")
+            return None
+        if self.guard_done.get("ok") is not False or self.guard_done.get("grow_at") is None:
+            return None
+        result["non_identifiable"] = self.scaling + self.gap_dirs
+        result["verification"] = _joint_check([self.guard_done])
+        return self._physical(result)
+
     def _residual(self, result):
-        """Scalings peeled, the residual directions reconstructed, the rank proven."""
+        """Remove the scalings, reconstruct the residual directions and prove the rank; {"rerun_blocks": True} where
+        the stacked pass must be repeated block by block."""
         from .reconstruct import Reconstruction
 
         sc, run, nz, P = self.sc, self.run, self.nz, PRIMES[0]
@@ -1361,6 +1442,9 @@ class Analysis:
         self.field_chains = run.chain_groups if run.has_gaps else [[i] for i in range(len(self.multi["tapes"]))]
         self.field_joint = {"conds": self.sys.equil_conds, "solve": self.sys.solve_cond} if self.joint else None
         if self.closed_form or (self.stacked_first and not self.stacked_quick):
+            early = self._early_guard(result)
+            if early is not None:
+                return early
             dirs = Reconstruction(self, residual).run()
             if dirs is None:
                 return {"rerun_blocks": True}
@@ -1409,10 +1493,12 @@ class Analysis:
         gap_open = run.has_gaps and result.get("gap_certificate") is not None
         if self.verify and (not sc.get("certified") or gap_open) and not _settled(result):
             checks = []
-            if not sc.get("certified"):
+            if not sc.get("certified") and getattr(self, "guard_done", None) is not None:
+                checks.append(self.guard_done)
+            elif not sc.get("certified"):
                 try:
                     checks.append(saturation_guard(self._guard_call, self.point0_solved, sc["nt_used"]))
-                except Exception as e:
+                except ROUTE_FAILS as e:
                     swallow(e, "saturation guard")
                     checks.append({"ok": None, "method": "saturation guard", "reason": str(e)})
             if gap_open:
@@ -1422,7 +1508,8 @@ class Analysis:
         return result
 
     def _kernel_point(self):
-        """Base-point leaf values with the resting states solved there; None where a resting value is ill defined."""
+        """The leaf values at the base point with the resting states solved there; None with several resting
+        conditions or without a solution."""
         env = {nm: int(v) for nm, v in zip(self.leaf_names_aug, self.sc["point0"])}
         if not self.joint:
             return env
@@ -1432,7 +1519,7 @@ class Analysis:
         try:
             # at the kernel's point, whose leaves include the recast coordinates
             sc0 = self.sys.solve_cond(self.point0_solved, PRIMES[0], conds[0])
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "kernel point")
             sc0 = None
         if sc0 is None:
@@ -1440,12 +1527,12 @@ class Analysis:
         return {nm: int(v) for nm, v in zip(self.leaf_names_aug, sc0["ptc"])}
 
     def _kept_cols(self):
-        """The columns a closed form is checked on: no resting-state copy, no jet projected off."""
+        """The columns on which a closed form is checked, without copies of resting states and jets projected out."""
         drop = set(self.run.nuis_drop)
         return [i for i, z in enumerate(self.znames) if not _CSUFFIX.search(z) and i not in drop]
 
     def _phys_vector(self, vec, env):
-        """The closed form {name: expr} at `env` on the physical coordinates; None where it does not evaluate."""
+        """The closed form {name: expr} at `env` on the physical coordinates; None where it cannot be evaluated."""
         from ..closedform import eval_modq
 
         P = PRIMES[0]
@@ -1462,7 +1549,8 @@ class Analysis:
         return v
 
     def _in_kernel(self, vec, env):
-        """Whether the closed form {name: expr} is in the kernel at the base point; None where it does not evaluate."""
+        """Whether the closed form {name: expr} is in the kernel at the base point; None where it cannot be evaluated
+        or is zero there."""
         P = PRIMES[0]
         v = self._phys_vector(vec, env)
         if v is None:
@@ -1472,7 +1560,8 @@ class Analysis:
         return bool(in_span(Nphys, v, len(phys), P)) if np.any(v) else None
 
     def _complete_forward(self, dirs):
-        """Kernel-refuted forward closed forms completed by their solved rates, eta_R = sum_c dR/dc eta_c."""
+        """Complete the forward closed forms refuted by the kernel with the components of their solved rates, eta_R =
+        sum_c dR/dc eta_c."""
         import sympy as spy
 
         lines = (self.multi.get("tapes") or [{}])[0].get("constraint_model")
@@ -1483,6 +1572,7 @@ class Analysis:
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             return dirs
+        leaves = self.multi.get("exp_back") or {}
         out = []
         for d in dirs:
             vec, solved = d.get("vector"), [r for r in d.get("solved_rates") or [] if r]
@@ -1500,12 +1590,13 @@ class Analysis:
                     E, L, n = (spy.Symbol(str(r[k])) for k in ("E", "L", "exp"))
                     if str(r["base"]) not in vec and str(r["exp"]) in vec:
                         moved[str(E)] = E * L * comp[str(n)]
+                reduced = Canceler()
                 for r in missing:
                     R = spy.Symbol(r)
                     sol = next((spy.solve(spy.fraction(spy.together(e))[0], R) for e in eqs if R in e.free_symbols), [])
                     if len(sol) != 1:
                         raise InapplicableError(r)
-                    comp[r] = spy.cancel(
+                    comp[r] = reduced(
                         sum((spy.diff(sol[0], spy.Symbol(c)) * v for c, v in moved.items()), spy.Integer(0))
                     )
                 full = {k: str(v).replace("**", "^") for k, v in comp.items() if v != 0}
@@ -1515,15 +1606,11 @@ class Analysis:
                 if self._in_kernel(vec, env) is not False:
                     out.append(d)
                 elif self._in_kernel(full, env) is not False:
-                    back = recast_backsub(full, self.recast) if self.recast else full
-                    out.append(
-                        dict(
-                            d,
-                            vector=back,
-                            support=sym_sort(list(full)),
-                            checked=full if self.recast else d.get("checked"),
-                        )
-                    )
+                    done = dict(d, vector=recast_backsub(full, self.recast) if self.recast else full)
+                    done["checked"] = full if self.recast or leaves.get("names") else d.get("checked")
+                    if leaves.get("names"):
+                        done["vector"] = exp_backsub(done["vector"], leaves, self.multi.get("exp_atoms"))
+                    out.append(dict(done, support=sym_sort(list(full))))
                 else:
                     out.append(
                         {
@@ -1533,8 +1620,11 @@ class Analysis:
                             "reason": "no closed form on the kernel",
                         }
                     )
-            except SYMPY_FAILS as exc:
-                sympy_fail(exc)
+            except (LimitError, *SYMPY_FAILS) as exc:
+                if isinstance(exc, LimitError):
+                    session.note("limits", f"a solved rate of the forward route: {exc}")
+                else:
+                    sympy_fail(exc)
                 out.append(
                     {
                         "support": sym_sort(list(vec) + missing),
@@ -1546,7 +1636,8 @@ class Analysis:
         return out
 
     def _eliminate_states(self, dirs):
-        """Closed forms with resting states rewritten in the coordinates by substituting solved rates where possible."""
+        """Rewrite closed forms that contain resting states in the coordinates, by substituting solved rates where
+        possible."""
         lines = (self.multi.get("tapes") or [{}])[0].get("constraint_model")
         states = set(self.multi.get("real_state_names") or []) - set(self.znames)
         if not self.joint or not lines or not states:
@@ -1570,6 +1661,9 @@ class Analysis:
                     states & {str(x) for x in model_sympify(v).free_symbols} for k, v in vec.items() if k not in atoms
                 )
                 out.append(self._rewrite_in_coords(d, vec, eqs, states, coords) if held else d)
+            except LimitError as exc:
+                session.note("limits", f"resting states in a closed form stay: {exc}")
+                out.append(d)
             except SYMPY_FAILS as exc:
                 sympy_fail(exc)
                 out.append(d)
@@ -1577,8 +1671,11 @@ class Analysis:
 
     @staticmethod
     def _rewrite_in_coords(d, vec, eqs, states, coords):
+        """The direction `d` with the resting states in `vec` replaced through solved balances, `d` where none is
+        found; raises a LimitError past the caps of Canceler."""
         import sympy as spy
 
+        reduced = Canceler()
         comp0 = {k: model_sympify(v) for k, v in vec.items()}
 
         def held(c):
@@ -1588,7 +1685,7 @@ class Analysis:
             anchor = next((k for k in sorted(c) if c[k] != 0), None)
             if anchor is None:
                 return None
-            c = {k: spy.cancel(e / c[anchor]) for k, e in c.items()}
+            c = {k: reduced(e / c[anchor]) for k, e in c.items()}
             return None if held(c) else c
 
         def solvable(e, c):
@@ -1632,7 +1729,7 @@ class Analysis:
                     # a failed node is skipped before the substitution, which is the costly part
                     if (frozenset(rest), solved | {x}) in failed:
                         continue
-                    r = search({k: spy.cancel(v.subs(x, sol[0])) for k, v in c.items()}, rest, solved | {x})
+                    r = search({k: reduced(v.subs(x, sol[0])) for k, v in c.items()}, rest, solved | {x})
                     if r is not None:
                         return r
             return None
@@ -1640,12 +1737,12 @@ class Analysis:
         comp = search(comp0, list(range(len(eqs))))
         if comp is None:
             return d
-        den = spy.lcm([spy.fraction(c)[1] for c in comp.values()])
-        vec = {k: str(spy.factor(spy.cancel(c * den))).replace("**", "^") for k, c in comp.items() if c != 0}
+        den = functools.reduce(bounded_lcm, [spy.fraction(c)[1] for c in comp.values()])
+        vec = {k: str(factor(reduced(c * den))).replace("**", "^") for k, c in comp.items() if c != 0}
         return dict(d, vector=vec, support=sorted(vec))
 
     def _independent(self, dirs):
-        """Independent closed forms on the kernel, filled with support-only kernel directions until they span it."""
+        """Independent closed forms on the kernel, complemented by support-only kernel directions until they span it."""
         from ..closedform import eval_modq
         from ..finalize import public_symmetry
 
@@ -1723,7 +1820,8 @@ class Analysis:
         return keep
 
     def _distances(self):
-        """Per state of the tapes the fewest steps of the right-hand sides from it to an observable."""
+        """Per state of the tapes the minimum number of steps along the right-hand sides from the state to an
+        observable."""
         dist = {}
         for t in self.multi["tapes"]:
             rhs = {}
@@ -1752,7 +1850,7 @@ class Analysis:
                 # a check of the proof, not of the result: without msolve the rank stays unproven
                 session.note("limits", "resting Jacobian at the base point: not checked, msolve is missing")
                 return False
-            except Exception as exc:
+            except ROUTE_FAILS as exc:
                 swallow(exc, "resting Jacobian at the base point")
                 return False
             if sc0 is None:
@@ -1771,10 +1869,10 @@ class Analysis:
     def _entry_orders(self, names, top):
         """Per jet of an unknown input the first Lie order at which it can enter an observable, proven over Q.
 
-        If no L^k h with k < k0 holds a jet of the input u, jet j of u enters from order k0 + j on: the
-        derivative along the flow raises the jets of u by one and brings in u only through the right-hand
-        sides. k0 is the first order at which the derivative by u of some observable of some condition does
-        not cancel to zero. Under events the rows come from several times, so there every jet stays a column."""
+        If no L^k h with k < k0 contains a jet of the input u, jet j of u enters from order k0 + j on: the derivative
+        along the flow raises the order of the jets of u by one and introduces u only through the right-hand sides.
+        k0 is the first order at which the derivative with respect to u of some observable of some condition does not
+        cancel to zero. Under events the rows originate from several times, so every jet is retained as a column."""
         if self.joint or self.run.has_gaps or self.multi.get("nuisance_starts"):
             return {}
         import sympy as spy
@@ -1821,7 +1919,8 @@ class Analysis:
         return out
 
     def _projection(self, sc):
-        """{"status", ...} of the rank modulo the nuisance coordinates, which a point where they drop rank can raise."""
+        """{"status", ...} of the rank modulo the nuisance coordinates, which can increase at a point where the rank
+        of the nuisance columns drops."""
         run = self.run
         top = int(sc["nt_used"]) + int(run.mtot)
         names = [self.znames[c] for c in run.nuis_cols]
@@ -1850,7 +1949,7 @@ class Analysis:
         pt = uniform_point(len(sc["point0"]), q, session.current().seed("projection", ",".join(names)))
         try:
             r = self.kcall4(pt, q, sc["nt_used"], sc.get("mtot_used") or 0)
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "the rank modulo the nuisance coordinates at a random point")
             r = None
         if not ok(r) or r.get("nuisance_block") is None:
@@ -1862,12 +1961,13 @@ class Analysis:
         return {"status": "verified", "columns": len(can), "order": top}
 
     def _random_kernel(self):
-        """{"N", "p"}: the kernel at the orders taken at a point uniform modulo the verification prime, or None."""
+        """{"N", "p"}: the kernel at the orders of the analysis at a point uniform modulo the verification prime, or
+        None."""
         sc, q = self.sc, verify_prime()
         pt = uniform_point(len(sc["point0"]), q, session.current().seed("random kernel"))
         try:
             r = self.kcall(pt, q, sc["nt_used"])
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "the kernel at a random point")
             return None
         if not ok(r):
@@ -1876,14 +1976,15 @@ class Analysis:
         return {"N": nullspace_basis(r, [c for c in range(self.nz) if c not in piv], q), "p": q}
 
     def _unit_fill(self, col):
-        """The unit direction of column `col`, closed only where the kernel holds it at the verification points too."""
+        """The unit direction of column `col`, closed only where it also lies in the kernel at the verification
+        points."""
         nm, sc = self.znames[col], self.sc
         e = {"support": [nm], "type": "scaling", "vector": {nm: 1}, "closed_form": True}
         try:
             held = verify_in_nullspace(
                 e, col, self.znames, self.leaf_names_aug, sc["point0"], sc["nt_used"], self.kcall, 0, self.nz
             )
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "unit direction at the verification points")
             held = False
         if held:
@@ -1896,12 +1997,12 @@ class Analysis:
         }
 
     def _gap_guard(self, sc, margin=2):
-        """The rank at `margin` gap orders past the reported one, at the same point and Lie order."""
+        """Compare the rank at `margin` gap orders beyond the reported one, at the same point and Lie order."""
         mt, nt = self.run.mtot, int(sc["nt_used"])
         try:
             r0 = self.kcall4(sc["point0"], PRIMES[0], nt, mt)
             r1 = self.kcall4(sc["point0"], PRIMES[0], nt, mt + margin)
-        except Exception as e:
+        except ROUTE_FAILS as e:
             swallow(e, "gap guard")
             return {"ok": None, "method": "gap guard", "reason": str(e)}
         if not (ok(r0) and ok(r1)):
@@ -1923,7 +2024,7 @@ class Analysis:
         }
 
     def _guard_call(self, point, p, Nt):
-        """The kernel at a higher Lie order, every chain cap raised with it."""
+        """The kernel at a higher Lie order, with every chain cap raised accordingly."""
         run = self.run
         saved = list(run.nt_cap)
         try:
@@ -1934,13 +2035,14 @@ class Analysis:
             run.nt_cap = saved
 
     def field_fixed(self, N):
-        """The parameters no kernel direction moves."""
+        """The parameters that no kernel direction changes."""
         pr = self._kept_cols()
         sub = np.asarray(N, dtype=np.int64)[pr, :] % PRIMES[0]
         return [self.znames[pr[i]] for i in range(len(pr)) if not np.any(sub[i] != 0)]
 
     def _prove_by_scalings(self, result):
-        """Proven when the rank plus the independent exact scalings and static fields equals the dimension."""
+        """Mark the rank as proven when the rank plus the number of independent exact scalings and static fields
+        equals the dimension."""
         if result.get("coordinates") is None or result["rank"] >= result["dim"]:
             return
         ws = self.exact_scalings(self.scal_fixed)
@@ -1960,13 +2062,14 @@ class Analysis:
             result["rank_proof"] = "proven symmetries"
 
     def _prove_exact(self, result):
-        """Closed forms proven over Q (proof.prove_exact)."""
+        """Prove the closed forms over Q (proof.prove_exact)."""
         from .proof import prove_exact
 
         prove_exact(self, result)
 
     def _prove_by_fields(self, result):
-        """Proven when every kernel direction lies in the span of invariant fields."""
+        """Set `rank_proven` where every direction is exact, else `rank_fields` where invariant fields span the
+        kernel."""
         dirs = result.get("non_identifiable") or []
         if (
             result.get("rank_proven") is None
@@ -2004,7 +2107,7 @@ class Analysis:
                 )
             except RouteError as e:
                 proof = {"ok": False, "why": str(e)}
-            except Exception as e:
+            except ROUTE_FAILS as e:
                 swallow(e, "field proof")
                 proof = {"ok": False, "why": str(e)}
         if not proof.get("ok") and len(set(regime_keys(self.multi["tapes"]))) <= 3:
@@ -2022,7 +2125,7 @@ class Analysis:
                 )
             except RouteError as e:
                 proof = {"ok": False, "why": str(e)}
-            except Exception as e:
+            except ROUTE_FAILS as e:
                 swallow(e, "field proof")
                 proof = {"ok": False, "why": str(e)}
         if state.env("LIEDIAG"):
@@ -2033,7 +2136,7 @@ class Analysis:
 
 
 def _joint_check(checks):
-    """One verification from several guards: failed if one fails, inconclusive if one is."""
+    """The combined verification of several guards: failed if one fails, else inconclusive if one is inconclusive."""
     if len(checks) == 1:
         return checks[0]
     oks = [c.get("ok") for c in checks]
@@ -2047,7 +2150,7 @@ def _joint_check(checks):
 
 
 def _settled(result):
-    """Whether the rank is proven, or the invariant fields hold the kernel at every order."""
+    """Whether the rank is proven, or the invariant fields establish the kernel at every order."""
     return result.get("rank_proven") is not None or result.get("rank_fields") is not None
 
 
@@ -2095,7 +2198,10 @@ def observability_analytic_multi(
 
     def analyze(idx):
         an = build(idx)
-        out = an.execute()
+        # a later round on more conditions starts the gap orders at the order an earlier round reached
+        seen = state.get("gap_seen") or []
+        with state.options(gap_start=max(seen) if seen else None):
+            out = an.execute()
         if isinstance(out, dict):
             an.run.stage("done")
             out["timing"] = list(an.run.stages)
@@ -2109,8 +2215,8 @@ def observability_analytic_multi(
 
 
 def _rest_on(build, conds, d):
-    """_rest_proof() of the direction `d` on the resting conditions `conds`, at a point with the first of them seeded
-    forward; the reason where it does not apply."""
+    """The result of _rest_proof() for the direction `d` on the resting conditions `conds`, at a point with the first
+    of them seeded forward; the reason where the proof does not apply."""
     from .proof import _rest_proof
 
     try:
@@ -2128,15 +2234,15 @@ def _rest_on(build, conds, d):
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return f"{type(exc).__name__}"
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "selection rest proof")
         return f"{type(exc).__name__}"
 
 
 def _on_selection(multi, build, analyze, rest, cores):
     """The analysis on the conditions that change the rank at a random point, with each direction proven on the
-    others; None where that does not pay or a direction is not shown on a condition left out. With `rest`, the
-    conditions start at rest."""
+    others; None where the selection yields no saving or a direction is not established on an omitted condition. With
+    `rest`, the conditions start at rest."""
     t0 = time.monotonic()
     K = len(multi["tapes"])
     if rest:

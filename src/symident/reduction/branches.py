@@ -1,4 +1,5 @@
-"""Branch charts of discrete symmetries: one trafo per image of the fundamental domain, chained with the section."""
+"""Branch reparametrizations of discrete symmetries: one trafo per image of the fundamental domain, chained with the
+section."""
 
 import sympy as spy
 
@@ -27,15 +28,15 @@ def _fresh(name, taken):
 def branch_charts(discrete, trafo, coords, positive):
     """{"branches": [...]} or {"why": ...}: for a discrete symmetry sigma whose fixed set is one hypersurface q = 0
     with q(sigma(theta)) = -c q(theta), c > 0, the two sides s q > 0, each the image of the other under sigma. On a
-    side, delta = s q(theta) > 0 replaces a coordinate x in which q is linear, chosen where x(delta, theta') is
-    positive, so that free values in the positive orthant map one to one onto the side; the chart is chained with
-    the trafo of the section. `discrete` is Reduction.discrete, `trafo` the section (None: the identity)."""
+    side, delta = s q(theta) > 0 replaces a coordinate x in which q is linear, chosen such that x(delta, theta') is
+    positive, so that free values in the positive orthant map one to one onto the side; the map is chained with the
+    trafo of the section. `discrete` is Reduction.discrete, `trafo` the section (None: the identity)."""
     maps = [s for s in (discrete or {}).get("symmetries") or [] if s.get("level") != "open"]
     if not maps:
         return {"branches": []}
     if len(maps) > 1:
         return {
-            "why": "branch charts cover one discrete symmetry; the fiber has "
+            "why": "branch reparametrizations cover one discrete symmetry; the fiber has "
             f"{len(maps) + 1} points with the output of a generic one"
         }
     sig = maps[0]

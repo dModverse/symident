@@ -9,19 +9,25 @@ import numpy as np
 import sympy as spy
 
 from .. import _core, session, state
-from ..errors import SYMPY_FAILS, RouteError, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, LimitError, RouteError, swallow, sympy_fail
 from ..gfp import PRIMES, invmod, mulmod, random_point, uniform_point, verify_prime
 from ..par import process_map, thread_map
 from ..rexpr import get_symbols, sym_sort
 from ..sym.exact import (
+    bounded_cancel,
     certify,
+    diagonal_lift,
     event_identities,
+    first_integrals,
     initial_identities,
     initial_lift,
     line_event_identities,
     line_identities,
     linear_lift,
+    modulo_integrals,
     regime_identities,
+    solve_square,
+    vanishes,
 )
 from ..sym.fields import (
     extend_fields,
@@ -29,6 +35,7 @@ from ..sym.fields import (
     static_fields_symbolic,
     verify_distribution,
 )
+from ..sym.invset import initial_scaling_lift
 from ..sym.modp import eval_rational_mod_batch
 from ..sym.parse import model_sympify
 from ..sym.scaling import scaling_symmetries_multi, verify_scalings
@@ -84,7 +91,7 @@ def series_const(M, N):
 
 def series_stack(res, sblocks, nz, N, p, cores=1):
     """Series rank of the stacked series blocks attached to a reduced kernel result."""
-    S = np.vstack(sblocks).astype(np.int64)
+    S = np.vstack(sblocks).astype(np.int64, copy=False)
     sr = _core.sym_series_rank(S, int(nz), int(N), p, [], at_one_below=int(res["rank"]), cores=int(cores))
     res = dict(res)
     res["rank_s"] = sr["rank"]
@@ -109,7 +116,8 @@ def rank_score(r):
 
 
 def lie_reach_max(tapes):
-    """The largest first Lie order at which a coordinate enters some tape; 0 when the tapes do not tell."""
+    """The largest first Lie order at which a coordinate enters some tape; 0 if the tapes do not contain this
+    information."""
     R = [np.atleast_1d(np.asarray(t.get("lie_reach"), dtype=np.int64)) for t in tapes if t.get("lie_reach") is not None]
     R = [r for r in R if r.size]
     if not R or len({r.size for r in R}) != 1:
@@ -160,10 +168,17 @@ def scaling_tapes(multi):
     return [tapes[g[0]] for g in groups] if groups else list(tapes)
 
 
-def exact_scaling_set(multi, fixed):
-    """Weight vectors of the scalings of the whole model, exactly checked."""
-    ver_keys = ["model_lines", "obs_lines", "ver_ic", "ver_ev", "ver_t0", "ver_time", "ver_rest"]
-    ver_tapes = _uniq([{k: t[k] for k in ver_keys if k in t} for t in scaling_tapes(multi)])
+# the entries of a tape the exact check of a scaling reads
+_VER_KEYS = ["model_lines", "obs_lines", "ver_ic", "ver_ev", "ver_t0", "ver_time", "ver_rest"]
+
+
+def _ver_tapes(multi):
+    """The distinct tapes of `multi` reduced to the entries used by the exact check of a scaling."""
+    return _uniq([{k: t[k] for k in _VER_KEYS if k in t} for t in scaling_tapes(multi)])
+
+
+def _scalings_of(multi, ver_tapes, fixed):
+    """scaling_symmetries_multi over `ver_tapes` with values, events and rest lines; None on failure."""
     jets = set(multi.get("nuisance_jet_states") or [])
     inputs = [u for u in multi.get("forcings") or [] if u not in jets]
 
@@ -175,9 +190,9 @@ def exact_scaling_set(multi, fixed):
         return out
 
     # a recast E = base^e scales with weight e times that of the base, L = log(base) is translated
-    recast = [r for r in multi.get("power_recast") or [] if not r.get("inverted")]
+    recast = _recasts(multi)
     try:
-        full = scaling_symmetries_multi(
+        return scaling_symmetries_multi(
             per_cond_model=[_lines(t.get("model_lines")) for t in ver_tapes],
             per_cond_obs=[_lines(t.get("obs_lines")) for t in ver_tapes],
             inputs=inputs or None,
@@ -187,19 +202,38 @@ def exact_scaling_set(multi, fixed):
             extra_model=[_lines(t.get("ver_ic")) + ev_lines(t, True) + _lines(t.get("ver_rest")) for t in ver_tapes],
             extra_obs=[ev_lines(t, False) + ([f"_ = {t['ver_time']}"] if t.get("ver_time") else []) for t in ver_tapes],
         )
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "exact scalings")
-        full = None
+        return None
+
+
+def _recasts(multi):
+    """The recasts E = base^e, L = log(base) of `multi` that a scaling moves."""
+    return [r for r in multi.get("power_recast") or [] if not r.get("inverted")]
+
+
+def _recast_names(multi):
+    """(names of E, names of L) of the recasts a scaling moves."""
+    recast = _recasts(multi)
+    return {str(r["E"]) for r in recast}, {str(r["L"]) for r in recast}
+
+
+def exact_scaling_set(multi, fixed, symbolic=False):
+    """Weight vectors of the scalings of the whole model, exactly checked; with `symbolic`, also those whose weights are
+    rational in coordinates fixed by the scaling."""
+    ver_tapes = _ver_tapes(multi)
+    full = _scalings_of(multi, ver_tapes, fixed)
     if full is None:
         return []
     ws = [d["vector"] for d in full.get("non_identifiable", [])]
-    exps = {str(r["E"]) for r in recast}
-    ws = [w for w in ws if all(k in exps or re.match(r"^-?[0-9]+$", str(v)) for k, v in w.items())]
+    exps, shifts = _recast_names(multi)
+    if not symbolic:
+        ws = [w for w in ws if all(k in exps or re.match(r"^-?[0-9]+$", str(v)) for k, v in w.items())]
     if not ws:
         return []
     try:
-        ok = [bool(x) for x in verify_scalings(ws, ver_tapes, shifts={str(r["L"]) for r in recast})]
-    except Exception as exc:
+        ok = [bool(x) for x in verify_scalings(ws, ver_tapes, shifts=shifts)]
+    except ROUTE_FAILS as exc:
         swallow(exc, "scaling verification")
         ok = [False] * len(ws)
     if state.env("LIEDIAG"):
@@ -207,9 +241,67 @@ def exact_scaling_set(multi, fixed):
     return [w for w, k in zip(ws, ok) if k]
 
 
+def condition_scaling(multi, fixed, weights, memo, chains):
+    """Whether the coordinate `weights` extend to an exactly checked scaling of every chain of tapes in `chains`."""
+    # the state weights are solved per chain over the rational functions in the fixed coordinates; `memo` keeps
+    # the scalings per chain across calls
+    exps, shifts = _recast_names(multi)
+    # the atoms of a recast move with the coordinates they are made of
+    znames = set(multi["znames"])
+    aux = exps | shifts | set(multi.get("exp_atoms") or []) | set(multi.get("recast_atom_names") or [])
+    for ch in chains:
+        tapes = _uniq([{k: multi["tapes"][i][k] for k in _VER_KEYS if k in multi["tapes"][i]} for i in ch])
+        key = json.dumps(tapes, sort_keys=True, default=str)
+        if key not in memo:
+            memo[key] = _scalings_of(multi, tapes, fixed)
+        full = memo[key]
+        if full is None:
+            return False
+        gens = [{k: model_sympify(str(v)) for k, v in d["vector"].items()} for d in full["non_identifiable"]]
+        states = {l.split("=", 1)[0].strip() for t in tapes for l in _lines(t.get("model_lines"))}
+        # every coordinate of the chain other than a state has the given weight, a state where it is given
+        held = [z for z in full["coordinates"] if z in znames - aux and (z not in states or z in weights)]
+        target = spy.Matrix([model_sympify(str(weights.get(z, 0))) for z in held])
+        if not gens:
+            if any(x != 0 for x in target):
+                return False
+            continue
+        A = spy.Matrix([[g.get(z, spy.Integer(0)) for g in gens] for z in held])
+        alpha = spy.symbols(f"_a0:{len(gens)}")
+        sol = spy.linsolve((A, target), alpha)
+        if not sol:
+            return False
+        part = [spy.sympify(x).subs({a: 0 for a in alpha}) for x in next(iter(sol))]
+        w = {}
+        for a, g in zip(part, gens):
+            for k, x in g.items():
+                w[k] = w.get(k, spy.Integer(0)) + a * x
+        w = {k: str(spy.cancel(x)) for k, x in w.items() if spy.cancel(x) != 0}
+        try:
+            if not all(verify_scalings([w], tapes, shifts=shifts)):
+                return False
+        except ROUTE_FAILS as exc:
+            swallow(exc, "scaling verification")
+            return False
+    return True
+
+
 def regime_keys(tapes):
     """Key per tape from the model and observation lines of the tape; equal keys share one regime."""
     return ["\n".join(_lines(t.get("model_lines")) + ["\x1f"] + _lines(t.get("obs_lines"))) for t in tapes]
+
+
+def regime_work(tapes, moved):
+    """The estimated work of one detection per regime: per distinct regime, the number of states plus the `moved`
+    coordinates times the tape length (the measure of reconst_control(exact_work_cap))."""
+    keys = regime_keys(tapes)
+    first = {k: i for i, k in reversed(list(enumerate(keys)))}
+    return int(
+        sum(
+            (len(_lines(tapes[i].get("model_lines"))) + moved) * max(1, len(tapes[i].get("op") or []))
+            for i in first.values()
+        )
+    )
 
 
 def _as_eqn(lines):
@@ -221,7 +313,8 @@ def _as_eqn(lines):
 
 
 def field_setup(multi, chains, cores, fixed=None, fields=None):
-    """Generators of each regime with a closed form, and the joins of every chain."""
+    """Generators of each regime with a closed form, the reason why the other directions of the regime are open, and the
+    joins of every chain."""
     from .core import symmetry_detection
 
     tapes = multi["tapes"]
@@ -251,19 +344,32 @@ def field_setup(multi, chains, cores, fixed=None, fields=None):
                     fixed=fx if fx else None,
                     control=session.current().control,
                 )
-        except Exception as e:
+        except ROUTE_FAILS as e:
             swallow(e, "regime detection")
             if state.env("LIEDIAG"):
                 print(f"[liediag] regime analysis failed: {e!r}")
-            return []
-        return [dict(d["generator"]) for d in r["symmetries"] if d.get("generator") is not None]
+            return [], []
+        gens = [dict(d["generator"]) for d in r["symmetries"] if d.get("generator") is not None]
+        why = [str(d["reason"]) for d in r["symmetries"] if d.get("generator") is None and d.get("reason")]
+        why += [str(w) for d in r["info"].get("attempts") or [] for _, w in d["attempts"]]
+        return gens, list(dict.fromkeys(why))
 
+    # the regime detections depend on the regimes and the fixed coordinates only: a rerun of the analysis takes
+    # them from the session
+    ses = session.current()
+    memo = ses.__dict__.setdefault("regime_gens", {})
+    key = json.dumps([regimes, sorted(fixed or []), repr(sorted((ses.control or {}).items()))], sort_keys=True)
     if fields is not None:
-        gens = [fields for _ in regimes]
-    elif par:
-        gens = process_map(one, regimes, min(cores, len(regimes)), on_error=lambda x: [])
+        found = [(fields, []) for _ in regimes]
+    elif key in memo:
+        found = memo[key]
     else:
-        gens = [one(rg) for rg in regimes]
+        found = memo[key] = (
+            process_map(one, regimes, min(cores, len(regimes)), on_error=lambda x: ([], []))
+            if par
+            else [one(rg) for rg in regimes]
+        )
+    gens = [[dict(g) for g in gs] for gs, _ in found] if fields is None else [fields for _ in regimes]
     joins = []
     for ci, ch in enumerate(chains, start=1):
         for j in range(1, len(ch)):
@@ -273,7 +379,15 @@ def field_setup(multi, chains, cores, fixed=None, fields=None):
             if a != b or _evs(ev):
                 joins.append({"from": a - 1, "to": b - 1, "ev": _evs(ev), "chain": ci})
     states = list(dict.fromkeys(l.split("=", 1)[0].strip() for rg in regimes for l in rg["f"]))
-    return {"regimes": regimes, "gens": gens, "regime_of": regime_of, "joins": joins, "states": states, "tapes": tapes}
+    return {
+        "regimes": regimes,
+        "gens": gens,
+        "open": [why for _, why in found],
+        "regime_of": regime_of,
+        "joins": joins,
+        "states": states,
+        "tapes": tapes,
+    }
 
 
 def own_fields(dirs):
@@ -295,7 +409,7 @@ _CSUFFIX = re.compile(r"\|c[0-9]+$")
 
 
 def field_check(setup, V, znames, leaf_names, point, chains, joint):
-    """Certificate that V lies in the kernel of every order, with 'bound' the chance a wrong one passes."""
+    """Certificate that V lies in the kernel of every order, with 'bound' the probability that an incorrect V passes."""
     P = PRIMES[0]
     leaf_val = {nm: int(point[i]) % P for i, nm in enumerate(leaf_names)}
     V = np.asarray(V, dtype=np.int64).reshape(len(znames), -1)
@@ -371,7 +485,8 @@ def extended_fields(setup, chains):
 
 
 def field_directions(setup, N, n_res, scal_rows, znames, leaf_names, point, chains, joint, partial=False):
-    """Closed forms of the residual kernel from the first regime's fields; RouteError where they do not close it."""
+    """Closed forms of the residual kernel from the first regime's fields; raises a RouteError if they do not cover
+    it."""
     P = PRIMES[0]
     stset = set(setup["states"])
     p_cols = [i for i, z in enumerate(znames) if not _CSUFFIX.search(z) and z not in stset]
@@ -500,8 +615,39 @@ def _rename_init(expr, init):
 _NAMES = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
-def restricted_setup(setup, chains, joint):
-    """The setup on the states that reach an observable of their chain, the states that stay at zero set to 0."""
+def _chain_zeros(eqs, regime_of, chains, events, rest_zeros):
+    """Per regime the states at zero along every chain through it."""
+    memo, out = {}, {}
+    for ch, z0 in zip(chains, rest_zeros):
+        z = set(z0 or ()) - {str(e["var"]) for i in ch for e in events[i]}
+        rs = sorted({regime_of[i] - 1 for i in ch})
+        while z:
+            sub = {spy.Symbol(x): spy.Integer(0) for x in z}
+            key = frozenset(z)
+            drop = set()
+            for x in z:
+                for r in rs:
+                    if x not in eqs[r]:
+                        continue
+                    k = (key, str(eqs[r][x]))
+                    if k not in memo:
+                        memo[k] = vanishes(eqs[r][x].xreplace(sub)) is not True
+                    if memo[k]:
+                        drop.add(x)
+                        break
+            if not drop:
+                break
+            z -= drop
+        for r in rs:
+            out[r] = set(z) if r not in out else out[r] & z
+    return out
+
+
+def restricted_setup(setup, chains, joint, rest_zeros=None):
+    """The setup on the states that reach an observable of their chain, with the states that remain at zero set to 0.
+
+    `rest_zeros` contains per chain the states at zero at rest; those that remain at zero along the chain are set to 0
+    as well."""
     regimes, tapes = setup["regimes"], setup["tapes"]
     states = list(setup["states"])
     stset = set(states)
@@ -524,25 +670,34 @@ def restricted_setup(setup, chains, joint):
             drop = {
                 x
                 for x in zero
-                if any(spy.cancel(e.xreplace(sub)) != 0 for e in {eqs[r][x] for r in visited if x in eqs[r]})
+                if any(vanishes(e.xreplace(sub)) is not True for e in {eqs[r][x] for r in visited if x in eqs[r]})
             }
             if not drop:
                 break
             zero -= drop
-    sub = {spy.Symbol(x): spy.Integer(0) for x in zero}
+    # the states at zero per regime: the common ones, and those every chain through the regime keeps at zero
+    zr = [set(zero) for _ in regimes]
+    if joint and rest_zeros:
+        for r, z in _chain_zeros(eqs, setup["regime_of"], chains, events, rest_zeros).items():
+            zr[r] |= z
+    subs = [{spy.Symbol(x): spy.Integer(0) for x in z} for z in zr]
 
-    def syms(e):
+    def syms(e, r):
         names = {str(y) for y in e.free_symbols}
-        if names & zero:
-            names = {str(y) for y in e.xreplace(sub).free_symbols}
+        if names & zr[r]:
+            names = {str(y) for y in e.xreplace(subs[r]).free_symbols}
         return names & stset
 
     # the states each equation, observable and event value holds, once per regime and tape
-    dep = [{x: syms(f) for x, f in eq.items()} for eq in eqs]
+    dep = [{x: syms(f, r) for x, f in eq.items()} for r, eq in enumerate(eqs)]
     obs_dep = [
-        set().union(*[syms(model_sympify(l.split("=", 1)[1] if "=" in l else l)) for l in rg["g"]]) for rg in regimes
+        set().union(*[syms(model_sympify(l.split("=", 1)[1] if "=" in l else l), r) for l in rg["g"]])
+        for r, rg in enumerate(regimes)
     ]
-    ev_dep = [set().union(*[syms(model_sympify(str(e["value"]))) for e in evs]) for evs in events]
+    ev_dep = [
+        set().union(*[syms(model_sympify(str(e["value"])), setup["regime_of"][i] - 1) for e in evs])
+        for i, evs in enumerate(events)
+    ]
     # regimes that differ in values only have the same dependencies, and the same closure from the same start
     kinds = {}
     kind = [kinds.setdefault(tuple(sorted((x, frozenset(d)) for x, d in dr.items())), len(kinds)) for dr in dep]
@@ -550,11 +705,12 @@ def restricted_setup(setup, chains, joint):
     for ch in chains:
         rs = sorted({setup["regime_of"][i] - 1 for i in ch})
         seen = set().union(*[obs_dep[r] for r in rs]) | set().union(*[ev_dep[i] for i in ch])
-        seen -= zero
-        key = (tuple(sorted({kind[r] for r in rs})), frozenset(seen))
+        both = set.intersection(*[zr[r] for r in rs])
+        seen -= both
+        key = (tuple(sorted({kind[r] for r in rs})), frozenset(seen), frozenset(both))
         if key not in closure:
             while True:
-                more = set().union(*[dep[r][x] for r in rs for x in seen if x in dep[r]]) - zero - seen
+                more = set().union(*[dep[r][x] for r in rs for x in seen if x in dep[r]]) - both - seen
                 if not more:
                     break
                 seen |= more
@@ -566,26 +722,32 @@ def restricted_setup(setup, chains, joint):
     for i, k in keep_of.items():
         r = setup["regime_of"][i] - 1
         keep_r[r] = keep_r.get(r, set()) | k
-    if not zero and all(keep_r.get(r, stset) >= {x for x in eqs[r]} for r in keep_r):
+    for r in keep_r:
+        keep_r[r] -= zr[r]
+    if not any(zr) and all(keep_r.get(r, stset) >= {x for x in eqs[r]} for r in keep_r):
         return setup
 
     zeroed = {}
 
-    def cut(lines, keep):
+    def cut(lines, keep, r):
         out = []
         for l in _lines(lines):
             lhs, rhs = (u.strip() for u in l.split("=", 1))
             if lhs in keep or lhs not in stset:
-                if rhs not in zeroed:
+                if (rhs, r) not in zeroed:
                     # a value that holds no state at zero stays as written
-                    zeroed[rhs] = str(model_sympify(rhs).xreplace(sub)) if set(_NAMES.findall(rhs)) & zero else rhs
-                out.append(f"{lhs} = {zeroed[rhs]}")
+                    zeroed[rhs, r] = (
+                        str(model_sympify(rhs).xreplace(subs[r])) if set(_NAMES.findall(rhs)) & zr[r] else rhs
+                    )
+                out.append(f"{lhs} = {zeroed[rhs, r]}")
         return out
 
     new_regimes = [
         {
-            "f": cut(rg["f"], keep_r.get(r, stset)),
-            "g": [f"{l.split('=', 1)[0].strip()} = {model_sympify(l.split('=', 1)[1]).xreplace(sub)}" for l in rg["g"]],
+            "f": cut(rg["f"], keep_r.get(r, stset - zr[r]), r),
+            "g": [
+                f"{l.split('=', 1)[0].strip()} = {model_sympify(l.split('=', 1)[1]).xreplace(subs[r])}" for l in rg["g"]
+            ],
         }
         for r, rg in enumerate(regimes)
     ]
@@ -594,7 +756,7 @@ def restricted_setup(setup, chains, joint):
         keep = keep_of.get(i, stset)
         t = dict(
             t,
-            ver_ic=cut(t.get("ver_ic"), keep),
+            ver_ic=cut(t.get("ver_ic"), keep, setup["regime_of"][i] - 1),
             ver_t0=[e for e in _evs(t.get("ver_t0")) if str(e["var"]) in keep],
             ver_ev=[e for e in _evs(t.get("ver_ev")) if str(e["var"]) in keep],
         )
@@ -604,11 +766,63 @@ def restricted_setup(setup, chains, joint):
     return dict(setup, regimes=new_regimes, tapes=new_tapes, joins=joins, states=[x for x in states if x in union])
 
 
-def exact_direction(setup, field, chains, joint, init=(), known=()):
-    """Whether `field` is, proven over Q, a symmetry of every regime, join, initial value and start event.
+def _integrals(setup, chains, r, ics):
+    """first_integrals() of regime `r` if each chain through it is a single segment from the same start; None
+    otherwise."""
+    through = [ch for ch in chains if any(setup["regime_of"][i] - 1 == r for i in ch)]
+    ic0 = _lines(setup["tapes"][through[0][0]].get("ver_ic")) if through else None
+    if not through or any(len(ch) != 1 or _lines(setup["tapes"][ch[0]].get("ver_ic")) != ic0 for ch in through):
+        return None
+    sub, totals = first_integrals(setup["regimes"][r]["f"], ics, setup["states"])
+    return (sub, totals) if totals else None
 
-    `known` holds the regime fields of directions proven before ("fields" of the result), which the
-    bracket of `field` with a regime may contain."""
+
+def _frozen(field):
+    return tuple(sorted(dict(field).items()))
+
+
+def _recast_lift(lift, recast):
+    """`lift` with the components on E = b^n and L = log(b) of each recast determined by the component on b."""
+    if not lift or not recast:
+        return lift
+    out = dict(lift)
+    for r in recast:
+        b, E, L, n = (str(r[k]) for k in ("base", "E", "L", "exp"))
+        if b not in out or E in out:
+            continue
+        xb, vn = model_sympify(out[b]), model_sympify(out.get(n, "0"))
+        Es, Ls, bs = spy.Symbol(E), spy.Symbol(L), spy.Symbol(b)
+        out[E] = str(spy.cancel(spy.Symbol(n) * Es * xb / bs + Es * Ls * vn))
+        out.setdefault(L, str(spy.cancel(xb / bs)))
+    return out
+
+
+def _atom_lift(field, ics, back):
+    """`field` with the component W Y(log W) on each atom W of `ics` for which Y(log W) is rational."""
+    if not back:
+        return field
+    out = dict(field)
+    Y = {spy.Symbol(str(k)): model_sympify(str(v)) for k, v in out.items()}
+    sub = {spy.Symbol(k): model_sympify(v) for k, v in back.items()}
+    for W in sorted({w for line in ics for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line)} & set(back)):
+        if W in out:
+            continue
+        p = model_sympify(back[W])
+        for _ in range(len(sub)):
+            p = p.xreplace(sub)
+        logp = spy.expand_log(spy.log(p), force=True)
+        d = sum((c * spy.diff(logp, z) for z, c in Y.items() if z in logp.free_symbols), spy.Integer(0))
+        d = spy.cancel(d)
+        if d != 0 and not d.has(spy.log, spy.exp):
+            out[W] = str(spy.cancel(spy.Symbol(W) * d))
+    return out
+
+
+def exact_direction(setup, field, chains, joint, init=(), known=()):
+    """Whether `field` is proven over Q to be a symmetry of every regime, join, initial value and start event.
+
+    `known` are the regime fields of previously proven directions ("fields" of the result), which the bracket of `field`
+    with a regime may contain."""
     regimes, states = setup["regimes"], setup["states"]
     used = sorted({setup["regime_of"][i] - 1 for ch in chains for i in ch})
     extra = {k: v for k, v in dict(field).items() if k.endswith(INIT)}
@@ -633,8 +847,16 @@ def exact_direction(setup, field, chains, joint, init=(), known=()):
         return {"ok": None, "why": "a parameter component holds an unknown input"}
     by_line = set()
 
-    def holds(r, f):
+    def holds(r, f, on_set=True):
         if not param_input and certify(regime_identities(regimes[r], f, jets))["ok"] is True:
+            return True
+        # on the set the linear first integrals fix from the start, which the flow keeps
+        if (
+            on_set
+            and not param_input
+            and mods.get(r)
+            and certify(modulo_integrals(regime_identities(regimes[r], f, jets), f, *mods[r]))["ok"] is True
+        ):
             return True
         ids = line_identities(regimes[r], f, [k[r] for k in known if r in k], jets) if lines_ok else None
         if ids is not None and certify(ids)["ok"] is True:
@@ -642,8 +864,10 @@ def exact_direction(setup, field, chains, joint, init=(), known=()):
             return True
         return False
 
-    of, found = {}, {}
-    for r in used:
+    of, found, mods = {}, {}, {}
+    starts = {setup["regime_of"][ch[0]] - 1 for ch in chains}
+    # the regimes where chains start first: their lifts are tried in the regimes after events
+    for r in sorted(used, key=lambda r: (r not in starts, r)):
         own = [ch for ch in chains if setup["regime_of"][ch[0]] - 1 == r]
         ics = None
         if own and not joint:
@@ -651,11 +875,19 @@ def exact_direction(setup, field, chains, joint, init=(), known=()):
                 f"{x.strip()} = {_rename_init(e.strip(), init)}"
                 for x, e in (line.split("=", 1) for line in _lines(setup["tapes"][own[0][0]].get("ver_ic")))
             ]
+            mods[r] = _integrals(setup, chains, r, ics)
             # the lift of a regime with the same initial values first: the regimes of many conditions share it
             if tuple(ics) in found and holds(r, found[tuple(ics)]):
                 of[r] = found[tuple(ics)]
                 continue
-        if holds(r, field):
+        if ics is None and found:
+            # past an event the states hold the lift of the start
+            lift = next((x for x in dict.fromkeys(map(_frozen, found.values())) if holds(r, dict(x))), None)
+            if lift is not None:
+                of[r] = dict(lift)
+                continue
+        # a field that moves initial values the regime does not read needs state components as well
+        if holds(r, field) and (ics is None or certify(initial_identities(ics, field))["ok"] is True):
             of[r] = field
             continue
         # initial values set by other parameters: the state components from their identities
@@ -663,9 +895,21 @@ def exact_direction(setup, field, chains, joint, init=(), known=()):
             lifts = (
                 lambda: initial_lift(field, ics, states, regimes[r]["f"]),
                 lambda: linear_lift(field, regimes[r], ics, states),
-                lambda: None if jets else support_lift(field, regimes[r], ics, states),
+                lambda: None if jets else support_lift(field, regimes[r], ics, states, mods.get(r)),
+                lambda: diagonal_lift(field, regimes[r], states),
+                lambda: initial_scaling_lift(field, ics, states, translate=True),
             )
-            lift = next((x for x in (make() for make in lifts) if x is not None and holds(r, x)), None)
+            made = []
+
+            def candidates():
+                for make in lifts:
+                    made.append(_recast_lift(make(), setup.get("recast")))
+                    yield made[-1]
+
+            # a lift that holds everywhere before one that holds on the set of the first integrals only
+            lift = next((x for x in candidates() if x is not None and holds(r, x, False)), None)
+            if lift is None and mods.get(r):
+                lift = next((x for x in made if x is not None and holds(r, x)), None)
             if lift is not None:
                 of[r] = found[tuple(ics)] = lift
                 continue
@@ -705,7 +949,7 @@ def exact_direction(setup, field, chains, joint, init=(), known=()):
             key = (r0, tuple(ics))
             if key not in seen_ics:
                 seen_ics.add(key)
-                ids += initial_identities(ics, of[r0])
+                ids += initial_identities(ics, _atom_lift(of[r0], ics, setup.get("exp_back")))
             continue
         t0 = _evs(t1.get("ver_t0"))
         if t0:
@@ -744,10 +988,9 @@ _SOLVE_OPS = 20000
 
 
 def _square_solve(A, b):
-    """A solution of A c = b, free entries zero, over the pivots at a random point; None without one or past the cap."""
+    """A solution of A c = b, free entries zero, over the pivots at a random point; None if none exists or if the system
+    is above the cap."""
     import random
-
-    from sympy.polys.matrices import DomainMatrix
 
     if sum(spy.count_ops(x) for x in list(A) + list(b)) > _SOLVE_OPS:
         session.note("limits", "combined lift: the system is past the size of a symbolic solve")
@@ -763,12 +1006,14 @@ def _square_solve(A, b):
     if not cols:
         return [spy.Integer(0)] * A.shape[1]
     As, bs = A.extract(rows, cols), b.extract(rows, [0])
-    dA = DomainMatrix.from_Matrix(As.row_join(bs)).to_field()
-    dB = dA.extract(list(range(len(rows))), [len(cols)])
-    sol = dA.extract(list(range(len(rows))), list(range(len(cols)))).lu_solve(dB).to_Matrix()
+    try:
+        sol = solve_square(As, bs)
+    except LimitError as exc:
+        session.note("limits", f"combined lift: {exc}")
+        return None
     c = [spy.Integer(0)] * A.shape[1]
-    for j, col in enumerate(cols):
-        c[col] = spy.cancel(sol[j])
+    for col, x in zip(cols, sol):
+        c[col] = x
     return c
 
 
@@ -792,12 +1037,14 @@ def combined_field(gens, vec, states):
             return None
         if any(x.free_symbols & {spy.Symbol(s) for s in sts} for x in c):
             return None
-        if any(spy.cancel(e) != 0 for e in (A * spy.Matrix(c) - b)):
+        if any(vanishes(e) is not True for e in (A * spy.Matrix(c) - b)):
             return None
         names = sorted({k for g in use for k in g} | set(vp))
         out = {}
         for k in names:
-            e = spy.cancel(sum((ci * model_sympify(g[k]) for ci, g in zip(c, use) if k in g), spy.Integer(0)))
+            e = bounded_cancel(sum((ci * model_sympify(g[k]) for ci, g in zip(c, use) if k in g), spy.Integer(0)))
+            if e is None:
+                return None
             if e != 0:
                 out[k] = str(e)
         out.update({k: str(v) for k, v in dict(vec).items() if k.endswith(INIT)})
@@ -829,7 +1076,7 @@ def static_fields(multi, models, conds, chains, p_names, leaf_names, point, forc
         )
     try:
         sf = static_fields_symbolic(cl, list(p_names), list(forcings) if forcings else None)
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "static fields")
         sf = None
     if state.env("STATICDIAG"):
@@ -875,8 +1122,8 @@ def _flat_at(r):
 
 
 def _rate_order(r, top):
-    """The order at which the ranks `r` reach `top` at the rate of their last orders, 0 without a rate. The ranks
-    at an order do not depend on the order taken, so this sets the cost only."""
+    """The order at which the ranks `r` reach `top` when extrapolated at the rate of the last orders, 0 without a rate.
+    The ranks at an order do not depend on the order computed, so the extrapolation affects the cost only."""
     n = len(r) - 1
     back = max(1, min(8, n // 4))
     rate = (int(r[n]) - int(r[n - back])) / back if n >= back else 0
@@ -884,7 +1131,7 @@ def _rate_order(r, top):
 
 
 def _segment_key(sg):
-    """What the ranks of a segment from a given start read of the tape of the segment."""
+    """The entries of the tape of a segment that determine the ranks of the segment from a given start."""
     return tuple(
         tuple(np.atleast_1d(np.asarray(sg[k])).tolist()) if sg.get(k) is not None else None
         for k in (
@@ -911,7 +1158,7 @@ def _segment_key(sg):
 
 
 def _jet_key(key):
-    """The name under which the kernel keeps the jets of the ranks `key`."""
+    """The name under which the kernel caches the jets of the ranks `key`."""
     return hashlib.sha256(repr(key).encode()).hexdigest()
 
 
@@ -921,7 +1168,7 @@ def _reach_at(r, rho):
 
 
 def event_space(V, evi, evm, fixed, n_states, p):
-    """A basis of the directions of the affine space V after the events, in their order."""
+    """A basis of the directions of the affine space V after the events are applied in order."""
     V = np.asarray(V, dtype=np.int64).reshape(-1, n_states).copy()
     fixed = np.atleast_1d(np.asarray(fixed, dtype=bool))
     # a replace by a value over the leaves resets the target state, a value that reads a state or a multiply frees it
@@ -939,8 +1186,8 @@ def event_space(V, evi, evm, fixed, n_states, p):
 def _sz_term(deg, n_cols, K, draws=None, rest=1):
     """Schwartz-Zippel numerator of a block: per segment the closure stop and a maximal minor per order up to K, each
     composed with the start of degree d0, times the Bezout number of a resting variety, plus the parameters off the
-    component; each term times the points drawn for the random point of the term, `draws` per segment stop and
-    generic point, `rest` for the resting point. None without degrees."""
+    component; each term times the number of points drawn for the random point of the term, `draws` per segment stop and
+    generic point, `rest` for the resting point. None if the degrees are unknown."""
     if deg is None:
         return None
     if not isinstance(deg, dict):
@@ -983,17 +1230,18 @@ def lie_certificate(
     drop_states=(),
     cores=None,
 ):
-    """Certified Lie order per block, None where the start does not reach the generic rank; `terms` receives the error
-    bounds and `draws` per block the most points drawn for one random point, `rest_draws` those of the resting point.
+    """Certified Lie order per block, None if the start does not attain the generic rank; `terms` receives the error
+    bounds and `draws` per block the maximum number of points drawn for one random point, `rest_draws` those of the
+    resting point.
 
-    The generic rank is that of a set holding the start of every value of the coordinates, so a start reaching it
-    proves the order for generic values as well: the starts shifted by the smallest subspace of states that the
-    field keeps, taken at random values of the coordinates. At rest that subspace is zero, the set is the resting
-    variety, `seeds` are random points of it and `start_seeds` the starts (modulo `start_p`); else the start is at
-    `seeds`.
+    The generic rank is that of a set that contains the start for every value of the coordinates, so a start that
+    attains it proves the order for generic values as well. The set consists of the starts shifted by the smallest
+    subspace of states preserved by the field, at random values of the coordinates. At rest that subspace is zero and
+    the set is the resting variety; `seeds` are random points of it and `start_seeds` the starts (modulo `start_p`).
+    Otherwise the start is at `seeds`.
 
-    The ranks leave out the columns of `drop_states`, the jets of known inputs: their field does not depend on
-    the states and coordinates, so the rows on the other columns form a filtration of their own, which stops
+    The ranks exclude the columns of `drop_states`, the jets of known inputs. The field of these jets does not depend on
+    the states and coordinates, so the rows on the other columns form a separate filtration, which becomes stationary
     within as many orders as it has columns; the jets are free in the set."""
     none = np.zeros((0, 0), dtype=np.int64)
     drop = np.array(sorted(int(i) for i in drop_states), dtype=np.int64)
@@ -1049,8 +1297,8 @@ def lie_certificate(
             return y
 
         def values():
-            """Leaves at random values of the coordinates, the segment starts there and the points drawn; None after
-            poles."""
+            """Leaves at random values of the coordinates, the segment starts at these values and the number of points
+            drawn; None if every point drawn is a pole."""
             if not nt:
                 return seed, Q, 1
             for k in range(8):
@@ -1165,8 +1413,8 @@ def lie_certificate(
             return r
 
         def extend(jobs):
-            """The ranks of (kind, segment, order) jobs side by side, with the threads of the block shared among
-            them; False where a call fails."""
+            """The ranks of (kind, segment, order) jobs computed in parallel, with the threads of the block shared among
+            them; False if a call fails."""
             if threads == 1:
                 n = min(len(jobs), max(2, width()))
                 got = thread_map(lambda j: call(*j, max(1, width() // n)), jobs, n)
@@ -1179,8 +1427,8 @@ def lie_certificate(
             return True
 
         def known(Nt):
-            """Per segment the first flat order of the generic ranks and the first order the start ranks reach
-            the rank after it, up to Nt; the jobs that the ranks up to Nt need."""
+            """Per segment the first flat order of the generic ranks and the first order the start ranks reach the rank
+            after it, up to Nt; the jobs required for the ranks up to Nt."""
             g_n, ordv, jobs = [], [], []
             for sj in range(n_seg):
                 gn = _flat_at(G[sj][: Nt + 1])
@@ -1194,8 +1442,9 @@ def lie_certificate(
             return g_n, ordv, jobs
 
         def target(kind, sj, Nt):
-            """The order of the next ranks of a segment: where they reach the plateau at the current rate, past
-            1.5 times the order taken; without a rate, the order of the sequence where a flat start fails, or Nt."""
+            """The order of the next ranks of a segment: the order at which they reach the plateau at the current rate,
+            above 1.5 times the order computed so far; without a rate, the order of the sequence at which a flat start
+            fails, or Nt."""
             r = G[sj] if kind == "g" else Q[sj]
             n = len(r) - 1
             est = _rate_order(r, len(z_b) + n_states if kind == "g" else G[sj][_flat_at(G[sj]) + 1])
@@ -1265,11 +1514,12 @@ def rescaled_lift(target, form, states):
     try:
         base = {k: model_sympify(str(v)) for k, v in target.items()}
         fm = {k: model_sympify(str(v)) for k, v in form.items()}
-        ratios = {spy.cancel(base[k] / fm[k]) for k in fm if fm[k] != 0 and k in base}
+        ratios = {bounded_cancel(base[k] / fm[k]) for k in fm if fm[k] != 0 and k in base}
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
-    if len(ratios) != 1:
+    if len(ratios) != 1 or None in ratios:
         return None
     r = ratios.pop()
-    return {x: str(spy.cancel(r * model_sympify(str(v)))) for x, v in states.items()}
+    out = {x: bounded_cancel(r * model_sympify(str(v))) for x, v in states.items()}
+    return None if None in out.values() else {x: str(e) for x, e in out.items()}

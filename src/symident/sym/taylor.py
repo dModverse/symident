@@ -1,4 +1,4 @@
-"""Taylor coefficients of observables along the solution modulo a prime, by truncated power series."""
+"""Taylor coefficients of observables along the solution modulo a prime, computed with truncated power series."""
 
 import math
 
@@ -6,7 +6,7 @@ import sympy as spy
 
 
 class NoSeriesError(ValueError):
-    """An operation without a series modulo p: a non-integer power, a function, a pole."""
+    """An operation without a series modulo p: a root or a symbolic power without a value, a function, a pole."""
 
 
 def _inv(a, p):
@@ -37,7 +37,8 @@ def _recip(b, n, p):
 
 
 def _root(a, q, n, p):
-    """The q-th root of the series a from the smaller square or the unique odd root of a[0], then q A B' = A' B."""
+    """The q-th root B of the series A = a, from the smaller square root or the unique odd root of a[0] and the
+    recursion q A B' = A' B."""
     from ..gfp import sqrt_mod
 
     a0 = a[0] % p

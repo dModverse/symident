@@ -1,4 +1,4 @@
-"""The number of parameter values with the output of a generic one: a count of discrete symmetries."""
+"""The number of parameter values with the same output as a generic one, a count of the discrete symmetries."""
 
 import os
 import tempfile
@@ -29,8 +29,8 @@ def output_coefficients(f, g, ic, order):
 
 
 def _msolve_degree(eqs, names, p):
-    """(dimension, degree) of the ideal of `eqs` over GF(p) from msolve, or None on failure or a system past the caps
-    of msolve."""
+    """(dimension, degree) of the ideal of `eqs` over GF(p) from msolve, or None on failure or for a system above the
+    caps of msolve."""
     import ast
 
     from ..sym.msolve import _msolve_binary
@@ -56,7 +56,8 @@ def _msolve_degree(eqs, names, p):
 
 
 def solution_count(f, g, ic, coords, order, p=1000003):
-    """{"count", "order", "prime"} of points over GF(p) sharing the output coefficients of a random one, or None."""
+    """{"count", "order", "prime"} of the points over the algebraic closure of GF(p), with multiplicity, that share the
+    output coefficients of a random one, with no coordinate and no denominator zero; None on failure."""
     try:
         eqs, names = _fiber_equations(f, g, ic, coords, order, p)
     except SYMPY_FAILS as exc:
@@ -71,7 +72,10 @@ def solution_count(f, g, ic, coords, order, p=1000003):
 
 
 def _fiber_equations(f, g, ic, coords, order, p):
-    """(equations, variables) over GF(p) of the points with the output coefficients of a random one."""
+    """(equations, variables) over GF(p) of the points with the output coefficients of a random one; (None, None) at a
+    pole or past the cap saturation_products."""
+    from . import work
+
     coeffs = output_coefficients(f, g, ic, order)
     syms = [spy.Symbol(c) for c in coords]
     rng = session.current().rng("fiber", tuple(coords))
@@ -98,7 +102,13 @@ def _fiber_equations(f, g, ic, coords, order, p):
             dens.append(D.as_expr())
     # points where a denominator or a coordinate vanishes do not count
     w = "si_w"
-    sat = spy.expand(spy.Mul(*dens, *[spy.Symbol(n) for n in names]))
+    sat = spy.Poly(spy.Mul(*gens), *gens)
+    for d in dens:
+        d = spy.Poly(d, *gens)
+        if len(sat.terms()) * len(d.terms()) > work.cap("saturation_products"):
+            return None, None
+        sat = sat * d
+    sat = sat.as_expr()
     # msolve reads no brackets: the saturation as an expanded polynomial
     eqs.append(str(spy.expand(spy.Symbol(w) * sat - 1)).replace("**", "^").replace(" ", ""))
     return eqs, names + [w]

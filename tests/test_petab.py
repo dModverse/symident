@@ -3,6 +3,7 @@ variants of them built so that the directions they must have are known."""
 
 import copy
 import os
+import re
 import warnings
 
 import pytest
@@ -55,7 +56,7 @@ def test_a_preequilibration_rests_and_a_later_period_switches_by_events():
     assert m.equilibrate is True and m.inputs == ["k1_si_input"]
     assert "((3/10))+k1_si_input" in m.odes["A"] and m.odes["k1_si_input"] == "0"
     assert m.events == [
-        {"time": "0.0", "method": "replace", "cond": [0], "var": "k1_si_input", "value": "((4/5)) - ((3/10))"}
+        {"time": "0", "method": "replace", "cond": [0], "var": "k1_si_input", "value": "((4/5)) - ((3/10))"}
     ]
     assert m.reduce_cq is True and m.totals == {"total1": "A + B"}
     m = v2("0010")
@@ -152,7 +153,7 @@ def test_a_benchmark_model_is_read_and_its_directions_are_proven(name):
     r = detect(bench(name))
     assert r.info["rank_status"]["status"] == "proven"
     assert sorted(sorted(s.support) for s in r.symmetries) == BENCH[name]
-    assert all(s.type == "scaling" and s.level == "exact" for s in r.symmetries)
+    assert all(s["weights"] is not None and s.level == "exact" for s in r.symmetries)
 
 
 def test_time_switches_of_the_condition_table_become_step_states():
@@ -177,7 +178,7 @@ def test_a_rate_split_into_a_product_of_three_is_two_more_exact_scalings():
     r = detect(v)
     new = [s for s in r.symmetries if {"a_new", "b_new"} & set(s.support)]
     assert len(r.symmetries) == base + 2 == base + len(new)
-    assert all(s.type == "scaling" and s.level == "exact" and k in s.support for s in new)
+    assert all(s["weights"] is not None and s.level == "exact" and k in s.support for s in new)
 
 
 def test_a_rate_split_into_a_sum_is_one_more_direction_that_a_face_section_removes():
@@ -187,7 +188,7 @@ def test_a_rate_split_into_a_sum_is_one_more_direction_that_a_face_section_remov
     v.positive = m.positive + ["kd_new"]
     r = detect(v)
     new = [s for s in r.symmetries if "kd_new" in s.support]
-    assert len(new) == 1 and new[0].type == "general" and new[0].level in ("exact", "verified")
+    assert len(new) == 1 and new[0].weights is None and new[0].level in ("exact", "verified")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         red = r.reduce()
@@ -232,6 +233,26 @@ def test_a_switch_in_fixed_parameters_takes_its_value_per_experiment(tmp_path):
     (tmp_path / "p.yaml").write_text(y + "condition_files: [conditions.tsv]\nexperiment_files: [experiments.tsv]\n")
     m = si.read_petab(str(tmp_path / "p.yaml"))
     assert "piecewise" not in m.odes["x"] and [t["si_switch1"] for t in m.trafo] == ["1", "2"]
+
+
+def test_the_inputs_the_yaml_declares_stay_symbols_and_are_inputs_of_the_model(tmp_path):
+    import libsbml
+
+    def build(model):
+        _species(model)
+        for name, value in (("u", None), ("w", 5)):
+            p = model.createParameter()
+            p.setId(name), p.setConstant(True)
+            if value is not None:
+                p.setValue(value)
+        model.getReaction(0).getKineticLaw().setMath(libsbml.parseL3Formula("k*u*x*V + w"))
+
+    _problem(tmp_path, build)
+    y = (tmp_path / "p.yaml").read_text()
+    (tmp_path / "p.yaml").write_text(y + "symident: {known_inputs: [u], unknown_inputs: [w]}\n")
+    m = si.read_petab(str(tmp_path / "p.yaml"))
+    assert m.known_inputs == ["u"] and m.unknown_inputs == ["w"]
+    assert {"u", "w"} <= set(re.findall(r"[A-Za-z_]\w*", m.odes["x"]))
 
 
 def _conditions(tmp_path, rows):
@@ -492,3 +513,81 @@ def test_a_readout_at_rest_starts_from_the_values_of_its_condition(tmp_path):
     assert [str(t[tot]).replace(" ", "") for t in m.trafo] == ["(3)+(1)", "(5)+(1)"]
     r = detect(m)
     assert r.rank == 1 and [sorted(s.support) for s in r.symmetries] == [["kb", "kf"]]
+
+
+def _ligand_problem(tmp_path, synthesized):
+    """A v1 problem: a ligand L, 0 in the preequilibration and 1 after it, binds a receptor with basal activity; the
+    complex recruits an adaptor A, synthesized or not, and the recruited complex activates E; observed s*Ep and C."""
+    libsbml = pytest.importorskip("libsbml")
+    doc = libsbml.SBMLDocument(3, 2)
+    model = doc.createModel()
+    c = model.createCompartment()
+    c.setId("V"), c.setSize(1), c.setConstant(True)
+    est = ["ksyn", "kdeg", "kb", "kon", "kint", "kr", "kdis", "ka", "kd", "R0", "A0", "E0", "s"]
+    est += ["ksa"] if synthesized else []
+    for name in est + ["L"]:
+        p = model.createParameter()
+        p.setId(name), p.setValue(0 if name == "L" else 1), p.setConstant(True)
+    for sp, x0 in (("R", "R0"), ("C", None), ("A", "A0"), ("AC", None), ("E", "E0"), ("Ep", None)):
+        x = model.createSpecies()
+        x.setId(sp), x.setCompartment("V"), x.setHasOnlySubstanceUnits(False)
+        x.setBoundaryCondition(False), x.setConstant(False), x.setInitialConcentration(0)
+        if x0:
+            a = model.createInitialAssignment()
+            a.setSymbol(sp), a.setMath(libsbml.parseL3Formula(x0))
+    reactions = [
+        ([], ["R"], "ksyn"),
+        (["R"], [], "kdeg*R"),
+        (["R"], ["C"], "(kb + kon*L)*R"),
+        (["C"], [], "kint*C"),
+        (["A", "C"], ["AC"], "kr*A*C"),
+        (["AC"], ["A", "C"], "kdis*AC"),
+        (["AC"], [], "kint*AC"),
+        (["E"], ["Ep"], "ka*AC*E"),
+        (["Ep"], ["E"], "kd*Ep"),
+    ] + ([([], ["A"], "ksa")] if synthesized else [])
+    for i, (reac, prod, law) in enumerate(reactions):
+        r = model.createReaction()
+        r.setId(f"r{i}"), r.setReversible(False)
+        for s in reac:
+            ref = r.createReactant()
+            ref.setSpecies(s), ref.setStoichiometry(1), ref.setConstant(True)
+        for s in prod:
+            ref = r.createProduct()
+            ref.setSpecies(s), ref.setStoichiometry(1), ref.setConstant(True)
+        r.createKineticLaw().setMath(libsbml.parseL3Formula(law))
+    libsbml.writeSBMLToFile(doc, str(tmp_path / "model.xml"))
+    (tmp_path / "conditions.tsv").write_text("conditionId\tL\npre\t0\nsim\t1\n")
+    (tmp_path / "observables.tsv").write_text(
+        "observableId\tobservableFormula\tnoiseFormula\nact\ts*Ep\t1\ncomplex\tC\t1\n"
+    )
+    (tmp_path / "measurements.tsv").write_text(
+        "observableId\tpreequilibrationConditionId\tsimulationConditionId\ttime\tmeasurement\n"
+        "act\tpre\tsim\t1\t1\ncomplex\tpre\tsim\t1\t1\n"
+    )
+    (tmp_path / "parameters.tsv").write_text(
+        "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\n"
+        + "".join(f"{p}\tlog10\t0.1\t10\t1\t1\n" for p in est)
+    )
+    (tmp_path / "p.yaml").write_text(
+        "format_version: 1\nparameter_file: parameters.tsv\nproblems:\n"
+        "- condition_files: [conditions.tsv]\n  measurement_files: [measurements.tsv]\n"
+        "  observable_files: [observables.tsv]\n  sbml_files: [model.xml]\n"
+    )
+    return si.read_petab(str(tmp_path / "p.yaml"))
+
+
+@pytest.mark.parametrize("synthesized", [True, False])
+def test_a_ligand_switched_on_after_the_preequilibration_reaches_the_outputs(tmp_path, synthesized):
+    # the stimulus after the rest reaches the activation through the recruited complex; an adaptor that the basal
+    # activity drains without synthesis rests at zero, and the activation then stays off whatever the stimulus
+    m = _ligand_problem(tmp_path, synthesized)
+    assert m.equilibrate is True and m.inputs == ["L_si_input"]
+    r = detect(m)
+    assert r.info["rank_status"]["status"] in ("proven", "verified")
+    moved = sorted(sorted(s.support) for s in r.symmetries)
+    if synthesized:
+        assert r.rank == 11 and moved == [["E0", "s"]]
+    else:
+        assert r.rank == 5
+        assert moved == [["E0"], ["E0", "s"], ["ka"], ["kd"], ["kdis"], ["kr"]]

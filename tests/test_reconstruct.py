@@ -46,7 +46,7 @@ def quadratic_in(gen, k):
 def test_one_inhibitor_shift_wider_than_six(mode):
     m, kw = core(mode=mode)
     r = si.detect(m, reconstruct=True, cores=2, **kw)
-    gens = [s for s in r.symmetries if s.type == "general"]
+    gens = [s for s in r.symmetries if s["weights"] is None]
     assert len(gens) == 1 and gens[0].explicit
     assert r.dim - r.rank == len(r.symmetries) == 2
     assert len(gens[0].support) <= 7 and quadratic_in(gens[0].generator, "kinh")
@@ -58,7 +58,7 @@ def test_one_inhibitor_shift_wider_than_six(mode):
 def test_two_inhibitors_two_shifts(mode):
     m, kw = core(two=True, mode=mode)
     r = si.detect(m, reconstruct=True, cores=2, **kw)
-    gens = [s for s in r.symmetries if s.type == "general"]
+    gens = [s for s in r.symmetries if s["weights"] is None]
     assert len(gens) == 2 and all(g.explicit for g in gens)
     assert r.dim - r.rank == len(r.symmetries) == 4
     assert r.info["attempts"] == [] and r.info["errors"] == []
@@ -69,7 +69,7 @@ def test_two_inhibitors_two_shifts(mode):
 def test_inhibitor_without_basal_source_is_a_scaling(mode):
     m, kw = core(mode=mode, basal=False)
     r = si.detect(m, reconstruct=True, cores=2, **kw)
-    assert all(s.type == "scaling" and s.explicit for s in r.symmetries)
+    assert all(s["weights"] is not None and s.explicit for s in r.symmetries)
     assert r.dim - r.rank == len(r.symmetries) and r.info["rank_proven"] is not None
 
 
@@ -132,3 +132,33 @@ def test_a_constant_entry_lifts_from_the_primes_where_the_base_point_has_a_kerne
         ctrl={},
     )
     assert d["entry"].get("closed_form") and d["entry"]["vector"] == {"a": "-1", "b": "1"}
+
+
+def promoters(n=4):
+    """A factor x binding n promoters with the same kinetics, free, bound and modified, each driving a
+    separate product; the starts of the promoters are parameters."""
+    odes = {
+        "x": "bx - dx*x - kon*x*("
+        + "+".join(f"P{i}" for i in range(n))
+        + ")"
+        + "".join(f" + koff*C{i} + koff2*D{i}" for i in range(n))
+    }
+    obs, trafo = {"yx": "x"}, {"x": "x0"}
+    for i in range(n):
+        odes[f"P{i}"] = f"koff*C{i} + koff2*D{i} - kon*x*P{i}"
+        odes[f"C{i}"] = f"kon*x*P{i} - koff*C{i} - kp*x*C{i} + kd*D{i}"
+        odes[f"D{i}"] = f"kp*x*C{i} - kd*D{i} - koff2*D{i}"
+        odes[f"Y{i}"] = f"s{i}*(C{i} + D{i}) - d*Y{i}"
+        obs[f"y{i}"] = f"Y{i}"
+        trafo.update({f"P{i}": f"p{i}", f"C{i}": f"c{i}", f"D{i}": f"e{i}", f"Y{i}": "0"})
+    return si.Model(odes, obs, trafo=trafo)
+
+
+def test_promoter_starts_by_cofactors():
+    r = si.detect(promoters(), reconstruct=True, cores=2)
+    gens = [s for s in r.symmetries if s["weights"] is None]
+    assert len(gens) == 1 and gens[0].level == "exact"
+    g = gens[0].generator
+    assert len(gens[0].support) == 16
+    num = spy.factor(spy.sympify(g["s0"].replace("^", "**")) / spy.Symbol("s0"))
+    assert spy.Poly(num, *[spy.Symbol(f"{a}{i}") for a in "pce" for i in range(1, 4)]).total_degree() == 3

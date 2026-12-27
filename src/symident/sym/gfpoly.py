@@ -6,14 +6,15 @@ from sympy.polys import galoistools as _gft
 from sympy.polys.domains import ZZ as _ZZ
 
 from .. import session
-from ..errors import SYMPY_FAILS, swallow, sympy_fail
+from ..errors import ROUTE_FAILS, SYMPY_FAILS, swallow, sympy_fail
 from .modp import _eval_terms, _poly_terms
 
 _LINSOLVE_OPS_CAP = 2000  # bail to the numeric solver past this elimination size
+_CANCEL_OPS_CAP = 4000  # the same for a quotient to be canceled: a gcd in many symbols
 
 
 def _linear_solution(polys, solve_states):
-    """{state: expr} solving polys = 0 by linear elimination, or None if coupled or past the cap."""
+    """{state: expr} solving polys = 0 by linear elimination, or None if the system is coupled or exceeds the cap."""
     rem_set = set(solve_states)
     rem_p = [spy.sympify(pl) for pl in polys]
     elim = []
@@ -34,7 +35,10 @@ def _linear_solution(polys, solve_states):
                 a = pv.nth(1)
                 if (a.free_symbols & rem_set) or a.is_zero:
                     continue
-                picked = (v, spy.cancel(-pv.nth(0) / a))
+                quot = -pv.nth(0) / a
+                if quot.count_ops() > _CANCEL_OPS_CAP:
+                    return None
+                picked = (v, spy.cancel(quot))
                 break
             if picked is None:
                 continue
@@ -53,7 +57,10 @@ def _linear_solution(polys, solve_states):
         return None
     sol = {}
     for v, expr in reversed(elim):
-        sol[v] = spy.cancel(expr.subs(sol))
+        quot = expr.subs(sol)
+        if quot.count_ops() > _CANCEL_OPS_CAP:
+            return None
+        sol[v] = spy.cancel(quot)
     return sol
 
 
@@ -168,7 +175,7 @@ def _dp_value(d, vals, p):
 
 
 def _reduce_system(dps, nv, p):
-    """(plan, sinks, resid, core) after peeling outputs and linear pivots, None past the cap."""
+    """(plan, sinks, resid, core) after the elimination of output states and linear pivots, None beyond the cap."""
     dps = [dict(d) for d in dps]
     alive = [j for j in range(len(dps)) if dps[j]]
     rem = set(range(nv))
@@ -351,7 +358,7 @@ def _bi_at_u(P, a, p):
 
 
 def _core_candidates(resid, core, p):
-    """Candidate values of the core states aligned with `core`, None for more than two states."""
+    """Candidate values of the core states aligned with `core`, None for more than two core states."""
     if not core:
         return [()] if not resid else []
     if len(core) > 2 or len(resid) != len(core):
@@ -416,7 +423,7 @@ def _solve_states_reduced(dps, solve_states, p, on_branch=None, accept=None):
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "resultant core")
         return None
     if cands is None:
@@ -453,7 +460,7 @@ def _solve_states_reduced(dps, solve_states, p, on_branch=None, accept=None):
 
 
 def note_branch(states):
-    """Record that the resting states have several interior roots modulo p and the first is taken."""
+    """Record that the resting states have several interior roots modulo p, of which the first is selected."""
     from .. import session
 
     session.note(

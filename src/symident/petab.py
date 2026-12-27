@@ -16,7 +16,7 @@ _ROOT_TRIGGER = re.compile(r"^\s*\(?\s*(.+?)\s*(>=|>|<=|<)\s*(.+?)\s*\)?\s*$")
 
 
 class PEtabError(ValueError):
-    """A PEtab problem or SBML model that the reader does not support."""
+    """Raised for a PEtab problem or SBML model that the reader does not support."""
 
 
 def _need(module):
@@ -43,7 +43,7 @@ def _near_zero(text, rel=1e-12):
 
 
 def _readable(name):
-    """Whether the expression language reads `name` as one symbol other than the clock."""
+    """Whether the expression language parses `name` as one symbol other than the clock."""
     try:
         return name != "time" and tokens(name) == [("sym", name)]
     except InapplicableError:
@@ -51,7 +51,7 @@ def _readable(name):
 
 
 def _renames(ids):
-    """A readable name for each of `ids` that the expression language cannot read, clear of all of `ids`."""
+    """A valid name for each of `ids` that the expression language cannot parse, distinct from all of `ids`."""
     taken, out = set(ids), {}
     for i in dict.fromkeys(ids):
         if _readable(i):
@@ -65,7 +65,7 @@ def _renames(ids):
 
 
 def _renamed(text, renames):
-    """`text` with each id of `renames` replaced on identifier boundaries."""
+    """`text` with each id of `renames` replaced at identifier boundaries."""
     if not renames or not text:
         return text
     pat = "|".join(map(re.escape, sorted(renames, key=len, reverse=True)))
@@ -73,7 +73,7 @@ def _renamed(text, renames):
 
 
 def _table_ids(tabs):
-    """The ids of the PEtab tables that formulas and condition targets name."""
+    """The ids of the PEtab tables that are referenced by formulas and condition targets."""
     ids = [r.get("parameterId", "") for r in tabs.get("parameters") or []]
     ids += [r.get("petabEntityId", "") for r in tabs.get("mapping") or []]
     for r in tabs.get("conditions") or []:
@@ -145,7 +145,8 @@ def _formula(libsbml, ast):
 
 
 def _rename_sbml(libsbml, doc, names):
-    """Rename the SBML ids that the expression language cannot read, at the ids and every reference; returns the map."""
+    """Rename the SBML ids that the expression language cannot parse, at the definitions and all references; return
+    the map."""
     els = doc.getListOfAllElements()
     els = [els.get(i) for i in range(els.getSize())]
     ids = [e.getId() for e in els if e.isSetId() and e.getTypeCode() != libsbml.SBML_UNIT_DEFINITION]
@@ -159,7 +160,8 @@ def _rename_sbml(libsbml, doc, names):
 
 
 def read_sbml(path, names=()):
-    """The odes, initial values, values, events and rules of an SBML model; unreadable ids, also of `names`, renamed."""
+    """The odes, initial values, values, events and rules of an SBML model; invalid ids, also of `names`, are
+    renamed."""
     libsbml = _need("libsbml")
     doc = libsbml.SBMLReader().readSBML(str(path))
     fatal = [
@@ -297,8 +299,8 @@ def read_sbml(path, names=()):
 
 
 def rescaled(new, conc):
-    """The assignments `new` with each concentration in a compartment it resizes kept at the amount of the species,
-    concentrations first, so that every value reads the state before the assignment."""
+    """The assignments `new` such that each concentration in a resized compartment preserves the amount of the
+    species, concentrations first, so that every value is computed from the state before the assignment."""
     vols = set(conc.values())
     out = [(x, v) for x, v in new.items() if x not in vols]
     out += [(x, f"({x})*({c})/({new[c]})") for x, c in conc.items() if c in new and x not in new]
@@ -316,7 +318,8 @@ def _time_derivative(expr):
 
 
 def _network(sb, rates, value):
-    """Species, stoichiometry, rates and volumes of the moving species, or None for a non-numeric volume ratio."""
+    """The network {species, stoichiometry, rates} of the species that change, None without one or for a non-numeric
+    volume ratio."""
     import sympy as spy
 
     sp = sb["moving"]
@@ -349,7 +352,7 @@ def _network(sb, rates, value):
 
 
 def _calls(text, name):
-    """The calls of `name` in `text` that hold no call of it, as (start, end, arguments)."""
+    """The calls of `name` in `text` that contain no nested call of it, as (start, end, arguments)."""
     out = []
     for m in re.finditer(rf"(?<![A-Za-z0-9_.]){name}\s*\(", text):
         depth, args, cur = 0, [], m.end()
@@ -387,7 +390,8 @@ def _piecewise_value(args, table):
 
 
 def _parameter_switches(exprs, states, trafos):
-    """Each parameter switch that every condition decides as a parameter per condition: the new `exprs`, the values."""
+    """Each parameter switch decided in every condition, represented by a parameter per condition: the new `exprs`,
+    the values, {text: name}."""
     found, found_vals, out = {}, {}, dict(exprs)
     for k in list(out):
         while True:
@@ -411,7 +415,8 @@ def _parameter_switches(exprs, states, trafos):
 
 
 def _time_switches(odes, states, values):
-    """Each switch in time with a switching time per condition as an event-set step state: the new `odes`, the times."""
+    """Each switch in time with a switching time per condition, represented by a step state set by an event: the new
+    `odes`, the times, {text: replacement}."""
     import sympy as spy
 
     from .sym.parse import model_sympify
@@ -431,6 +436,7 @@ def _time_switches(odes, states, values):
                 for tr in values:
                     num = {spy.Symbol(x): model_sympify(v) for x, v in tr.items() if spy.Symbol(x) in g.free_symbols}
                     sl, T = slope.xreplace(num), (-rest / slope).xreplace(num)
+                    T = spy.Rational(str(T)) if T.is_Float else T
                     if not (sl.is_number and sl != 0 and T.is_Rational):
                         raise ValueError
                     at.append((T, bool(rel.func(sl * (T + 1) + rest.xreplace(num), 0))))
@@ -463,7 +469,7 @@ def _zero(expr):
 
 
 def _inline(exprs, assign):
-    """`exprs` (a dict) with the assignment rules substituted until none is left."""
+    """`exprs` (a dict) with the assignment rules substituted until none remains."""
     out = dict(exprs)
     for _ in range(len(assign) + 1):
         new = {k: _sub(v, assign) for k, v in out.items()}
@@ -510,11 +516,18 @@ def _problem(path):
     if not files["model"]:
         raise PEtabError("the problem names no SBML model")
     tabs = {k: _tables(base, v) for k, v in files.items() if k != "model"}
+    extra = y.get("symident") or {}
+    keys = ("known_inputs", "unknown_inputs")
+    lists = isinstance(extra, dict) and all(isinstance(v or [], list) for v in extra.values())
+    if not lists or set(extra) - set(keys):
+        raise PEtabError("the key `symident` of the YAML file holds lists `known_inputs` and `unknown_inputs`")
+    tabs["inputs"] = {k: [str(u) for u in extra.get(k) or []] for k in keys}
     return version, os.path.join(base, files["model"]), tabs
 
 
 def _periods_v1(tabs):
-    """Experiments as {name: [(start, {target: value}), ...]} from the v1 condition table."""
+    """(experiments {name: [(start, {target: value}), ...]}, the experiment of each measurement row) from the v1
+    condition table."""
     cond = {
         r["conditionId"]: {k: v for k, v in r.items() if k not in ("conditionId", "conditionName")}
         for r in tabs["conditions"]
@@ -541,7 +554,7 @@ def _at_inf(t):
 
 def _resting(exps, of_row, rows, is_state):
     """`exps` with each experiment that starts without a preequilibration, in one period, and whose measurements are
-    all at t = inf read at rest under the condition of that period, when every other experiment starts with a
+    all at t = inf evaluated at rest under the condition of that period, when every other experiment starts with a
     preequilibration; and the names of those experiments."""
     times = {}
     for r, e in zip(rows, of_row):
@@ -571,7 +584,8 @@ def _resting(exps, of_row, rows, is_state):
 
 
 def _periods_v2(tabs):
-    """Experiments as {name: [(start, {target: value}), ...]} from the v2 experiment table."""
+    """(experiments {name: [(start, {target: value}), ...]}, the experiment of each measurement row) from the v2
+    experiment table."""
     cond = {}
     for r in tabs["conditions"]:
         cond.setdefault(r["conditionId"], {})[r["targetId"]] = r["targetValue"]
@@ -589,7 +603,7 @@ def _periods_v2(tabs):
 
 
 def _drop_species(net, values):
-    """The network `net` without the species of `values`, their values substituted in the rates."""
+    """The network `net` without the species of `values`, whose values are substituted in the rates."""
     cols = [j for j, x in enumerate(net["species"]) if x not in values]
     return dict(
         net,
@@ -600,7 +614,7 @@ def _drop_species(net, values):
 
 
 def _retotal(net, trafos, starts):
-    """The conserved totals of `net`, with the value of each total at the start entered in the trafos."""
+    """The conserved totals of `net`; the value of each total at the start is entered in the trafos."""
     from .detection.cq import conserved_totals
 
     totals = conserved_totals(net["stoichiometry"], net["species"]) or None
@@ -610,7 +624,7 @@ def _retotal(net, trafos, starts):
 
 
 def read_petab(path):
-    r"""A :class:`Model` from a PEtab problem.
+    r"""Construct a :class:`Model` from a PEtab problem.
 
     Parameters
     ----------
@@ -620,67 +634,73 @@ def read_petab(path):
     Returns
     -------
     Model
-        One condition per experiment (v1: per pair of preequilibration and simulation
-        condition) with measurements. The estimated parameters stay symbols; every other
-        parameter takes the nominal or SBML value. ``Model.equilibrate`` is set when every
-        experiment starts with a preequilibration or is a readout at rest, and
-        ``Model.reduce_cq`` when the preequilibrated network has conserved totals.
-        ``Model.positive`` holds the estimated parameters of the model on a log scale or with a
-        positive lower bound. ``m.petab`` lists the experiments, the estimated parameters, the
-        fixed values, the renamed ids, under ``without_effect`` the estimated parameters that no
-        remaining term holds and under ``at_rest`` the experiments read at rest.
+        One condition per experiment (v1: per pair of preequilibration and simulation condition)
+        with measurements. The estimated parameters remain symbols; every other parameter is set to
+        the nominal or SBML value. ``Model.equilibrate`` is set when every experiment starts with a
+        preequilibration or is a readout at rest, and ``Model.reduce_cq`` when the preequilibrated
+        network has conserved totals. ``Model.positive`` contains the estimated parameters of the
+        model on a log scale or with a positive lower bound. ``m.petab`` lists the experiments, the
+        estimated parameters, the fixed values, the renamed ids, under ``without_effect`` the
+        estimated parameters that occur in no remaining term, and under ``at_rest`` the experiments
+        read at rest.
 
     Raises
     ------
     PEtabError
-        For an SBML or PEtab feature without a counterpart in the model language: algebraic
-        rules, delays, fast reactions, variable stoichiometry, a volume that depends on species,
-        event triggers other than a time or one comparison, and preequilibration in some
-        experiments only; and for a problem the reader cannot map, such as several
-        subproblems, a fixed parameter without nominal value or an unknown condition target.
+        For an SBML or PEtab feature without a counterpart in the model language: algebraic rules,
+        delays, fast reactions, variable stoichiometry, a volume that depends on species, event
+        triggers other than a time or one comparison, and preequilibration in some experiments only;
+        and for a problem that cannot be mapped to a model, such as several subproblems, a fixed
+        parameter without nominal value or an unknown condition target.
 
     Warns
     -----
     UserWarning
-        For estimated parameters without effect on the model: every term that holds them
-        vanishes in every experiment.
+        For estimated parameters without effect on the model: every term that contains them vanishes
+        in every experiment. For experiments at :math:`t = \infty` that are treated as trajectories.
 
     Notes
     -----
-    An id that the expression language cannot read, one with a leading underscore or one that
-    names a constant such as ``pi``, gets an ``X`` in front or an ``_`` behind, in the model and
-    in every table; ``m.petab["renamed"]`` maps the ids of the problem to the new names. The time
-    of an SBML event takes the values of the event parameters in each experiment.
+    An id that is not valid in the expression language, that is, one with a leading underscore or
+    one that names a constant such as ``pi``, is prefixed with ``X`` or suffixed with ``_``, in the
+    model and in every table; ``m.petab["renamed"]`` maps the ids of the problem to the new names.
+    The time of an SBML event is evaluated with the values of the event parameters in each
+    experiment.
 
-    A volume that a rate rule changes is a state, one that an assignment rule in time and
-    parameters gives enters with the time derivative of the volume, and a concentration in either is
-    diluted by :math:`-[x] \dot V / V`. A volume that an event or a period resets keeps the amount
-    of every species in it that the reset does not set. The noise model does not enter, nor
-    does a log transformation of an observable. A placeholder of an observable takes the
-    override from the measurement table; one observable measured with several overrides in an
-    experiment becomes one observable per override. A parameter that a later period changes
-    becomes the value at the start plus an input, zero at rest, that an event at the start of
-    the period sets; where every period sets the value the parameter already has, there is no
-    input. A species target of a period after the first is an event. A switch
-    between two expressions at a time that every experiment fixes becomes a step state, off
-    during a preequilibration, that an event switches on at that time or at the start.
+    A volume changed by a rate rule is a state, a volume defined by an assignment rule in time and
+    parameters enters with the time derivative of the volume, and a concentration in either is
+    diluted by :math:`-[x] \dot V / V`. When an event or a period resets a volume, the amount of
+    every species in it that is not set by the reset is preserved. The noise model and a log
+    transformation of an observable are not taken into account. A placeholder of an observable is
+    replaced by the override from the measurement table; one observable measured with several
+    overrides in an experiment becomes one observable per override. A parameter changed by a later
+    period is represented by the value at the start plus an input, zero at rest, which is set by an
+    event at the start of the period; no input is introduced where every period sets the value that
+    the parameter already has. A species target of a period after the first is represented by an
+    event. A switch between two expressions at a time fixed by every experiment is represented by a
+    step state, which is off during a preequilibration and is switched on by an event at that time
+    or at the start.
 
     An experiment in one period without a preequilibration whose measurements are all at time
-    ``inf`` is a readout at rest: the system starts from the values of the condition, rests
-    under that condition, and only the resting values of the observables enter. The reading
-    assumes that a resting state exists and is the one the experiment reaches. An experiment
-    with a finite measurement time is a trajectory; so is every experiment when one
-    of them starts without a preequilibration and is not a readout at rest, with a warning,
-    since all conditions start alike.
+    ``inf`` is a readout at rest: the system starts from the values of the condition, rests under
+    that condition, and only the resting values of the observables are used. This interpretation
+    assumes that a resting state exists and is the one reached by the experiment. An experiment with
+    a finite measurement time is a trajectory; all experiments are treated as trajectories, with a
+    warning, when one of them starts without a preequilibration and is not a readout at rest, since
+    all conditions have the same type of start.
 
-    A parameter value that names another parameter, such as an initial assignment, takes the
-    value of that parameter in each experiment. States that start at 0 in every experiment,
-    that no event sets and whose rates vanish where all of them are 0 leave the model.
+    A parameter value that refers to another parameter, such as an initial assignment, is replaced
+    by the value of that parameter in each experiment. States that start at 0 in every experiment,
+    that are not set by an event and whose rates vanish where all of them are 0 are removed from the
+    model.
     """
     from .api import Model
+    from .detection.inputs import exact_inputs
 
     version, sbml, tabs = _problem(path)
+    declared = tabs.pop("inputs")
     sb = read_sbml(sbml, _table_ids(tabs))
+    declared = {k: [sb["renamed"].get(u, u) for u in v] for k, v in declared.items()}
     tabs = {
         k: [{_renamed(a, sb["renamed"]): _renamed(b, sb["renamed"]) for a, b in r.items()} for r in rows]
         for k, rows in tabs.items()
@@ -701,6 +721,12 @@ def read_petab(path):
         }
     )
     value.update({p: p for p in estimated})
+    # a declared input is a symbol whatever value the model or the tables give it
+    as_input = {u for v in declared.values() for u in v}
+    for u in as_input:
+        if u in estimated:
+            raise PEtabError(f"the input {u} is an estimated parameter")
+        value.pop(u, None)
     if any(v in ("", None) for v in value.values()):
         raise PEtabError(
             "a fixed parameter has no nominal value: " + ", ".join(k for k, v in value.items() if v in ("", None))
@@ -943,24 +969,35 @@ def read_petab(path):
     )
     positive = [p for p in positive if p in outer]
     one = len(names) == 1
-    if net is not None:
-        net = dict(net, stoichiometry=[[float(c) for c in r] for r in net["stoichiometry"]])
     if totals:
         from .detection.cq import exact_totals
 
         totals = exact_totals(totals, odes)
+    # the tables write numbers as decimals; the model holds the fractions they denote
+    exact = exact_inputs(
+        dict(
+            odes=odes,
+            observables=observables[0] if one else observables,
+            trafo=trafos[0] if one else trafos,
+            events=events or None,
+            totals=totals,
+            reactions=net,
+        )
+    )
     m = Model(
-        odes,
-        observables[0] if one else observables,
-        trafo=trafos[0] if one else trafos,
+        exact["odes"],
+        exact["observables"],
+        trafo=exact["trafo"],
         conditions=None if one else {"rows": names, "cols": {}},
-        events=events or None,
+        events=exact["events"],
         inputs=inputs,
-        totals=totals,
-        reactions=net,
+        totals=exact["totals"],
+        reactions=exact["reactions"],
         equilibrate=all(pre),
         positive=positive,
         reduce_cq=bool(totals),
+        known_inputs=declared["known_inputs"],
+        unknown_inputs=declared["unknown_inputs"],
     )
     # an estimated parameter that only terms vanishing in every experiment hold has no effect on the output; an
     # identity entry k = k of a trafo holds no term

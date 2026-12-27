@@ -8,6 +8,7 @@ import sympy as spy
 from ..errors import InapplicableError
 from ..rexpr import tokens
 from .domain import declared, is_positive
+from .factor import factor_list
 from .parse import model_function, to_r
 
 _SWITCHY = re.compile(r"\b(piecewise|ifelse|Heaviside|max|min|pmax|pmin)\s*\(|[<>!&|=]")
@@ -94,7 +95,7 @@ class Switches:
         return e.xreplace(rep)
 
     def sign_of(self, e):
-        """+1, -1 or 0 when the declared signs decide the sign of e, else None."""
+        """+1, -1 or 0 if the declared signs determine the sign of e, else None."""
         e = spy.sympify(e)
         a = self._assume(e)
         if a.is_zero:
@@ -111,7 +112,7 @@ class Switches:
         return None
 
     def match(self, p):
-        """(j, +1) when p is the switching function g_j, (j, -1) for -g_j, else None."""
+        """(j, +1) if p is the switching function g_j, (j, -1) for -g_j, else None."""
         p = spy.sympify(p).xreplace(self.consts)
         for j, q in enumerate(self.funcs):
             if spy.expand(q - p) == 0:
@@ -135,12 +136,12 @@ class Switches:
         return 1 - h if flip else h
 
     def factored(self, e):
-        """(sign, factors): e has the sign of sign times the product of the odd factors whose sign is undecided."""
+        """(sign, factors): the sign of e is that of sign times the product of the odd factors with undecided sign."""
         num, den = spy.fraction(spy.together(e))
         sgn, parts = 1, []
         for q in (num, den):
             try:
-                c, facs = spy.factor_list(q)
+                c, facs = factor_list(q)
             except (spy.PolynomialError, NotImplementedError, TypeError):
                 c, facs = 1, [(q, 1)]
             sgn *= 1 if spy.sympify(c) > 0 else -1
@@ -241,12 +242,12 @@ class Switches:
         return spy.Function(name)(*args) if fn is None else fn(*args)
 
     def parse(self, text):
-        """The expression with the switches written in the indicators."""
+        """The parsed expression with the switches expressed in the indicators."""
         return spy.sympify(_val(_Reader(str(text), self).expr())).xreplace(self.consts)
 
 
 class _Reader:
-    """Precedence parser over the R tokens of one expression."""
+    """Precedence parser for the R tokens of one expression."""
 
     def __init__(self, text, sw):
         self.toks = tokens(text)
@@ -306,7 +307,7 @@ class _Reader:
 
 
 def _plain(text):
-    """A side of a comparison as a sympy expression; it may hold no switch."""
+    """A side of a comparison as a sympy expression; switches are not allowed."""
     sw = Switches(False)
     e = sw.parse(text)
     if sw.funcs:
@@ -354,7 +355,7 @@ class Hybrid:
         return [str(h) for h in self.sw.ind]
 
     def text(self, j, side):
-        """The side of surface j as a comparison."""
+        """The given side of surface j as a comparison."""
         return f"{to_str(self.sw.funcs[j].xreplace(BACK))} {'>' if side > 0 else '<'} 0"
 
     def surface(self, j):
@@ -363,7 +364,8 @@ class Hybrid:
 
 
 def hybrid_model(f, g, positive, events=None, inputs=(), taken=()):
-    """None without a switch or root event, {'hybrid': False, 'f', 'g'} if the signs decide all, else a Hybrid."""
+    """None without a switch or root event or if only abs() and sign() occur and the signs decide them,
+    {'hybrid': False, 'f', 'g'} if the signs decide every switch, else a Hybrid."""
     obs_list = isinstance(g, (list, tuple))
     gl = [dict(x or {}) for x in g] if obs_list else [dict(g or {})]
     events = list(events or [])

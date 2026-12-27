@@ -175,7 +175,7 @@ def test_reconstruct_exact_scaling():
     scal = [d for d in res.symmetries if {"A", "B", "alpha"} <= set(d["generator"] or {})]
     assert len(scal) >= 1
     d = scal[0]
-    assert d["type"] == "scaling"
+    assert d["weights"] is not None
     w = {k: int(v) for k, v in d["weights"].items()}
     assert w["A"] == w["B"]
     assert w["alpha"] == -w["A"]
@@ -187,7 +187,7 @@ def test_closed_form_and_support_verdicts_agree():
     assert ana.rank == sup.rank
     assert ana.dim == sup.dim
     # without reconstruct only the scalings come in closed form
-    general = [d for d in sup.symmetries if d["type"] != "scaling"]
+    general = [d for d in sup.symmetries if d["weights"] is None]
     assert not any(d["explicit"] for d in general)
 
 
@@ -405,6 +405,44 @@ def test_a_reversible_net_rate_drains_neither_side():
     assert res.rank == 1 and [sorted(d["support"]) for d in res.symmetries] == [["kb", "kf"]]
 
 
+def test_a_product_that_only_accumulates_leaves_no_nonnegative_rest():
+    from symident.detection.cq import no_nonnegative_rest
+
+    def two_substrates(*extra):
+        return network(
+            ("", "S", "ks"),
+            ("S", "", "kd*S"),
+            ("", "R", "kr"),
+            ("R", "", "ke*R"),
+            ("E + S", "C", "kon*E*S"),
+            ("C", "E + S", "koff*C"),
+            ("C", "E + P", "kc*C"),
+            ("E + R", "D", "kon*E*R"),
+            ("D", "E + R", "koff*D"),
+            ("D", "E + P", "kc*D"),
+            *extra,
+        )
+
+    rx = two_substrates()
+    args = (rx["stoichiometry"], rx["species"], rx["rates"], [], {"T": "E + C + D"}, {"T": "T"})
+    assert no_nonnegative_rest(*args, True)
+    # without a positive total the enzyme may rest at zero
+    assert not no_nonnegative_rest(*args, {"ks", "kd", "kr", "ke", "kon", "koff", "kc"})
+    rx = two_substrates(("P", "", "kp*P"))
+    assert not no_nonnegative_rest(rx["stoichiometry"], rx["species"], rx["rates"], [], {"T": "E + C + D"}, {}, True)
+
+
+def test_a_trafo_value_of_unknown_sign_leaves_the_nonnegative_rest_open():
+    from symident.detection.cq import no_nonnegative_rest
+
+    rx = network(("", "x", "k1"), ("", "x", "k2*y"), ("", "y", "k4"), ("y", "", "k5*y"))
+    args = (rx["stoichiometry"], rx["species"], rx["rates"], [], {})
+    assert no_nonnegative_rest(*args, {"k1": "a"}, True)
+    # log(a) is negative for a < 1, where the inflows of x balance
+    assert not no_nonnegative_rest(*args, {"k1": "log(a)"}, True)
+    assert not no_nonnegative_rest(*args, {"k1": "cos(a)"}, True)
+
+
 def test_a_drained_reaction_with_several_reactants_forces_no_zero():
     from symident.detection.core import _ode_zeros
 
@@ -447,18 +485,18 @@ def test_an_event_scaling_is_an_exact_scaling_without_reconstruct():
     m = si.Model({"x": "-k*x"}, {"y": "s*x"}, events=[event("x", "tau", "x/2 + d2")])
     (s,) = si.detect(m).symmetries
     w = {k: int(v) for k, v in s.weights.items()}
-    assert s.type == "scaling" and s.level == "exact"
+    assert s["weights"] is not None and s.level == "exact"
     assert w in ({"d2": 1, "s": -1, "x": 1}, {"d2": -1, "s": 1, "x": -1})
 
 
-def test_a_peeled_scaling_is_exact_only_when_the_whole_model_proves_it(monkeypatch):
-    import symident.detection.observability.analysis as an
-
-    monkeypatch.setattr(an, "exact_scaling_set", lambda multi, fixed: [])
-    # with the proofs by lifts off, only the scalings of the whole model make a peeled scaling exact
+def test_a_peeled_scaling_is_exact_only_when_the_whole_model_proves_it():
+    # with the proofs by lifts off, only the scalings of the whole model make a peeled scaling exact; their search
+    # misses a scaling inside a root of a sum
     with si.switches(NOFIELDS=True):
         (s,) = si.detect(si.Model({"x": "-k*x"}, {"y": "s*x"})).symmetries
-    assert s.type == "scaling" and s.level != "exact"
+        assert s["weights"] is not None and s.level == "exact"
+        (s,) = si.detect(si.Model({"x": "-k*sqrt(x^2 + c^2)"}, {"y": "s*x"})).symmetries
+    assert s["weights"] is not None and s.level != "exact"
 
 
 def test_condition_zero_state_held_at_zero():
@@ -556,13 +594,13 @@ def test_scalings_peeled_past_interpolation_cap():
     assert res.dim == 8
     assert res.rank == 2
     assert len(res.symmetries) == 6
-    assert all(d["type"] == "scaling" and d["explicit"] for d in res.symmetries)
+    assert all(d["weights"] is not None and d["explicit"] for d in res.symmetries)
     # each scaling leaves the product s*a*b*c*d*e*x invariant
     factors = ["s", "a", "b", "c", "d", "e", "x"]
     for d in res.symmetries:
         assert abs(sum(float(sym(d["weights"].get(k, 0))) for k in factors)) < 1e-9
     sup = detect(f, g)
-    assert all(d["type"] == "scaling" and d["generator"] is not None for d in sup.symmetries)
+    assert all(d["weights"] is not None and d["generator"] is not None for d in sup.symmetries)
     assert len(sup.symmetries) == 6
 
 
@@ -572,13 +610,13 @@ def test_two_moieties_scaling_and_general():
     assert res.rank == 6
     assert res.dim == 9
     assert len(res.symmetries) == 3
-    types = [d["type"] for d in res.symmetries]
+    types = ["scaling" if d["weights"] is not None else "general" for d in res.symmetries]
     assert types.count("scaling") == 1
     assert types.count("general") == 2
     assert all(d["explicit"] for d in res.symmetries)
     # each conserved direction shifts B_i along the total A_i + B_i
     for d in res.symmetries:
-        if d["type"] != "general":
+        if d["weights"] is not None:
             continue
         b = [k for k in d["generator"] if k in ("B1", "B2")]
         assert b
@@ -612,7 +650,7 @@ def test_equilibrate_free_hill_exponent():
     assert len(r2.symmetries) == 1
     d2 = r2.symmetries[0]
     assert d2["explicit"] is True
-    assert d2["type"] == "scaling"
+    assert d2["weights"] is not None
     assert "q" not in d2["support"]
     assert expr_equal(d2["weights"]["dp"], "1 - q")
     assert expr_equal(d2["weights"]["kpr"], "1")
@@ -1032,10 +1070,70 @@ def test_toric_peel_hill_weight():
         conditions=grid(["ctrl", "stim"], var_u=[0, 1]),
         reconstruct=True,
     )
-    hill = [d for d in r.symmetries if d["type"] == "scaling" and "kinh" in (d["generator"] or {})]
+    hill = [d for d in r.symmetries if d["weights"] is not None and "kinh" in (d["generator"] or {})]
     assert len(hill) == 1
     assert hill[0]["explicit"] is True
     assert expr_equal(hill[0]["weights"]["kinh"], "-nhill")
+
+
+def test_equilibrate_parameter_power_read_off_at_base_point():
+    # the base point keeps the recast powers the resting balances read, so the kernel evaluates there and the
+    # read-off at the base point closes the curved direction
+    r = detect(
+        {"p": "kin*u - dp*p + kp", "r": "rl*(rb + re*c^n*p)/(1 + ki*w) - d*r", "w": "kw*r - dw*w", "u": "0"},
+        {"y1": "s*r", "y2": "p"},
+        equilibrate=True,
+        inputs=["u"],
+        events=[event("u", -1, "1", "replace")],
+        conditions=grid(["A", "B"], rl=["1", "relto"], s=["sA", "sB"], kin=["kin", "kin*kB"]),
+        reconstruct=True,
+    )
+    curved = [d for d in r.symmetries if d["weights"] is None]
+    assert len(curved) == 1
+    assert curved[0]["level"] == "exact"
+    assert curved[0]["route"].startswith("read-off")
+
+
+def test_equilibrate_hill_scaling_exact_on_every_condition():
+    # a scaling with a free exponent as weight, the recast power and the logarithm included, is proven on the
+    # tape of every resting condition
+    r = detect(
+        {"p": "kpr/(1+kinh*p^nhill) - dp*p + kin*u", "u": "0"},
+        {"y": "s*p"},
+        equilibrate=True,
+        inputs=["u"],
+        events=[event("u", -1, "1", "replace")],
+        conditions=grid(["A", "B"], kin=["kin1", "kin2"]),
+        reconstruct=True,
+    )
+    assert len(r.symmetries) == 1
+    assert r.symmetries[0]["level"] == "exact"
+    assert r.info["rank_status"]["status"] == "proven"
+
+
+def test_equilibrate_condition_scaling_with_exponent_weights_exact():
+    # a scaling whose weights are rational in fixed exponents and whose state weights differ between the resting
+    # conditions is proven on every condition, so the rank is proven
+    r = detect(
+        {"x": "kin*u - d*x + kp", "r": "rl*(rb + re*x^nn) - dr*r", "u": "0"},
+        {"y1": "s*r", "y2": "sx*x"},
+        equilibrate=True,
+        inputs=["u"],
+        events=[event("u", -1, "1", "replace")],
+        conditions=grid(
+            ["A", "B"],
+            nn=["n", "n*rn"],
+            rl=["1", "relto"],
+            kin=["kin", "kin*kB"],
+            kp=["kpA", "kpB"],
+            s=["sA", "sB"],
+            sx=["sxA", "sxB"],
+        ),
+        reconstruct=True,
+    )
+    assert len(r.symmetries) == 3
+    assert all(d["level"] == "exact" for d in r.symmetries)
+    assert r.info["rank_status"]["status"] == "proven"
 
 
 def test_constant_shift_degree_zero():
@@ -1043,7 +1141,7 @@ def test_constant_shift_degree_zero():
     r = detect({"A": "-k1*A + k2*B", "B": "k1*A - k2*B"}, {"y": "A + B"}, reconstruct=True)
     ab = [d for d in r.symmetries if {"A", "B"} <= set(d["generator"] or {})]
     assert len(ab) >= 1
-    assert ab[0]["type"] == "general"
+    assert ab[0]["weights"] is None
     assert int(ab[0]["degree"]) == 0
     assert expr_equal(ab[0]["generator"]["A"], "1")
     assert expr_equal(ab[0]["generator"]["B"], "-1")
@@ -1150,8 +1248,8 @@ def test_lie_order_certified_by_rank_bound():
 
 def test_complete_generator_flow():
     r = detect(reactions=canonical(), observables={"y": "s * B"}, reconstruct=True)
-    sc = next(d for d in r.symmetries if d["type"] == "scaling")
-    gn = next(d for d in r.symmetries if d["type"] == "general")
+    sc = next(d for d in r.symmetries if d["weights"] is not None)
+    gn = next(d for d in r.symmetries if d["weights"] is None)
     assert sc["complete_generator"] == sc["generator"]
     assert sc["factor"] == "1"
     # complete_generator = factor * generator, the factor positive on the orthant
@@ -1168,7 +1266,7 @@ def test_complete_generator_flow():
     assert all(s <= 0.5 + 1e-12 for s in speed)
     # with nothing declared positive the bound holds in linear coordinates
     r0 = detect(reactions=canonical(), observables={"y": "s * B"}, reconstruct=True, positive=False)
-    g0 = next(d for d in r0.symmetries if d["type"] == "general")
+    g0 = next(d for d in r0.symmetries if d["weights"] is None)
     comp0 = [spy.lambdify(syms, sym(v)) for v in g0["complete_generator"].values()]
     speed0 = [np.sqrt(sum(fn(*pt.values()) ** 2 for fn in comp0)) for pt in pts]
     assert all(s <= 0.5 + 1e-12 for s in speed0)
@@ -1324,9 +1422,9 @@ def test_coupling_gauge_preference_warns():
     with pytest.warns(UserWarning, match="leaves general directions on up to"):
         res = detect(f, g, conditions=cg, gauge=["T1"], reconstruct=True)
     assert res.gauge == ["T1"]
-    res2 = detect(f, g, conditions=cg, gauge=None, reconstruct=True)
+    res2 = detect(f, g, conditions=cg, gauge="auto", reconstruct=True)
     assert res2.gauge == ["K"]
-    gen = [d for d in res2.symmetries if d["type"] == "general"]
+    gen = [d for d in res2.symmetries if d["weights"] is None]
     assert all(len(d["generator"]) <= 3 for d in gen)
 
 
@@ -1339,7 +1437,7 @@ def test_stacked_rank_proven_by_fields():
     assert st.info["rank_proof"] == "proven symmetries"
     assert len(st.symmetries) == len(ref.symmetries)
     # the gauged detection takes rank and proof from the second step
-    gd = detect(f, g, conditions=cg, gauge=None, reconstruct=True)
+    gd = detect(f, g, conditions=cg, gauge="auto", reconstruct=True)
     assert gd.rank == ref.rank
     assert gd.info.get("rank_proven") is not None
     assert gd.gauge == ["K"]
@@ -1406,7 +1504,7 @@ def test_static_subsystem_proves_rank():
         events=ev,
         equilibrate=True,
         reduce_cq=True,
-        gauge=None,
+        gauge="auto",
         reconstruct=True,
     )
     assert r.rank == 7
@@ -1434,7 +1532,7 @@ def test_log_coordinate_read_off_depends_on_own_coordinate():
         reconstruct=True,
     )
     assert r.rank == 4
-    gen = next(d for d in r.symmetries if d.type == "general").generator
+    gen = next(d for d in r.symmetries if d["weights"] is None).generator
     assert set(gen) == {"k1", "kb", "kin", "kl"}
     ratio = {
         k: spy.simplify(spy.sympify(v.replace("^", "**")) / spy.sympify(gen["k1"].replace("^", "**")))
@@ -1512,7 +1610,7 @@ def test_forward_closed_form_has_no_resting_state():
         reduce_cq=True,
         reconstruct=True,
     )
-    gen = next(d for d in r.symmetries if d.type == "general").generator
+    gen = next(d for d in r.symmetries if d["weights"] is None).generator
     assert all("x1" not in str(v) for v in gen.values())
     ratio = spy.simplify(spy.sympify(gen["k5"].replace("^", "**")) / spy.sympify(gen["K4"].replace("^", "**")))
     assert spy.simplify(ratio + (spy.Symbol("K4") * spy.Symbol("k7") + spy.Symbol("V3")) / spy.Symbol("K4")) == 0
@@ -1580,6 +1678,14 @@ def test_fractional_power_of_a_positive_parameter():
     assert (detect({"x": "-sqrt(a)*x"}, {"y": "x"}).rank, detect({"x": "-a^(3/2)*x + b"}, {"y": "x"}).rank) == (2, 3)
     r = detect({"x": "-sqrt(a*b)*x"}, {"y": "x"}, reconstruct=True)
     assert [d.generator for d in r.symmetries] == [{"a": "a", "b": "-b"}]
+
+
+def test_a_free_power_with_a_sum_of_monomials_as_exponent():
+    r = detect({"x": "k - d*x^(n + m)"}, {"y": "x"}, reconstruct=True)
+    assert (r.rank, r.dim, r.info["rank_status"]["status"]) == (4, 5, "proven")
+    assert [(d.generator, d.level) for d in r.symmetries] == [({"m": "1", "n": "-1"}, "exact")]
+    p = detect({"x": "k*b^(n*(1 - r)) - d*x"}, {"y": "x"})
+    assert (p.rank, p.dim) == (3, 6)
 
 
 @pytest.mark.parametrize(
@@ -1813,6 +1919,30 @@ def test_scalings_only_reports_terms_left_out():
     assert r.info["limits"] == []
 
 
+def test_a_radical_is_one_factor_of_the_scaling_terms():
+    from symident.sym.scaling import _terms
+
+    ks = spy.symbols("k0:12")
+    inner = spy.Mul(*[1 + k for k in ks])
+    terms = _terms((ks[0] + ks[1]) * spy.sqrt(inner))
+    assert sorted(len(t) for t in terms) == [2, 2]
+    assert all((inner, spy.Rational(1, 2)) in t for t in terms)
+
+
+def test_a_scaling_of_a_start_with_a_root_is_exact():
+    b = "(v*u - d*K + kb)"
+    r = detect(
+        {"x": "v*u*x/(K + x) + kb - d*x"},
+        {"y": "s*x"},
+        trafo={"x": f"({b} + sqrt({b}^2 + 4*d*kb*K))/(2*d)"},
+        conditions={"rows": ["a", "b"], "cols": {"u": [1, 2]}},
+        reconstruct=True,
+    )
+    scalings = [s for s in r.symmetries if s["weights"] is not None]
+    assert {tuple(s.support) for s in scalings} == {("K", "kb", "s", "v"), ("K", "d", "s")}
+    assert all(s.level == "exact" for s in scalings)
+
+
 def test_names_that_sympy_holds_as_functions_or_constants_are_symbols():
     r = detect({"S": "b - k*S", "N": "k*S - d*N"}, {"y": "s*N"}, reconstruct=True)
     assert (r.rank, r.dim) == (5, 6)
@@ -1897,7 +2027,7 @@ def test_a_start_on_a_curved_invariant_set_leaves_the_lie_order_unproven():
     assert r.info["rank_status"] == {
         "status": "lower bound",
         "why": "the Lie order is not proven sufficient",
-        "probability": None,
+        "error_bound": None,
     }
 
 
@@ -2145,7 +2275,7 @@ def test_a_spike_train_with_state_dependent_events():
 
 
 def brief(r):
-    return r.rank, r.dim, r.info["coordinates"], sorted((s.type, s.level) for s in r.symmetries)
+    return r.rank, r.dim, r.info["coordinates"], sorted((str(s.kind), s.level) for s in r.symmetries)
 
 
 def test_a_compound_replacement_binds_as_one_operand():
@@ -2231,7 +2361,7 @@ def _scaling_rows(r):
     """The weights of the scalings of `r` over the coordinates of `r`, a zero row without one."""
     c = r.info["coordinates"]
     return spy.Matrix(
-        [[int(s.weights.get(z, 0)) for z in c] for s in r.symmetries if s.type == "scaling"] or [[0] * len(c)]
+        [[int(s.weights.get(z, 0)) for z in c] for s in r.symmetries if s["weights"] is not None] or [[0] * len(c)]
     )
 
 
@@ -2323,6 +2453,21 @@ def test_reduce_cq_reads_the_totals_of_an_ode_model():
     leak = si.Model({"A": "-k1*A + k2*B", "B": "k1*A - k2*B - d*B"}, {"y": "s*B"}, totals={"T": "A + B"})
     with pytest.raises(ValueError, match="T = A \\+ B is not conserved"):
         si.detect(leak, reduce_cq=True)
+
+
+def test_a_species_of_a_total_that_nothing_reads_keeps_the_total_at_rest():
+    # a species of a total that only an input fills and nothing reads keeps a separate resting value
+    m = si.Model(
+        {"A": "-k1*A + k2*B - kc*u*A", "B": "k1*A - k2*B", "C": "kc*u*A", "u": "0"},
+        {"y": "s*B"},
+        inputs=["u"],
+        events=[event("u", "1", "1")],
+        totals={"T": "A + B + C"},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = si.detect(m, equilibrate=True, reduce_cq=True, cores=1)
+    assert ["C", "T"] in [sorted(d["support"]) for d in res.symmetries]
 
 
 def test_the_totals_of_a_reaction_network_are_integer_combinations():
@@ -2433,7 +2578,9 @@ def _ligand(method="replace", **kw):
 
 
 def supports_of(r, kind=None):
-    return sorted(sorted(s.support) for s in r.symmetries if kind is None or s.type == kind)
+    return sorted(
+        sorted(s.support) for s in r.symmetries if kind is None or (s.weights is not None) == (kind == "scaling")
+    )
 
 
 def test_an_event_at_the_start_sets_a_constant_state_on_top_of_its_resting_value():
@@ -2558,7 +2705,7 @@ def test_each_direction_has_the_kind_of_its_orbits():
     r = si.detect(m, reconstruct=True)
     kinds = {s.kind: s for s in r.symmetries}
     assert set(kinds) == {"scaling", "translation"}
-    assert kinds["translation"].type == "general" and kinds["translation"].level == "exact"
+    assert kinds["translation"].level == "exact"
     assert "Translations:" in repr(r) and all("kind" in d for d in r.to_dict()["symmetries"])
     # a curved direction: the outflow k1 + kl is kept while k1 moves in proportion to itself
     curved = si.detect(si.Model({"x1": "kb - (k1 + kl)*x1", "x2": "k1*x1 - k2*x2"}, {"y": "x2"}), reconstruct=True)
@@ -2587,3 +2734,48 @@ def test_a_scaling_that_moves_the_states_of_some_resting_conditions_only_is_exac
     assert (r.rank, r.dim) == (6, 7) and r.info["rank_status"]["status"] == "proven"
     (d,) = r.symmetries
     assert d.level == "exact" and d.generator == {"d": "1", "s1": "-s1", "s2": "-s2"}
+
+
+@pytest.mark.parametrize("value, method", [("1", "add"), ("2", "multiply")])
+def test_an_event_on_an_eliminated_species_moves_a_total_with_a_given_value(value, method):
+    f = {"x": "-a*x - b*x + d*y + d*z", "y": "a*x - d*y - c*y + d*z", "z": "b*x + c*y - 2*d*z"}
+    m = si.Model(
+        f,
+        {"oy": "y", "oz": "z"},
+        totals={"T": "x + y + z"},
+        trafo={"T": "1"},
+        equilibrate=True,
+        reduce_cq=True,
+        events=[{"var": "x", "time": 0, "value": value, "method": method}],
+    )
+    r = si.detect(m)
+    assert r.info["settings"]["eliminated"] == ["x"]
+    assert r.identifiable and r.info["coordinates"] == ["a", "b", "c", "d"]
+
+
+def test_scalings_only_leaves_out_a_scaling_the_other_terms_forbid():
+    # k and n alone scale the monomials, not the power with the free exponent
+    r = detect({"x": "-k*x^n"}, {"y": "s*x"}, scalings_only=True)
+    for s in r.symmetries:
+        w = {c: spy.sympify(v) for c, v in s["weights"].items()}
+        assert "n" not in w
+        assert spy.expand(w.get("k", 0) + (spy.Symbol("n") - 1) * w.get("x", 0)) == 0
+
+
+def test_the_saturation_guard_claims_nothing_without_a_kernel_past_the_order():
+    from symident.detection.observability.guard import saturation_guard
+
+    base = {"ok": True, "rank": 2, "kernel": None}
+    out = saturation_guard(lambda pt, p, n: base if n == 5 else {"ok": False}, [1], 5)
+    assert out["ok"] is None
+
+
+def test_a_balance_with_many_denominators_is_read_without_a_common_one():
+    from symident.detection.core import _ode_zeros, _rest_idle_states
+
+    sat = " + ".join(f"V{i}/(K{i} + s{i})" for i in range(16))
+    f = {"y": f"-y*({sat})", "z": f"u*({sat}) - z", **{f"s{i}": f"p{i} - s{i}" for i in range(16)}}
+    assert _ode_zeros(f, ["u"]) == (["y", "z"], [])
+    assert _rest_idle_states(f, ["u"], ["z"]) == []
+    assert _rest_idle_states(f, ["u"], ["y", "z"]) == []
+    assert _rest_idle_states({"a": f"u*({sat})"}, ["u"]) == ["a"]

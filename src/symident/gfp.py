@@ -21,8 +21,8 @@ _ROOTS = [(), ()]
 
 
 def verify_prime():
-    """The prime of the fresh-point checks: in a detection drawn from the seed of the detection among primes holding
-    the roots."""
+    """The prime of the fresh-point checks: in a detection drawn from the seed of the detection among primes that
+    contain the roots."""
     from . import state
 
     s = state.get("session")
@@ -43,17 +43,17 @@ def verify_prime():
 
 
 def all_primes():
-    """The engine primes, the verification prime and three more, read at the call so use_primes() switches them."""
+    """The engine primes, the verification prime and three more, read at the call so that use_primes() switches them."""
     return list(PRIMES) + [_VERIFY[0]] + list(_EXTRA)
 
 
 def extra_primes():
-    """The primes after the engine and verification primes."""
+    """The primes that follow the engine and verification primes."""
     return list(_EXTRA)
 
 
 def prime_run(n):
-    """`n` primes: the engine primes, then lower primes holding the roots, without the verification prime."""
+    """`n` primes: the engine primes, then lower primes that contain the roots, without the verification prime."""
     from sympy import prevprime
 
     out, q = list(PRIMES), min(PRIMES)
@@ -65,7 +65,7 @@ def prime_run(n):
 
 
 class NeedPrimesError(Exception):
-    """Raised when an engine prime does not hold a root of the model; the analysis reruns under use_primes()."""
+    """Raised when an engine prime does not contain a root of the model; the analysis is repeated under use_primes()."""
 
     def __init__(self, constants=(), degrees=()):
         super().__init__(
@@ -77,7 +77,7 @@ class NeedPrimesError(Exception):
 
 
 def holds_roots(constants, q, degrees=()):
-    """Whether every (c, k) has k nested square roots modulo the prime q and every odd degree is prime to q - 1."""
+    """Whether every (c, k) has k nested square roots modulo the prime q and every odd degree is coprime to q - 1."""
     if any(math.gcd(int(d), q - 1) != 1 for d in degrees):
         return False
     for c, k in constants:
@@ -93,7 +93,8 @@ def holds_roots(constants, q, degrees=()):
 
 @contextlib.contextmanager
 def use_primes(constants=(), degrees=()):
-    """Eight primes below the default ones that hold every root of the model: four engine, one check, three more."""
+    """The eight largest primes up to the first default one that contain every root of the model: four engine, one
+    check, three more."""
     from sympy import Rational, prevprime
 
     consts = [(Rational(c), int(k)) for c, k in constants]
@@ -211,9 +212,8 @@ def null_basis_rows(res, free_cols, p):
 
 
 class SpanTest:
-    """Membership in the column span of the nz-row matrix M over GF(p), as in_span(), for many vectors: the
-    columns are kept in reduced form, so a vector is reduced by one product with them; add() extends the
-    span."""
+    """Membership in the column span of the nz-row matrix M over GF(p), as in_span(), for many vectors: the columns
+    are stored in reduced form, so that a vector is reduced by one product with them; add() extends the span."""
 
     def __init__(self, M, nz, p):
         self.p, self.nz, self.k = int(p), int(nz), 0
@@ -244,7 +244,7 @@ class SpanTest:
         return not self.empty and not np.any(self._reduce(v))
 
     def add(self, v):
-        """The column v joins the span."""
+        """Add the column v to the span."""
         self.empty = False
         p = self.p
         v = self._reduce(v)
@@ -283,6 +283,35 @@ def mulmod(a, b, p):
 def invmod(a, p):
     """The inverse of `a` mod the prime `p`."""
     return pow(int(a) % p, p - 2, p)
+
+
+def _matmul_modp(A, B, p):
+    """A @ B mod p for residues below 2^31, in two 16-bit halves of A so that no sum exceeds int64."""
+    A = np.asarray(A, dtype=np.int64)
+    B = np.asarray(B, dtype=np.int64)
+    return ((A >> 16) @ B % p * 65536 + (A & 0xFFFF) @ B % p) % p
+
+
+def rref_extend(red, piv, new, p):
+    """(rows, pivots): the RREF over GF(p) of the rows of `red`, an RREF with pivots `piv`, and the rows `new`.
+
+    The result equals rref_modp of the stacked rows without the zero rows; `red` is reduced by the new pivots only."""
+    n = red.shape[1]
+    new = np.asarray(new, dtype=np.int64).reshape(-1, n) % p
+    piv = [int(c) for c in piv]
+    if piv and new.shape[0]:
+        new = (new - _matmul_modp(new[:, piv], red, p)) % p
+    rr = rref_modp(new, p)
+    k = rr["rank"]
+    if not k:
+        return red, piv
+    R2, piv2 = rr["R"][:k], [int(c) for c in rr["piv"][:k]]
+    if piv:
+        red = (red - _matmul_modp(red[:, piv2], R2, p)) % p
+    rows = np.vstack([red, R2])
+    allp = piv + piv2
+    order = sorted(range(len(allp)), key=lambda i: allp[i])
+    return rows[order], [allp[i] for i in order]
 
 
 def rref_modp(M, p):
@@ -456,7 +485,7 @@ def minsupport_gauge(residual_free, scal_rows, P, nz, sc, free_cols, cand_cap=20
         return w
 
     def supported(B, S, p):
-        """The vector of the span vanishing off S, when there is exactly one up to a factor."""
+        """The vector of the span that vanishes outside S, when it is unique up to a factor."""
         c = left_null(B, sorted(set(range(nz)) - set(S)), p)
         if c.shape[0] != 1:
             return None
@@ -563,7 +592,7 @@ def minsupport_gauge(residual_free, scal_rows, P, nz, sc, free_cols, cand_cap=20
 
 
 def sqrt_mod(a, p):
-    """The smaller square root of a modulo the odd prime p, as the kernel takes it; None for a non-residue."""
+    """The smaller square root of a modulo the odd prime p, the one used by the kernel; None for a non-residue."""
     from sympy.ntheory import sqrt_mod as _sqrt
 
     r = _sqrt(int(a) % p, p)

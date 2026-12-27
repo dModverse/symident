@@ -1,14 +1,17 @@
-"""Compatibility with states held at zero."""
+"""The coordinates that the orbits of a block can drive to zero."""
 
-import math
+import itertools
 import re
+from fractions import Fraction
 
+import numpy as np
 import sympy as spy
 
 from ..errors import SYMPY_FAILS, sympy_fail
 from ..rexpr import sym_sort
-from .expr import first_subsets, free_syms, red_locals, red_sympify, tri_solve
-from .sign import sgn, sgn_poly
+from ..sym.factor import factor_list
+from .expr import fraction_of, free_syms, red_locals, red_sympify, tri_solve
+from .sign import is_zero, reduced, sgn, sgn_poly, work_up
 
 
 def ineq_str(e):
@@ -35,7 +38,7 @@ def condition(e):
     """Sign of `e` on the domain, else the inequality under which it is positive; both None when undecided."""
     na = {"sign": None, "cond": None}
     try:
-        fr = spy.fraction(spy.cancel(spy.together(e)))
+        fr = fraction_of(e)
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return na
@@ -46,16 +49,16 @@ def condition(e):
         sympy_fail(exc)
         pass
     try:
-        p = spy.expand(fr[0] * fr[1])
-        fl = spy.factor_list(p)
+        # num and den have no common factor, so the factors of the product are those of both
+        fl = [factor_list(part) for part in fr]
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return na
-    s = sgn_poly(fl[0])
+    s = sgn_poly(fl[0][0]) * sgn_poly(fl[1][0])
     if s == 0:
         return na
     keep = []
-    for f, k in fl[1]:
+    for f, k in fl[0][1] + fl[1][1]:
         try:
             k = int(k)
         except SYMPY_FAILS as exc:
@@ -89,16 +92,45 @@ def _any3(vals):
     return True if any(v is True for v in vals) else (None if any(v is None for v in vals) else False)
 
 
+def _nonnegative(A, j):
+    """A combination w >= 0 of the rows of `A` with w_j > 0 and a small sum, or None; the candidate of the linear
+    program is checked exactly."""
+    from scipy.optimize import linprog
+
+    A = np.asarray(A, dtype=np.int64)
+    one = np.zeros(A.shape[1])
+    one[j] = 1
+    lp = linprog(A.sum(axis=1), A_ub=-A.T, b_ub=-one, bounds=(None, None))
+    if lp.status != 0:
+        return None
+    c = [Fraction(float(x)).limit_denominator(1000) for x in lp.x]
+    w = [sum(x * int(a) for x, a in zip(c, col)) for col in A.T]
+    return w if w[j] > 0 and min(w) >= 0 else None
+
+
+def weight_limit(b, v):
+    """(coordinates, verdict) of the coordinate `v` of a scaling block at zero: a combination of the scalings with
+    weights >= 0 and positive on `v` takes the coordinates of positive weight to zero, "yes"; a monomial invariant with
+    exponents >= 0 and positive on `v` excludes it, "no"."""
+    w = _nonnegative(b["Wres"], b["Wcols"].index(v))
+    if w is not None:
+        return [c for c, x in zip(b["Wcols"], w) if x > 0], "yes"
+    K = np.asarray(b["inv_exps"], dtype=np.int64)
+    if K.shape[1] and _nonnegative(K.T, b["support"].index(v)) is not None:
+        return [v], "no"
+    return [v], "unknown"
+
+
 def zero_compat(b, fixed=()):
-    """Which coordinate sets the orbit can drive to zero with nothing diverging."""
+    """The coordinate sets that the orbit can drive to zero without divergence of another coordinate."""
     supp = [v for v in b["support"] if v not in set(fixed)]
     invs = b.get("invariants") or []
-    if b.get("status") == "fixed" or not supp or not invs:
+    if b.get("status") == "fixed" or b.get("resting_values") or not supp or not invs:
         return None
     loc = red_locals(list(invs) + supp)
     try:
         Ies = [red_sympify(iv.replace("^", "**"), loc) for iv in invs]
-        fr = [spy.fraction(spy.cancel(spy.together(e))) for e in Ies]
+        fr = [spy.fraction(reduced(e)) for e in Ies]
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return None
@@ -130,8 +162,11 @@ def zero_compat(b, fixed=()):
         if len(eqs) >= len(unk):
             return tri_solve(eqs, unk, info)
         out = []
-        for cols in first_subsets(len(unk), len(eqs), math.comb(len(unk), len(eqs))):
-            out += tri_solve(eqs, [unk[c] for c in cols], info)
+        for cols in itertools.combinations(unk, len(eqs)):
+            if work_up():
+                info["complete"] = False
+                break
+            out += tri_solve(eqs, list(cols), info)
         return out
 
     def face_eqs(Z):
@@ -173,12 +208,16 @@ def zero_compat(b, fixed=()):
 
             def vanishes(e):
                 try:
-                    return spy.simplify(e.subs(pairs)).is_zero is True
+                    return is_zero(e.subs(pairs))
                 except SYMPY_FAILS as exc:
                     sympy_fail(exc)
                     return False
 
-            if not all(vanishes(e) for e in f["eqs"]):
+            hold = [vanishes(e) for e in f["eqs"]]
+            if False in hold:
+                continue
+            if None in hold:
+                unclear = True
                 continue
             cnd, dead, opn = [], [], False
             for i, u in enumerate(f["unk"]):
@@ -197,9 +236,10 @@ def zero_compat(b, fixed=()):
             if dead:
                 grow = list(dict.fromkeys(grow + dead))
                 continue
-            if any(vanishes(d) for d in f["dens"]):
+            poles = [vanishes(d) for d in f["dens"]]
+            if True in poles:
                 continue
-            if opn:
+            if opn or None in poles:
                 unclear = True
                 continue
             parts = [f"{z} = 0" for z in Z] + [
@@ -214,10 +254,17 @@ def zero_compat(b, fixed=()):
             return {"verdict": "grow", "grow": grow}
         return {"verdict": "no" if info["complete"] and not unclear else "unknown"}
 
+    monomial = b.get("type") == "scaling" and b.get("Wres") is not None and b.get("inv_exps") is not None
     rows, seen = [], set()
     for v0 in supp:
         Z = [v0]
-        while True:
+        if monomial:
+            Z, verdict = weight_limit(b, v0)
+            Z = sym_sort(Z)
+            a = {"verdict": verdict}
+            if verdict == "yes":
+                a["at"] = ", ".join([f"{z} = 0" for z in Z] + [f"{u} = {u}'" for u in supp if u not in Z])
+        while not monomial:
             a = analyze(Z)
             if a["verdict"] != "grow":
                 break

@@ -6,7 +6,7 @@ import re
 import numpy as np
 
 from ... import _core, session, state
-from ...errors import SYMPY_FAILS, swallow, sympy_fail
+from ...errors import ROUTE_FAILS, SYMPY_FAILS, LimitError, swallow, sympy_fail
 from ...gfp import (
     PRIMES,
     extra_primes,
@@ -25,15 +25,20 @@ from ..closedform import eval_modq, poly_string, simplify
 from ..fields import ser_inv, ser_mul
 from ..series import pade_at, pade_mod, series_null
 from ..verify import in_kernel
+from ..work import Meter
 from .homstate import StateFit
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
+class _OverBudgetError(LimitError):
+    """Raised when the lines of the homotopy route reach the cap homotopy_work."""
+
+
 def _inv_mod(M, p):
     try:
         return np.asarray(matinv_modp(np.asarray(M, dtype=np.int64) % p, p), dtype=np.int64) % p
-    except Exception as exc:
+    except ROUTE_FAILS as exc:
         swallow(exc, "homotopy inverse")
         return None
 
@@ -63,6 +68,8 @@ class Homotopy:
         self.pars = [nm for nm in self.sys.hom_params if run.slot(nm) is not None]
         self.d_cap = max(1, int(an.ctrl.get("homotopy_degree", 3)))
         self.lines = {}
+        # a line costs about the order of the series times the columns of the kernel, which grow with conditions
+        self.meter = Meter("the homotopy route", int(an.ctrl.get("homotopy_work", 30000)), "series columns")
 
     def diag(self, msg):
         """Print `msg` when the HOMDIAG switch is set."""
@@ -70,7 +77,10 @@ class Homotopy:
             print(f"[hom] {msg}")
 
     def line_null(self, d, T, p):
-        """The series kernel along base + t d, truncated at order T."""
+        """The series kernel along base + t d, truncated at order T; raises _OverBudgetError beyond the cap
+        homotopy_work."""
+        if self.meter.spend((T + 1) * self.sys.nz_wide):
+            raise _OverBudgetError
         Sw = self.sys.hom_line(self.base, d, T, p, self.nt)
         if Sw is None:
             return None
@@ -149,7 +159,8 @@ class Homotopy:
     # ---- relevance ----------------------------------------------------------------------
 
     def _derivative(self, grp, seed):
-        """Per entry, whether the first-order series along random combinations of the parameters in `grp` moves it."""
+        """Per entry, whether the first-order series along random combinations of the parameters in `grp` changes the
+        entry."""
         P1 = PRIMES[0]
         d = self.zero_line()
         for nm, x in zip(grp, random_point(len(grp), seed)):
@@ -167,7 +178,8 @@ class Homotopy:
         return out
 
     def _relevance(self):
-        """The parameters each entry depends on, by groups of eight, then one by one."""
+        """Set `rel` to the parameters on which each entry depends, by groups of eight, then individually; False
+        without a kernel."""
         self.rel = [[[] for _ in c] for c in self.cols]
         groups = [self.pars[i : i + 8] for i in range(0, len(self.pars), 8)]
         for gi, g in enumerate(groups, start=1):
@@ -226,7 +238,7 @@ class Homotopy:
         v = self.entry(self.ns0, a, self.cols[a][i], PRIMES[0])
         try:
             rc = sym_rat_recon_big(np.array([[int(v[0])]], dtype=np.int64), [PRIMES[0]])
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "homotopy lift")
             return None
         if rc is None or rc["den"][0] == "0":
@@ -235,7 +247,8 @@ class Homotopy:
         return {"expr": expr, "reli": []}
 
     def _lift(self, samples, primes, mons):
-        """Coefficients of the rational fit lifted from several primes; None if not."""
+        """Coefficients of the rational fit lifted from several primes; False without a fit at a prime, None without
+        a lift."""
         n_mon = mons.shape[0]
         coef = np.zeros((2 * n_mon, len(primes)), dtype=np.int64)
         ref_free = None
@@ -254,12 +267,12 @@ class Homotopy:
             coef[:, jp] = mulmod(raw, invmod(dn, pr), pr)
         try:
             return sym_rat_recon_big(coef, list(primes))
-        except Exception as exc:
+        except ROUTE_FAILS as exc:
             swallow(exc, "homotopy lift")
             return None
 
     def fit_entry(self, a, i):
-        """Entry i of direction a as a rational function of the relevant parameters of the entry, held at the
+        """Entry i of direction a as a rational function of the relevant parameters of the entry, confirmed at the
         verification prime."""
         reli = self.rel[a][i]
         if not reli:
@@ -335,7 +348,8 @@ class Homotopy:
         ]
 
     def _verified(self, a, i, e):
-        """The fitted entry against the Pade value at t = 1 on a fresh line at a prime outside the lift."""
+        """Whether the fitted entry agrees with the Pade value at t = 1 on a new line at a prime not used for the
+        lift."""
         nsv, dv, P2 = self.nsv, self.dv, verify_prime()
         if nsv is None:
             return False
@@ -357,7 +371,8 @@ class Homotopy:
         return True
 
     def direction(self, a):
-        """Direction `a` in closed form; None when an entry is not fitted or the kernel check at a fresh point fails."""
+        """Direction `a` in closed form; None when an entry cannot be fitted or the kernel check at a fresh point
+        fails."""
         names = self.an.znames
         entries = {names[self.anchor[a]]: "1"}
         used = set()
@@ -393,7 +408,8 @@ class Homotopy:
         }
 
     def _in_kernel(self, entries, mi_plain, tries=None, need=2):
-        """Whether the shared kernel at `need` fresh uniform points holds `entries`, states at rest in `mi_plain`."""
+        """Whether the shared kernel at `need` fresh uniform points contains `entries`, with the states at rest in
+        `mi_plain`."""
         an, sys, q = self.an, self.sys, verify_prime()
         # a resting state has a root modulo q at part of the points only
         tries = max(tries or sys.hom_tries, 12 * need)
@@ -425,7 +441,8 @@ class Homotopy:
         return False
 
     def run(self, fcs):
-        """(free columns, directions), None for an unclosed direction; None without a series kernel at the base."""
+        """(free columns, directions), with None for a direction without a closed form; None without a series kernel
+        at the base."""
         self.ns0 = self.line_null(self.zero_line(), 1, PRIMES[0])
         if self.ns0 is None:
             self.diag("no series kernel at the base")
@@ -436,21 +453,25 @@ class Homotopy:
         )
         P2 = verify_prime()
         self.dv = {nm: int(x) % P2 for nm, x in zip(self.pars, random_point(len(self.pars), 424242))}
-        self.nsv = self.line_null(self.dv, 2 * self.d_cap + 2, P2)
-        self.state_fit = StateFit(self)
         done = {}
         todo = list(fcs)
-        for mode in ("free", "gauge"):
-            if not todo:
-                break
-            self.mode = mode
-            self._anchors(todo)
-            if not self.fcs or not self._relevance():
-                continue
-            for a, fc in enumerate(self.fcs):
-                d = self.direction(a)
-                if d is not None:
-                    done[fc] = d
-            todo = [fc for fc in todo if fc not in done]
+        try:
+            self.nsv = self.line_null(self.dv, 2 * self.d_cap + 2, P2)
+            self.state_fit = StateFit(self)
+            for mode in ("free", "gauge"):
+                if not todo:
+                    break
+                self.mode = mode
+                self._anchors(todo)
+                if not self.fcs or not self._relevance():
+                    continue
+                for a, fc in enumerate(self.fcs):
+                    d = self.direction(a)
+                    if d is not None:
+                        done[fc] = d
+                todo = [fc for fc in todo if fc not in done]
+        except _OverBudgetError:
+            # the directions closed so far stay closed, the others open
+            session.note("limits", f"homotopy: {self.meter.reason()}; raise homotopy_work")
         fcs_all = [fc for fc in fcs if fc in set(self.ns0["free"])]
         return fcs_all, [done.get(fc) for fc in fcs_all]

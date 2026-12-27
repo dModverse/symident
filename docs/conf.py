@@ -68,7 +68,7 @@ def _chapters(doc):
 html_context = {
     "symident_nav": [
         (d, _title(d), _chapters(d) if d in ("guide", "method") else [])
-        for d in ("install", "quickstart", "guide", "method", "api")
+        for d in ("install", "quickstart", "guide", "method", "benchmark", "api")
     ]
     + [("changelog", "Changelog", []), ("genindex", "Index", [])]
 }

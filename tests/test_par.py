@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from symident import state
+from symident import session, state
 from symident.par import process_map, thread_map
 
 
@@ -16,6 +16,22 @@ def test_thread_map_keeps_the_order():
 def test_process_map_runs_a_closure_in_forked_workers():
     offset = 7
     assert process_map(lambda x: x + offset, range(6), 3) == [x + 7 for x in range(6)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no fork")
+def test_the_memo_entries_a_worker_adds_reach_the_session_and_end_with_it():
+    with session.opened({}) as s:
+
+        def fn(x):
+            session.cache("pid")[x] = os.getpid()
+            session.cache("seen", set).add(-x)
+            return x
+
+        assert process_map(fn, range(4), 2) == [0, 1, 2, 3]
+        assert sorted(s.caches["pid"]) == [0, 1, 2, 3] and os.getpid() not in s.caches["pid"].values()
+        assert s.caches["seen"] == {0, -1, -2, -3}
+    with session.opened({}) as s:
+        assert session.cache("pid") == {}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no fork")

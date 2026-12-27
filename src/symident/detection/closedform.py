@@ -3,12 +3,12 @@
 import re
 
 import numpy as np
-import sympy as spy
 
 from .. import _core
 from ..errors import SYMPY_FAILS, sympy_fail
 from ..gfp import rat_recon
 from ..sym.charts import recast_backsub_expr
+from ..sym.exact import bounded_cancel
 from ..sym.modp import eval_rational_mod
 from ..sym.parse import _RPrinter, model_sympify
 
@@ -37,7 +37,7 @@ def poly_string(numc, denc, mons, vars_):
 
 
 def reconstruct_entry(sample_u, mons, residues, primes):
-    """One nullspace entry as a rational function; None without a bounded-degree fit."""
+    """One nullspace entry as a rational function; None if no fit of bounded degree exists."""
     n_mon = mons.shape[0]
     coef_res = np.zeros((2 * n_mon, len(primes)), dtype=np.int64)
     free_col = None
@@ -62,9 +62,12 @@ def reconstruct_entry(sample_u, mons, residues, primes):
 
 
 def simplify(expr):
-    """`expr` canceled by SymPy as a string, every name a symbol; `expr` itself when that fails."""
+    """`expr` canceled by SymPy as a string, every name a symbol; `expr` itself on failure."""
     try:
-        out = _RPrinter().doprint(spy.cancel(model_sympify(str(expr))))
+        e = bounded_cancel(model_sympify(str(expr)))
+        if e is None:
+            return expr
+        out = _RPrinter().doprint(e)
     except SYMPY_FAILS as exc:
         sympy_fail(exc)
         return expr
@@ -92,7 +95,7 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
 def eval_modq(expr, env, q):
-    """Rational expression at the integer point env modulo q; None if the denominator vanishes."""
+    """The value of a rational expression at the integer point env modulo q; None if the denominator vanishes."""
     # the names the expression holds: a point over many coordinates adds no symbol to the parse
     names = [nm for nm in dict.fromkeys(_NAME.findall(str(expr))) if nm in env]
     try:

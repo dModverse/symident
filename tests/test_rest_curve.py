@@ -7,8 +7,8 @@ import pytest
 import sympy as spy
 
 import symident as si
-from symident.detection import work
 from symident.detection.observability import rest
+from symident.sym import msolve
 from symident.sym.msolve import _msolve_binary
 
 
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(not _has_msolve(), reason="needs msolve")
 EVENTS = [{"var": "L", "time": 0, "value": "dose", "method": "add"}]
 CONDS = {"rows": ["c0", "c1", "o1"], "cols": {"dose": [0, 1, 1], "kt": ["kt", "kt", "ktO"]}}
 
-# a parallel combination of two rates, a translation, and a resting core of three states that only msolve solves
+# a parallel combination of two rates, a translation, and a resting core of three states solved as a polynomial system
 SERIES = dict(
     odes={"Rm": "kt - kd*Rm", "x": "kp*Rm*(1 + L) - b*c/(b + c)*x", "L": "-kq*L"},
     observables={"y1": "s*x", "y2": "Rm"},
@@ -51,19 +51,19 @@ def _canon(gen):
 
 def _run(model, monkeypatch, curve, control=None):
     monkeypatch.setenv("SYMIDENT_RESTCURVE" if curve else "SYMIDENT_NORESTCURVE", "1")
-    seen = {"direct": 0, "msolve": 0}
-    solve_direct, run_msolve = rest.RestingStates.solve_direct, work.run_msolve
+    seen = {"direct": 0, "system": 0}
+    solve_direct, component_points = rest.RestingStates.solve_direct, msolve._component_points
 
     def counted(self, *a):
         seen["direct"] += 1
         return solve_direct(self, *a)
 
-    def msolve(cmd, text=True):
-        seen["msolve"] += any(f.name == "solve_raw" for f in traceback.extract_stack())
-        return run_msolve(cmd, text)
+    def points(*a, **k):
+        seen["system"] += any(f.name == "solve_raw" for f in traceback.extract_stack())
+        return component_points(*a, **k)
 
     monkeypatch.setattr(rest.RestingStates, "solve_direct", counted)
-    monkeypatch.setattr(work, "run_msolve", msolve)
+    monkeypatch.setattr(msolve, "_component_points", points)
     m = si.Model(**model, events=EVENTS, conditions=CONDS, inputs=["L"])
     r = si.detect(m, equilibrate=True, reconstruct=True, cores=2, control=control)
     return r, seen
@@ -82,12 +82,12 @@ def test_curves_close_the_directions_of_direct_solves(model, monkeypatch):
 
     assert peeled(direct) and peeled(curve) == peeled(direct)
     assert seen_d["direct"] > 0
-    assert seen_c == {"direct": 0, "msolve": 0}
+    assert seen_c == {"direct": 0, "system": 0}
 
 
-def test_direct_core_needs_msolve(monkeypatch):
+def test_direct_core_solves_a_polynomial_system(monkeypatch):
     _, seen = _run(CORE, monkeypatch, curve=False)
-    assert seen["msolve"] > 0
+    assert seen["system"] > 0
 
 
 def test_a_rational_direction_of_degree_two(monkeypatch):
@@ -150,4 +150,4 @@ def test_continued_conditions_certify_the_lie_order(monkeypatch):
         assert r.info["lie_certified"] is True
         assert "drawn forward" in r.info["order_bound_why"]
     assert curve.info["lie_block_orders"] == direct.info["lie_block_orders"] == [2, 5, 5]
-    assert seen == {"direct": 0, "msolve": 0}
+    assert seen == {"direct": 0, "system": 0}

@@ -272,6 +272,63 @@ def test_a_state_at_zero_at_rest_takes_the_free_value_where_free_initial_names_i
         si.detect(lost, equilibrate=True, free_initial=["x"])
 
 
+def test_decimal_volume_factors_keep_the_total_exact_under_reduce_cq():
+    odes = {
+        "A": "(-(kb + k1*s)*1.4*A + 2*0.45*k3*C)/(7/5)",
+        "B": "((kb + k1*s)*1.4*A - 2*1.4*k2*B^2)/(7/5)",
+        "C": "(1.4*k2*B^2 - 0.45*k3*C)/(9/20)",
+        "s": "0",
+    }
+    m = si.Model(
+        odes=odes,
+        observables={"y1": "a*(A + B + 2*C)", "y2": "b*(B + 2*C)"},
+        totals={"T": "28*A + 28*B + 18*C"},
+        trafo={"T": "28*T0"},
+        inputs=["s"],
+        events=[{"var": "s", "time": 0, "value": 1, "method": "replace"}],
+    )
+    r = si.detect(m, equilibrate=True, reduce_cq=True, cores=1)
+    assert (r.rank, r.dim) == (6, 7)
+    assert [sorted(s.support) for s in r.symmetries] == [["T0", "a", "b", "k2"]]
+
+
+def test_free_initial_takes_the_branch_off_an_invariant_zero_face():
+    m = si.Model(
+        odes={
+            "T": "l - r*T - b*(1 - e*u)*T*V",
+            "I": "b*(1 - e*u)*T*V - d*I",
+            "V": "n*d*I - c*V",
+            "u": "0",
+        },
+        observables={"y1": "V", "y2": "T + I"},
+        inputs=["u"],
+        events=[{"var": "u", "time": 0, "value": 1, "method": "replace"}],
+    )
+    face = si.detect(m, equilibrate=True, cores=1)
+    assert any("I, V" in b and "free_initial" in b for b in face.info["branches"])
+    away = si.detect(m, equilibrate=True, free_initial=["V", "I"], cores=1)
+    assert any("free_initial: V, I rest away from zero" in b for b in away.info["branches"])
+    assert not any("the result holds for them at zero" in b for b in away.info["branches"])
+    assert away.rank > face.rank
+
+
+def test_the_closed_loop_of_a_reduction_rests_on_the_branch_of_free_initial():
+    m = si.Model(
+        odes={
+            "T": "l - r*T - b*(1 - e*u)*T*V",
+            "I": "b*(1 - e*u)*T*V - d*I",
+            "V": "n*d*I - c*V",
+            "u": "0",
+        },
+        observables={"y1": "V"},
+        inputs=["u"],
+        events=[{"var": "u", "time": 0, "value": 1, "method": "replace"}],
+    )
+    away = si.detect(m, equilibrate=True, free_initial=["V", "I"], cores=1)
+    loop = si.reduce(away).to_dict()["checks"]["loop"]
+    assert loop["ok"] is True and loop["rank"] == loop["dim"]
+
+
 def test_the_totals_of_odes_are_nonnegative_in_every_order():
     import itertools
 

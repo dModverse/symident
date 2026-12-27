@@ -1,8 +1,6 @@
 """Solving the invariant map for the carriers q_k."""
 
-import copy
 import itertools
-import pickle
 import re
 
 import numpy as np
@@ -12,6 +10,7 @@ from .. import session, state
 from ..errors import SYMPY_FAILS, sympy_fail
 from ..gfp import Pool
 from ..rexpr import sym_sort
+from ..sym.factor import cancel
 from .expr import _nodes_above, free_syms, red_locals, red_sympify, tri_solve
 from .invariants import certified_rank
 from .sections import (
@@ -22,6 +21,7 @@ from .sections import (
     section_injective,
     section_jacobian,
     section_monotone,
+    solves,
     split_products,
 )
 from .sign import (
@@ -32,12 +32,14 @@ from .sign import (
     entry_class,
     inside_bounds,
     is_real,
+    memoized,
     outside_bounds,
     pos_form,
     pos_form_real,
     positive_set,
     positive_somewhere,
     real_form,
+    reduced,
     sgn,
     shift_fix,
     shifted_meaning,
@@ -68,14 +70,14 @@ def _bezout(eqs, carriers):
     out = 1
     for e in eqs:
         try:
-            out *= max(spy.Poly(spy.fraction(spy.cancel(spy.together(e)))[0], *syms).total_degree(), 1)
+            out *= max(spy.Poly(spy.fraction(reduced(e))[0], *syms).total_degree(), 1)
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
     return out if len(eqs) > 1 else 1
 
 
 def _negative(entries):
-    """Whether an entry is negative for positive carriers, so not positive on any wider domain."""
+    """Whether an entry is negative for positive carriers, and therefore not positive on any wider domain."""
     with carriers_real([]):
         return any(sgn(e) == -1 for e in entries)
 
@@ -85,9 +87,9 @@ SMALL_SOLVE_DEGREE, SMALL_SOLVE_NODES = 4, 120
 
 
 def _carrier_branches(eqs, carriers, bezout):
-    """The carriers solved from `eqs` by triangular elimination, bounded by the work budget; None when it fails.
+    """The carriers solved from `eqs` by triangular elimination, bounded by the work budget; None on failure.
 
-    A system small in degree and size goes to the sympy solver when the elimination misses a branch."""
+    A system of small degree and size is passed to the sympy solver when the elimination misses a branch."""
     info = {"complete": True}
     try:
         out = tri_solve(eqs, list(carriers), info)
@@ -111,50 +113,17 @@ def _str_keys(d):
 
 
 def solve_invariants(b, pins, coords=(), inv_start=0, prefer_real=False, split_pair=None, gens=None):
-    """Invariants set equal to fresh outer parameters q_k and solved, certified positive, else under sign conditions."""
-    sol = _memo_solve(b, pins, coords, inv_start, prefer_real, split_pair, gens, False)
+    """The invariants set equal to new outer parameters q_k and solved, certified positive, else under sign
+    conditions."""
+    sol = _memo_solve(b, pins, list(coords), inv_start, prefer_real, split_pair, gens, False)
     if sol.get("solved") or DOMAIN.get("bounds") or budget_spent():
         return sol
-    weak = _memo_solve(b, pins, coords, inv_start, prefer_real, split_pair, gens, True)
+    weak = _memo_solve(b, pins, list(coords), inv_start, prefer_real, split_pair, gens, True)
     return weak if weak.get("solved") else sol
 
 
-def _memo_solve(b, pins, coords, inv_start, prefer_real, split_pair, gens, signed_ok):
-    args = (b, pins, coords, inv_start, prefer_real, split_pair, gens, signed_ok)
-    ses = state.get("session")
-    if ses is None:
-        return _solve_invariants(*args)
-    # the alternative reparametrizations of one reduction search equal blocks again; the work spent is replayed
-    try:
-        key = pickle.dumps(
-            (
-                b,
-                pins,
-                list(coords),
-                inv_start,
-                prefer_real,
-                split_pair,
-                gens,
-                signed_ok,
-                DOMAIN["positive"],
-                DOMAIN["bounds"],
-                DOMAIN["no_roots"],
-                DOMAIN["real_carriers"],
-                DOMAIN.get("work"),
-                DOMAIN.get("work_cap"),
-            )
-        )
-    except (pickle.PicklingError, TypeError, AttributeError):
-        return _solve_invariants(*args)
-    memo = ses.__dict__.setdefault("solve_memo", {})
-    if key not in memo:
-        w0 = DOMAIN.get("work", 0)
-        res = _solve_invariants(*args)
-        memo[key] = (copy.deepcopy(res), DOMAIN.get("work", 0) - w0)
-        return res
-    res, work = memo[key]
-    DOMAIN["work"] = DOMAIN.get("work", 0) + work
-    return copy.deepcopy(res)
+def _memo_solve(*args):
+    return memoized("solve", _solve_invariants, *args)
 
 
 def _solve_invariants(b, pins, coords=(), inv_start=0, prefer_real=False, split_pair=None, gens=None, signed_ok=False):
@@ -171,7 +140,7 @@ def _solve_invariants(b, pins, coords=(), inv_start=0, prefer_real=False, split_
     Ies2 = []
     for e in Ies:
         try:
-            Ies2.append(spy.powsimp(spy.cancel(spy.together(e)), combine="exp"))
+            Ies2.append(spy.powsimp(reduced(e), combine="exp"))
         except SYMPY_FAILS as exc:
             sympy_fail(exc)
             Ies2.append(e)
@@ -199,8 +168,8 @@ def _solve_invariants(b, pins, coords=(), inv_start=0, prefer_real=False, split_
             out["reason"] = "an invariant holds more than one exponential, which the section search does not solve"
             return out
         G = exp_a[0].args[0] if exp_a else None
-        R = spy.cancel(Ie / exp_a[0]) if exp_a else Ie
-        frac_r = spy.fraction(spy.cancel(spy.together(R)))
+        R = cancel(Ie / exp_a[0]) if exp_a else Ie
+        frac_r = spy.fraction(reduced(R))
         g_syms = set(free_syms(G)) if G is not None else set()
         r_syms = set(free_syms(R))
 
@@ -210,7 +179,7 @@ def _solve_invariants(b, pins, coords=(), inv_start=0, prefer_real=False, split_
                 return False
             return len(set(dn + dd) - {0}) == 1
 
-        frac_g = spy.fraction(spy.cancel(spy.together(G))) if G is not None else None
+        frac_g = spy.fraction(reduced(G)) if G is not None else None
         ok = [((v not in r_syms) and power_ok(frac_g, v)) if v in g_syms else power_ok(frac_r, v) for v in cand]
         a = [v for v, k in zip(cand, ok) if k]
         if not a:
@@ -245,12 +214,12 @@ def _solve_invariants(b, pins, coords=(), inv_start=0, prefer_real=False, split_
         DOMAIN["real_carriers"] = old_rc
 
 
-def _section_chart(support, unknowns, es, pairs, tmp_n, inv_n, Ies, pins, pinned):
-    """The section, met once by every orbit, parametrized by the coordinates of the section where the balances solve
-    rationally.
+def _section_chart(unknowns, es, pairs, tmp_n, inv_n, Ies, pins, pinned):
+    """The section, which every orbit intersects once, parametrized by the coordinates of the section where the balances
+    have a rational solution.
 
     The new parameters are the free coordinates of the section point: the trafo is rational, and the section point of
-    an orbit, solved from the invariants, gives their meaning. None where the balances do not solve so."""
+    an orbit, solved from the invariants, defines their meaning. None where the balances have no such solution."""
     from .sections import _linear_section
 
     try:
@@ -269,7 +238,7 @@ def _section_chart(support, unknowns, es, pairs, tmp_n, inv_n, Ies, pins, pinned
     ent = {}
     for v, e in solved.items():
         # in the free coordinates, which keep their declared signs as new parameters
-        e = spy.cancel(e)
+        e = cancel(e)
         if (pos is None or v in set(pos)) and sgn(e) != 1:
             return None
         ent[v] = str(e.xreplace(sub)).replace("**", "^")
@@ -287,8 +256,8 @@ def _section_chart(support, unknowns, es, pairs, tmp_n, inv_n, Ies, pins, pinned
 
 
 def _split_sets(Ies, b, gauge0, cands, tried, own_of, touches):
-    """Sets of balances with a split product among them, untried so far, whose Jacobian along the generators has
-    one sign."""
+    """Sets of balances not yet tested, with a split product among them, whose Jacobian along the generators has one
+    sign."""
     preps = b.get("preps")
     if preps is None or len(preps) != len(gauge0) or len(gauge0) > 2:
         return []
@@ -310,11 +279,12 @@ SPLIT_SETS = 20
 
 
 def _carrier_choices(adm, support, first, cap=8):
-    """Carrier matchings that leave different coordinates of `support` as gauge, `first` first, at most `cap`."""
+    """Carrier matchings that leave different coordinates of `support` as gauge, beginning with `first`, at most
+    `cap`."""
     out = [first]
     k = len(support) - len(first)
     for gauge in itertools.combinations(support, k):
-        if len(out) >= cap:
+        if len(out) >= cap or work_up():
             break
         if set(gauge) == set(support) - set(first):
             continue
@@ -458,6 +428,8 @@ def _solve_invariants_inner(
             if len(cands) > 200:
                 cut.append(f"{len(cands) - 200} of {len(cands)} candidate balances are not tried")
             for pr in cands[:200]:
+                if work_up():
+                    break
                 row = section_monotone(pr, b["preps"], xi_of, sec_loc, pts)
                 if row is None:
                     continue
@@ -502,7 +474,7 @@ def _solve_invariants_inner(
                 if any(e is None for e in cv.values()):
                     continue
                 if pin1:
-                    cv = {v: spy.cancel(e.subs(pin1)) for v, e in cv.items()}
+                    cv = {v: reduced(e.subs(pin1), False) for v, e in cv.items()}
                     if any(e.has(spy.zoo, spy.nan) for e in cv.values()):
                         continue
                 carr_br.append({"vals": cv, "subs": subs_of(cv)})
@@ -529,24 +501,7 @@ def _solve_invariants_inner(
             return res
 
         def verified(vals, sec_eqs):
-            pairs = [(spy.Symbol(v), vals[v]) for v in all_unk]
-
-            def vanishes(e):
-                try:
-                    return spy.simplify(e.subs(pairs)).is_zero is True
-                except SYMPY_FAILS as exc:
-                    sympy_fail(exc)
-                    return None
-
-            for e in eqs + sec_eqs:
-                try:
-                    fr = spy.fraction(spy.together(e))
-                except SYMPY_FAILS as exc:
-                    sympy_fail(exc)
-                    return False
-                if vanishes(fr[1]) is not False or vanishes(fr[0]) is not True:
-                    return False
-            return True
+            return solves([spy.together(e) for e in eqs + sec_eqs], [(spy.Symbol(v), vals[v]) for v in all_unk]) is True
 
         def sec_positive(st):
             sy = {m for pr in st for x in pr for m in ident_re.findall(x)}
@@ -573,7 +528,7 @@ def _solve_invariants_inner(
                         if e0 is None or set(all_unk) & set(free_syms(e0)):
                             ok_br = False
                             break
-                        es[v] = spy.cancel(e0.subs(scal_pin_pairs))
+                        es[v] = reduced(e0.subs(scal_pin_pairs), False)
                         if es[v].has(spy.zoo, spy.nan, spy.oo, spy.S.NegativeInfinity):
                             ok_br = False
                             break
@@ -625,7 +580,7 @@ def _solve_invariants_inner(
                     secs = []
                     for pr in st:
                         try:
-                            r = spy.fraction(spy.cancel(red_sympify(pr[0], loc) / red_sympify(pr[1], loc)))
+                            r = spy.fraction(cancel(red_sympify(pr[0], loc) / red_sympify(pr[1], loc)))
                             a_ = str(r[0]).replace("**", "^")
                             bq = str(r[1]).replace("**", "^")
                             secs.append(f"{bq} = 1" if a_ == "1" else f"{a_} = {bq}")
@@ -659,7 +614,6 @@ def _solve_invariants_inner(
                     cand["reach"] = reaches()
                     if has_root and not partial and cand["injective"] and state.get("section_charts"):
                         sc = _section_chart(
-                            b["support"],
                             all_unk,
                             es,
                             [
@@ -692,7 +646,13 @@ def _solve_invariants_inner(
         relax = len(sol_carr) == 1 and translation_gauge(b, gauge)
         pin_str = [{v: ("0" if relax and is_real(v) else "1") for v in gauge}]
         if real_tmp and gauge:
-            pin_str.append({v: "1 + " + " + ".join(f"{t}**2" for t in real_tmp) for v in gauge})
+            square = " + ".join(f"{t}**2" for t in real_tmp)
+            # on the quotient also a coordinate above the size of the signed invariants, alone or with the others at one
+            wide = b.get("stage") == "quotient"
+            for low in (1, 2, 3) if wide else (1,):
+                if wide and len(gauge) > 1:
+                    pin_str += [{v: f"{low} + {square}" if v == u else pin_str[0][v] for v in gauge} for u in gauge]
+                pin_str.append(dict.fromkeys(gauge, f"{low} + {square}"))
         pin_loc = red_locals(list(pins) + list(pins.values()) + [x for gp in pin_str for x in gp.values()])
         for gp in pin_str:
             all_pins = dict(pins, **gp)
@@ -718,8 +678,17 @@ def _solve_invariants_inner(
                         if c in free_syms(es[l]):
                             ok_pin = False
                             break
-                        pinned[c] = spy.cancel(es[l].subs(pin_pairs))
+                        pinned[c] = reduced(es[l].subs(pin_pairs), False)
                     if ok_pin and _negative(pinned.values()):
+                        ok_pin = False
+                    if (
+                        ok_pin
+                        and solves(
+                            [spy.together(e) for e in eqs], pin_pairs + [(spy.Symbol(c), e) for c, e in pinned.items()]
+                        )
+                        is False
+                    ):
+                        # the pins make the invariants dependent: the solution is a pole of an invariant
                         ok_pin = False
                     if ok_pin:
                         sh = shift_fix(pinned, tmp_n, Ies)

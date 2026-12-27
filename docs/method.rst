@@ -1,11 +1,15 @@
 Method
 ======
 
-The method chapters state the mathematics behind symident: the rank of the
-observability-identifiability matrix and when the order is sufficient, non-identifiable directions
-in closed form and their certificates, the reduction to identifiable parameters, and the count of
-parameter values with the same output. Every statement that rests on random points comes with an
-error probability or is named in the result.
+The following chapters describe the mathematical foundations of symident in the order of an
+analysis. The local analysis computes the rank of the observability-identifiability matrix with a
+sufficient number of Lie derivatives. The non-identifiable directions are then determined in closed
+form and certified, and the model is reparametrized in identifiable parameters. The global analysis
+determines the number of parameter values with the same output. A separate chapter covers multiple
+conditions, events, resting states and inputs.
+
+Some statements are verified at random points only. For each of these statements, the result either
+specifies an error probability or names the statement.
 
 .. toctree::
    :maxdepth: 1
@@ -24,7 +28,7 @@ Notation and terms
    single: θ (coordinates)
    single: Θ (parameter space)
 
-**Model.** symident analyzes models given by ordinary differential equations (ODEs),
+**Model.** The analysis applies to models defined by ordinary differential equations (ODEs),
 
 .. math::
    :label: eq-model
@@ -33,13 +37,12 @@ Notation and terms
 
 .. index:: coordinates, parametrization, parameter space
 
-with states :math:`x \in \mathbb{R}^{n_x}`, parameters :math:`\eta`, start time :math:`t_0`,
-given inputs :math:`u = u(t, \eta)`, and an observation function :math:`h = (h_1, \dots, h_{n_y})` with one component per
-observable. The *coordinates* :math:`\theta \in \Theta \subseteq \mathbb{R}^d` are the
-estimated parameters and the free initial values; they give the parameters by a
-*parametrization* :math:`\eta = \eta(\theta)` and the initial value :math:`x_0(\theta)`, and
-:math:`\Theta` is an open set, the *parameter space*. The observed quantities along the
-solution,
+with states :math:`x \in \mathbb{R}^{n_x}`, parameters :math:`\eta`, start time :math:`t_0` and
+given inputs :math:`u = u(t, \eta)`. The observation function :math:`h = (h_1, \dots, h_{n_y})` has
+one component per observable. The *coordinates* :math:`\theta \in \Theta \subseteq \mathbb{R}^d` are
+the estimated parameters and the free initial values. They determine the parameters by a
+*parametrization* :math:`\eta = \eta(\theta)`, and the initial value :math:`x_0(\theta)`. The
+*parameter space* :math:`\Theta` is an open set. The observed quantities along the solution,
 
 .. math::
 
@@ -47,37 +50,38 @@ solution,
 
 .. index:: direction
 
-form the *output*. Right-hand sides, initial values and observables are rational
-functions, or they are made rational by auxiliary states (see :ref:`non-rational`). A
-*direction* at :math:`\theta` is a vector :math:`\xi \in \mathbb{R}^d` of rates of change of
-the coordinates.
+constitute the *output*. Right-hand sides, initial values and observables are rational functions or
+are recast into rational form by auxiliary states (:ref:`non-rational`). A *direction* at
+:math:`\theta` is a vector :math:`\xi \in \mathbb{R}^d` of rates of change of the coordinates.
 
 .. index:: invariant
 
-**Extended state.** Adding parameters and time to the states, :math:`z = (x, \eta, t)` with
-:math:`\dot\eta = 0` and :math:`\dot t = 1`, makes the model the autonomous vector field
-:math:`F = f\, \partial_x + \partial_t` :cite:p:`Tunali1987`. :math:`F(\varphi)` is the rate of
-change of a function :math:`\varphi(z)` along a solution, and the *start* is
-:math:`z_0(\theta) = (x_0(\theta), \eta(\theta), t_0)`. A set :math:`S` of points :math:`z` is
-*invariant* under :math:`F` when :math:`F` is tangent to :math:`S` at each point of :math:`S`, so that a
-solution that starts in :math:`S` stays in :math:`S`.
+**Extended state.** The extended state :math:`z = (x, \eta, t)` comprises the states, the parameters
+and time. With :math:`\dot\eta = 0` and :math:`\dot t = 1`, the model becomes the autonomous vector
+field :math:`F = f\, \partial_x + \partial_t` :cite:p:`Tunali1987`. For a function
+:math:`\varphi(z)`, :math:`F(\varphi)` denotes the rate of change of :math:`\varphi` along a
+solution. The *start* is :math:`z_0(\theta) = (x_0(\theta), \eta(\theta), t_0)`. A set :math:`S` of
+points :math:`z` is *invariant* under :math:`F` if :math:`F` is tangent to :math:`S` at each point
+of :math:`S`. A solution that starts in :math:`S` then remains in :math:`S`.
 
-**Conditions and events.** A *condition* is one experiment; conditions share :math:`\theta`
-and differ in fixed values, inputs or renamings. An *event* changes a state or an input
-instantaneously at a given time and splits a condition into *segments*.
+**Conditions and events.** A *condition* represents one experiment. All conditions share
+:math:`\theta` and differ in fixed values, inputs or renamings. An *event* changes a state or an
+input instantaneously at a given time. Events divide a condition into *segments*.
 
 .. index:: variety, irreducible, generic, generic rank
 
-**Algebra.** A *variety* is the common zero set of finitely many polynomials; it is
-*irreducible* when it is not the union of two smaller varieties. A statement holds for
-*generic* points of an irreducible variety :math:`V` when it holds outside a proper subvariety
-of :math:`V`; on :math:`\Theta` the exceptions have measure zero. The *generic rank* of a
-matrix of rational functions on :math:`V` is the rank at generic points of :math:`V`, which is
-the largest rank on :math:`V`. The *degree* of a polynomial is the total degree, that of a
-vector of rational functions the largest degree of the numerators and of the common
-denominator; to *clear* an expression is to multiply it by the denominator. The degree
-:math:`\deg V` of a variety of dimension :math:`m` is the number of points of :math:`V` on a generic
-affine subspace of complementary dimension.
+**Algebra.** A *variety* is the common zero set of finitely many polynomials. It is *irreducible* if
+it is not the union of two smaller varieties. A statement holds for *generic* points of an
+irreducible variety :math:`V` if it holds outside a proper subvariety of :math:`V`. On
+:math:`\Theta`, the exceptional set has measure zero. The *generic rank* of a matrix of rational
+functions on :math:`V` is the rank at generic points of :math:`V`, which is the largest rank on
+:math:`V`.
+
+The *degree* of a polynomial refers to the total degree. The degree of a vector of rational
+functions is the largest degree of the numerators and of the common denominator. To *clear* an
+expression means to multiply it by the denominator. The degree :math:`\deg V` of an irreducible
+variety of dimension :math:`m` is the number of points of :math:`V` on a generic affine subspace of
+complementary dimension. The degree of any other variety is the sum over the irreducible components.
 
 .. index::
    single: ℚ(θ)
@@ -85,30 +89,29 @@ affine subspace of complementary dimension.
    single: 𝔽_p
 
 **Fields.** :math:`\mathbb{Q}(\theta)` is the field of rational functions of the coordinates with
-rational coefficients, :math:`K(c)` the smallest field that holds :math:`K` and the elements
-:math:`c`, and :math:`\overline{K}` the algebraic closure of :math:`K`, which holds the roots of
-every polynomial over :math:`K`. :math:`\mathbb{F}_p` is the field of integers modulo a prime
-:math:`p`.
+rational coefficients, and :math:`K(c)` is the smallest field that contains the field :math:`K` and
+the elements :math:`c`. The algebraic closure :math:`\overline{K}` contains the roots of every
+polynomial over :math:`K`. :math:`\mathbb{F}_p` is the field of integers modulo a prime :math:`p`.
 
 .. index:: base point
 
-**Primes.** Ranks are computed over finite fields :math:`\mathbb{F}_p`. The four *engine
-primes* :math:`p_1, \dots, p_4`, close to :math:`1.5 \cdot 10^9`, are fixed. The *verification
-prime* :math:`p`, a prime below :math:`1.4 \cdot 10^9` distinct from them, is drawn from the
-seed of each detection. A point *uniform modulo* :math:`p` has independent coordinates, each
-uniform in :math:`\{0, \dots, p - 1\}`, drawn from a separate seed. The *base point*
-:math:`\theta_b` has the coordinates 2, 3, 5, ..., the first primes.
+**Primes.** Ranks are computed over finite fields :math:`\mathbb{F}_p`. The four *engine primes*
+:math:`p_1, \dots, p_4`, close to :math:`1.5 \cdot 10^9`, are fixed. The *verification prime*
+:math:`p` is a prime below :math:`1.4 \cdot 10^9`, distinct from the engine primes, and is drawn
+from the seed of each detection. A point *uniform modulo* :math:`p` has independent coordinates,
+each uniform in :math:`\{0, \dots, p - 1\}`, and is drawn from a separate seed. The *base point*
+:math:`\theta_b` has the first primes 2, 3, 5, ... as coordinates.
 
 .. index:: closed form, level, route
 
-**Closed forms.** A *closed form* of a direction gives each component :math:`\xi_i` as a
-rational expression of the coordinates. The *level* (``exact``, ``verified``, ``checked``,
-``open``) says how far it is established (:ref:`levels`), and the *route* how it
-was obtained (:ref:`general-directions`).
+**Closed forms.** A *closed form* of a direction expresses each component :math:`\xi_i` as a
+rational function of the coordinates. The *level* (``exact``, ``verified``, ``checked``, ``open``)
+specifies the degree to which the closed form is established (:ref:`levels`). The *route* denotes
+the method by which it was determined (:ref:`general-directions`).
 
-The example is two compartments, a substance :math:`A` that is converted into
-:math:`B` with rate :math:`k_1`, a loss of :math:`B` with rate :math:`k_2`, and an observation
-of :math:`B` up to an unknown scale :math:`s`,
+**Example.** The method pages refer to a common example with two compartments. A substance :math:`A`
+is converted into :math:`B` with rate constant :math:`k_1`, and :math:`B` is degraded with rate
+constant :math:`k_2`. The observable is proportional to :math:`B` with an unknown scale :math:`s`,
 
 .. math::
    :label: eq-example
@@ -123,14 +126,12 @@ Structural identifiability and Lie symmetries
 
 .. index:: locally structurally identifiable
 
-The model is *locally structurally identifiable* at :math:`\theta` if no nearby
-:math:`\tilde\theta \ne \theta` has the same output. *Structural* means that the question
-is decided by the equations alone, for exact and continuous observables and generic
-:math:`\theta`.
+The model is *locally structurally identifiable* at :math:`\theta` if no :math:`\tilde\theta \ne
+\theta` in a neighborhood of :math:`\theta` yields the same output. *Structural* means that this
+depends on the equations alone, for exact and continuous observables and generic :math:`\theta`.
 
-A continuous family of coordinate values with the same output is the orbit of a *Lie
-symmetry*, a local one-parameter group :math:`\Phi_\lambda` of transformations of
-:math:`\Theta` with
+A continuous family of coordinate values with the same output is the orbit of a *Lie symmetry*, a
+local one-parameter group :math:`\Phi_\lambda` of transformations of :math:`\Theta` with
 
 .. math::
    :label: eq-symmetry
@@ -139,8 +140,8 @@ symmetry*, a local one-parameter group :math:`\Phi_\lambda` of transformations o
 
 .. index:: generator
 
-:cite:p:`Yates2009,Merkt2015,Massonis2020`. The group is described by the *generator*, the
-vector field
+:cite:p:`Yates2009,Merkt2015,Massonis2020`. The group is determined by the *generator*, the vector
+field
 
 .. math::
    :label: eq-generator
@@ -150,15 +151,17 @@ vector field
 
 .. index:: orbit, identifiable
 
-whose value :math:`\xi(\theta)` at :math:`\theta` is a direction. The integral curve of
-:math:`X` through :math:`\theta` is the *orbit* :math:`\mathcal{O}(\theta)`. The coordinates
-with :math:`\xi_i \not\equiv 0` form the *support* of the generator. A function :math:`I(\theta)`
-with :math:`X(I) = 0` is an *invariant* of :math:`X`; it is constant on orbits, and the
-output depends on :math:`\theta` only through invariants. With :math:`r` generators whose
-values are linearly independent at generic :math:`\theta`, :math:`d - r` functionally
-independent combinations of the coordinates are *identifiable*. In Equation :eq:`eq-example`,
-multiplying both initial values by a factor and dividing :math:`s` by it leaves :math:`g`
-unchanged; the generator is
+whose value :math:`\xi(\theta)` at :math:`\theta` is a direction. The integral curve of :math:`X`
+through :math:`\theta` is the *orbit* :math:`\mathcal{O}(\theta)`. The coordinates with :math:`\xi_i
+\not\equiv 0` constitute the *support* of the generator.
+
+A function :math:`I(\theta)` with :math:`X(I) = 0` is an *invariant* of :math:`X`. It is constant on
+orbits, and the output depends on :math:`\theta` only through invariants. If a model admits
+:math:`r` generators with linearly independent values at generic :math:`\theta`, then
+:math:`d - r` functionally independent combinations of the coordinates are *identifiable*.
+
+In the example of Equation :eq:`eq-example`, the output :math:`g` is unchanged if both initial
+values are multiplied by a factor and :math:`s` is divided by the same factor. The generator is
 
 .. math::
 
